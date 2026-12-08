@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GPU 架构：SM 与 SIMT · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .bar{transform-box:fill-box;transform-origin:left center;transition:transform 1.2s cubic-bezier(.4,.1,.2,1)}
+#a1 .w{transition:fill .5s}
+#a1 .fade{transition:opacity .5s}
+#a1 .hide{opacity:0}
+#a2 .seg{transition:opacity .5s}
+#a2 .w{transition:fill .4s}
+#a2 .hide{opacity:0}
+</style>
+</head>
+<body data-topic="gpu-arch">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">城里有两种工厂。<b>CPU 工厂</b>只有几位老师傅：每人都是全能高手，桌边堆着厚厚的工艺手册（大缓存），身后还有一个调度室专门帮他预判下一步（分支预测、乱序执行）。来一件复杂的单件活，老师傅几分钟就搞定。</p>
+    <p class="zh"><b>GPU 工厂</b>反其道而行：厂房里绝大部分面积都摆满了工位，一百多个<b>车间（SM）</b>，每个车间里站着几十排工人，每排 32 人<b>齐步走（Warp）</b>，同一时刻听同一个口令。单个工人不聪明，手册也薄，可一百万件同样的活来了，几万人同时开工，老师傅们望尘莫及。</p>
+    <p class="zh">GPU 工人有个大麻烦：去远处<b>大仓库（HBM）</b>取料，一趟要等几百个节拍。工厂的办法不是把仓库搬近，而是让车间<b>班长（Warp Scheduler）</b>在这一排等料时，立刻喊另一排已经备好料的工人开干。只要车间里同时驻留的排数够多，机器就永远不停——这叫<b>延迟隐藏</b>。代价是：每排都要占用车间的工位、手（寄存器）和工作台（Shared Memory），资源用光了就再也塞不进新的排。</p>
+    <p class="en">There are two kinds of factory in town. The <b>CPU factory</b> has a handful of master craftsmen. Each is a brilliant all-rounder with a thick manual on the desk (big caches) and a planning office that guesses the next move (branch prediction, out-of-order execution). Give them one tricky job and it's done in minutes.</p>
+    <p class="en">The <b>GPU factory</b> does the opposite: most of the floor is work stations. It has over a hundred <b>workshops (SMs)</b>, each holding dozens of rows of workers. A row of 32 <b>marches in lockstep (a warp)</b>, all obeying the same command. No single worker is clever, but when a million identical jobs arrive, tens of thousands start at once and the masters can't keep up.</p>
+    <p class="en">GPU workers have one big problem: a trip to the distant <b>central warehouse (HBM)</b> takes hundreds of beats. The factory doesn't move the warehouse closer. Instead the workshop <b>foreman (warp scheduler)</b> lets the waiting row stand and immediately calls another row whose parts are ready. With enough rows on site, the machines never stop: this is <b>latency hiding</b>. The cost: each row occupies stations, hands (registers) and bench space (shared memory); when those run out, no more rows fit.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>GPU</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">几位全能老师傅</span><span class="en">A few master craftsmen</span></td><td>CPU core</td><td><span class="zh">为单任务低延迟设计</span><span class="en">Built for low latency on one task</span></td></tr>
+      <tr><td><span class="zh">一座有上百车间的工厂</span><span class="en">A factory with 100+ workshops</span></td><td>GPU (GPC → TPC → SM)</td><td><span class="zh">为海量相似任务的吞吐设计</span><span class="en">Built for throughput on many similar tasks</span></td></tr>
+      <tr><td><span class="zh">车间</span><span class="en">Workshop</span></td><td>SM (A100: 108, H100 SXM: 132)</td><td><span class="zh">Block 整组驻留在一个 SM</span><span class="en">A whole block lives on one SM</span></td></tr>
+      <tr><td><span class="zh">32 人齐步走的一排</span><span class="en">Row of 32 in lockstep</span></td><td>Warp</td><td><span class="zh">硬件调度和发射的基本单位</span><span class="en">The unit the hardware schedules and issues</span></td></tr>
+      <tr><td><span class="zh">车间班长</span><span class="en">Workshop foreman</span></td><td>Warp Scheduler (4 / SM)</td><td><span class="zh">每拍从就绪的排里挑一排发指令</span><span class="en">Each cycle picks a ready warp to issue</span></td></tr>
+      <tr><td><span class="zh">普通工人的手工工位</span><span class="en">Manual work stations</span></td><td>CUDA Core (FP32/INT32/FP64)</td><td><span class="zh">执行资源，不等于线程</span><span class="en">Execution units, not threads</span></td></tr>
+      <tr><td><span class="zh">专用冲压机</span><span class="en">Stamping press</span></td><td>Tensor Core (4 / SM)</td><td><span class="zh">矩阵乘加专用，见 Tensor Core 站</span><span class="en">Matrix multiply-add only; see the Tensor Core station</span></td></tr>
+      <tr><td><span class="zh">手 / 工作台 / 中转仓 / 大仓库</span><span class="en">Hands / bench / depot / warehouse</span></td><td>Register / Shared+L1 / L2 / HBM</td><td><span class="zh">同一车间的排共享手和工作台的总量</span><span class="en">Warps on one SM share the register and bench budget</span></td></tr>
+      <tr><td><span class="zh">一排等料时换另一排上</span><span class="en">Swap rows while one waits for parts</span></td><td>Latency hiding</td><td><span class="zh">需要足够多的就绪 Warp</span><span class="en">Needs enough ready warps</span></td></tr>
+      <tr><td><span class="zh">工厂型号 / 车间规格书</span><span class="en">Plant model / spec sheet</span></td><td>Compute Capability (8.0, 8.9, 9.0, 10.0, 12.0)</td><td><span class="zh">同代不同卡资源可能不同</span><span class="en">Same generation, different limits</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 1：老师傅工厂 vs 大军团工厂</span><span class="en">Animation 1: master craftsmen vs a huge crew</span></h2>
+  <p class="zh">左边是 CPU（4 位老师傅），右边是 GPU（画了 24 个车间，真实的 H100 有 132 个）。</p>
+  <p class="en">Left: a CPU (4 masters). Right: a GPU (24 workshops drawn; a real H100 has 132).</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 440" role="img" aria-label="CPU vs GPU factory animation">
+      <g id="cpu"></g>
+      <g id="gpu"></g>
+      <g id="area" class="fade"></g>
+      <g id="job" class="fade"></g>
+      <g id="prog"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 2：车间班长如何隐藏等料时间</span><span class="en">Animation 2: how the foreman hides waiting time</span></h2>
+  <p class="zh">一个 SM 里驻留 4 个 Warp。右侧时间线：绿色 = 在算，灰色 = 等 HBM 送料。最下面一行是计算单元是否在干活。</p>
+  <p class="en">One SM holds 4 warps. Timeline on the right: green = computing, grey = waiting for HBM. The bottom row shows whether the math units are busy.</p>
+  <div class="anim" id="a2"><div class="stage">
+    <svg viewBox="0 0 900 380" role="img" aria-label="Latency hiding animation">
+      <g id="sm"></g>
+      <g id="tl"></g>
+      <g id="segs"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh">GPU 是<b>吞吐机器</b>，不是低延迟机器。CPU 把晶体管花在分支预测、乱序执行和大缓存上，让少量复杂线程尽快完成；GPU 把大部分面积给运算单元，靠海量线程、快速切换和分层存储来隐藏延迟。</p>
+  <p class="en">A GPU is a <b>throughput machine</b>, not a low-latency machine. A CPU spends transistors on branch prediction, out-of-order execution and big caches so a few complex threads finish fast. A GPU gives most of its area to compute and hides latency with huge numbers of threads, fast switching and a layered memory system.</p>
+
+  <h3><span class="zh">物理层级（以 H100 为例）</span><span class="en">Physical hierarchy (H100 as the example)</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">层级</span><span class="en">Level</span></th><th><span class="zh">数量</span><span class="en">Count</span></th><th><span class="zh">说明</span><span class="en">Notes</span></th></tr></thead>
+    <tbody>
+      <tr><td>GPC</td><td>8</td><td><span class="zh">大型计算分区</span><span class="en">Large processing cluster</span></td></tr>
+      <tr><td>TPC</td><td><span class="zh">每 GPC 9 个，共 72</span><span class="en">9 per GPC, 72 total</span></td><td><span class="zh">每个 TPC 含 2 个 SM</span><span class="en">2 SMs each</span></td></tr>
+      <tr><td>SM</td><td><span class="zh">完整芯片 144；H100 SXM 开放 132</span><span class="en">144 on the full die; 132 enabled on H100 SXM</span></td><td><span class="zh">A100 为 108</span><span class="en">A100 has 108</span></td></tr>
+      <tr><td><span class="zh">每 SM 内部</span><span class="en">Inside one SM</span></td><td><span class="zh">4 个分区</span><span class="en">4 partitions</span></td><td><span class="zh">每分区 1 个 Warp Scheduler；全 SM 128 FP32 核、64 FP64 核、4 个 Tensor Core、65,536 个 32 位寄存器（256 KB）、最高 228 KB Shared Memory</span><span class="en">1 warp scheduler per partition; per SM 128 FP32 cores, 64 FP64 cores, 4 Tensor Cores, 65,536 32-bit registers (256 KB), up to 228 KB shared memory</span></td></tr>
+      <tr><td><span class="zh">全卡共享</span><span class="en">Shared by all SMs</span></td><td>L2 + HBM3</td><td><span class="zh">L2 50 MB（完整芯片 60 MB），80 GB HBM3，约 3.35 TB/s</span><span class="en">50 MB L2 (60 MB on the full die), 80 GB HBM3, about 3.35 TB/s</span></td></tr>
+    </tbody>
+  </table></div>
+
+  <h3><span class="zh">SIMT：一条指令，32 个线程</span><span class="en">SIMT: one instruction, 32 threads</span></h3>
+  <ul class="zh">
+    <li>一个 Warp 的 32 个线程执行同一条指令，但每个线程有<b>自己的寄存器、索引和控制流状态</b>，这与纯 SIMD 不同。</li>
+    <li>同一 Warp 内走不同分支时，硬件用活跃掩码把两条路径<b>依次</b>执行，空闲的 lane 白等；路径代价相近时效率可能掉到约一半。</li>
+    <li>线程是<b>程序状态</b>，CUDA Core 是<b>执行资源</b>。不要把“16,896 个 CUDA Core”理解成“同时跑 16,896 个独立线程”。</li>
+  </ul>
+  <ul class="en">
+    <li>The 32 threads of a warp execute the same instruction, but each has <b>its own registers, index and control-flow state</b>. That is the difference from plain SIMD.</li>
+    <li>When lanes of one warp take different branches, the hardware runs the paths <b>one after another</b> with an active mask; idle lanes just wait. With two equal-cost paths efficiency can drop to about half.</li>
+    <li>A thread is <b>program state</b>; a CUDA core is an <b>execution unit</b>. “16,896 CUDA cores” does not mean “16,896 independent threads running at once”.</li>
+  </ul>
+
+  <h3><span class="zh">延迟隐藏的三个条件</span><span class="en">Three conditions for latency hiding</span></h3>
+  <ol class="zh"><li>有足够多的<b>就绪 Warp</b>；</li><li>指令之间没有过长的依赖链（ILP）；</li><li>数据布局没有制造大量额外内存事务（合并访存）。</li></ol>
+  <ol class="en"><li>Enough <b>ready warps</b>;</li><li>No long dependency chains between instructions (ILP);</li><li>A data layout that doesn't create many extra memory transactions (coalescing).</li></ol>
+  <p class="zh">SM 上同时驻留多个 Block，它们<b>共同竞争</b>：最大线程/Warp 数、最大 Block 数、寄存器堆、Shared Memory、调度器和 Load/Store 带宽。任何一项先用完，新 Block 就进不来。</p>
+  <p class="en">Several blocks share one SM and <b>compete</b> for: max threads/warps, max blocks, the register file, shared memory, schedulers and load/store bandwidth. Whichever runs out first stops new blocks from landing.</p>
+  <div class="formula">Occupancy = active warps per SM / max warps per SM</div>
+
+  <h3><span class="zh">四代架构：别只背产品名</span><span class="en">Four generations: don't just memorise product names</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">架构</span><span class="en">Architecture</span></th><th><span class="zh">产品</span><span class="en">Products</span></th><th>CC</th><th><span class="zh">最大 Warp/SM · Shared/SM</span><span class="en">Max warps/SM · shared/SM</span></th><th><span class="zh">关键能力</span><span class="en">Key features</span></th></tr></thead>
+    <tbody>
+      <tr><td>Ampere</td><td>A100</td><td>8.0</td><td>64 · 164 KB</td><td><span class="zh">第三代 Tensor Core、TF32/BF16、异步 global→shared 拷贝</span><span class="en">3rd-gen Tensor Cores, TF32/BF16, async global→shared copy</span></td></tr>
+      <tr><td>Ampere</td><td>RTX 3080/3090</td><td>8.6</td><td>48 · 100 KB</td><td><span class="zh">消费级，资源上限低于 A100</span><span class="en">Consumer; lower limits than A100</span></td></tr>
+      <tr><td>Ada Lovelace</td><td>RTX 4090, L40/L40S</td><td>8.9</td><td>48 · 100 KB</td><td><span class="zh">第四代 Tensor Core，FP8 指令；<b>不是</b> Blackwell</span><span class="en">4th-gen Tensor Cores, FP8 instructions; <b>not</b> Blackwell</span></td></tr>
+      <tr><td>Hopper</td><td>H100/H200</td><td>9.0</td><td>64 · 228 KB</td><td>TMA, Thread Block Cluster, DSMEM, FP8 Transformer Engine</td></tr>
+      <tr><td>Blackwell DC</td><td>B100/B200/GB200</td><td>10.x</td><td>64 · 228 KB</td><td><span class="zh">第五代 Tensor Core、FP4/FP6</span><span class="en">5th-gen Tensor Cores, FP4/FP6</span></td></tr>
+      <tr><td>Blackwell GeForce</td><td>RTX 5090</td><td>12.0</td><td>48 · 100 KB</td><td><span class="zh">与 B200 不是同一编译目标</span><span class="en">Not the same compile target as B200</span></td></tr>
+    </tbody>
+  </table></div>
+  <div class="callout note"><b><span class="zh">关键纠错</span><span class="en">Common corrections</span></b><span class="zh">RTX 4090 是 Ada（CC 8.9）；RTX 5090 与 B200 同属 Blackwell 但 CC 12.0 ≠ 10.x；A100（8.0）与 RTX 3090（8.6）同属 Ampere 但资源表不同。写代码按 CC 检测能力并提供回退路径。</span><span class="en">RTX 4090 is Ada (CC 8.9). RTX 5090 and B200 are both Blackwell, but CC 12.0 ≠ 10.x. A100 (8.0) and RTX 3090 (8.6) are both Ampere with different resource tables. Detect capabilities by CC and keep fallbacks.</span></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：读懂 H100 的规格表</span><span class="en">Example: reading the H100 spec sheet</span></h2>
+  <p class="zh">H100 SXM 开放 132 个 SM，每个 SM 128 个 FP32 核：132 × 128 = <b>16,896</b> 个 FP32 CUDA Core。每个核每拍做 1 次 FMA = 2 个 FLOP，加速频率约 1.98 GHz：</p>
+  <p class="en">H100 SXM has 132 SMs with 128 FP32 cores each: 132 × 128 = <b>16,896</b> FP32 CUDA cores. Each core does one FMA (2 FLOPs) per cycle at a boost clock of about 1.98 GHz:</p>
+  <div class="formula">16,896 × 2 FLOP × 1.98 GHz ≈ 66.9 TFLOPS (FP32, CUDA cores)</div>
+  <p class="zh">而同一张卡的 BF16 稠密 Tensor Core 峰值约 989 TFLOPS（规格表上的 ~1979 是 2:4 稀疏口径），约为 FP32 手工的 15 倍。这就是“矩阵乘一定要喂给 Tensor Core”的原因。HBM3 带宽约 3.35 TB/s，所以 Roofline 拐点约 989 / 3.35 ≈ <b>295 FLOP/Byte</b>：算术强度低于它的算子都是带宽受限。</p>
+  <p class="en">The same card's dense BF16 Tensor Core peak is about 989 TFLOPS (the ~1979 on the spec sheet counts 2:4 sparsity), about 15× the FP32 manual path. That's why matrix multiplies must go to Tensor Cores. HBM3 gives about 3.35 TB/s, so the roofline ridge is about 989 / 3.35 ≈ <b>295 FLOP/byte</b>: any op below that intensity is bandwidth-bound.</p>
+  <pre><code>import torch
+p = torch.cuda.get_device_properties(0)
+cc = torch.cuda.get_device_capability(0)          # e.g. (9, 0) on H100
+print(p.name, "CC", cc, "SMs:", p.multi_processor_count)
+# Pick kernels by capability, never by product name or year
+if cc &gt;= (9, 0):
+    path = "hopper: TMA / FP8 candidates"
+elif cc == (8, 9):
+    path = "ada: FP8 instructions, check software support"
+elif cc &gt;= (8, 0):
+    path = "ampere: TF32 / BF16, cp.async"
+else:
+    path = "generic fallback"</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>把 CUDA Core 数当成同时独立运行的线程数。</b>线程是状态，Core 是执行资源，按 Warp 时分复用。</li>
+    <li><b>看到 nvidia-smi 100% GPU Util 就认为没有优化空间。</b>它只说明采样窗口内有 Kernel 在跑，不说明 SM 或 Tensor Core 跑满。</li>
+    <li><b>盲目把 Block 改成 1024 线程。</b>每块寄存器、Shared Memory 总量变大，可能每 SM 只能驻留 1 块。</li>
+    <li><b>为了高 Occupancy 强行压寄存器。</b>可能 spill 到 Local Memory（物理上在 HBM），反而更慢。</li>
+    <li><b>只看架构名启用特性。</b>RTX 4090 不是 Blackwell；RTX 5090 跑不了 B200 的 sm_100a Kernel。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Treating the CUDA core count as the number of independent threads.</b> Threads are state, cores are execution units, time-shared warp by warp.</li>
+    <li><b>Seeing 100% GPU Util in nvidia-smi and assuming nothing is left.</b> It only says some kernel was running in the sample window, not that SMs or Tensor Cores were saturated.</li>
+    <li><b>Blindly using 1024 threads per block.</b> Per-block registers and shared memory grow, maybe only one block fits per SM.</li>
+    <li><b>Capping registers to raise occupancy.</b> Values may spill to local memory (physically in HBM) and get slower.</li>
+    <li><b>Enabling features by architecture name.</b> RTX 4090 isn't Blackwell; RTX 5090 can't run B200's sm_100a kernels.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：为什么 GPU 适合深度学习而 CPU 不适合？</span><span class="en">Interview: why are GPUs good for deep learning and CPUs not?</span></summary><div>
+    <p class="zh">深度学习的主体是矩阵乘、卷积这类海量、规则、相互独立的计算。GPU 把大部分芯片面积给了运算单元，并有专用 Tensor Core 和 TB/s 级 HBM；它不追求单线程延迟，而是用成千上万线程和 Warp 切换隐藏访存延迟。CPU 的面积大多给了缓存与控制逻辑，擅长复杂分支和串行任务。两者协作：CPU 负责数据加载与调度，GPU 负责计算。</p>
+    <p class="en">Deep learning is mostly huge, regular, independent work like matrix multiplies and convolutions. A GPU spends most of its die on compute, adds Tensor Cores and TB/s-class HBM, and hides memory latency with thousands of threads and warp switching instead of chasing single-thread latency. A CPU spends most of its area on caches and control, which suits branchy serial work. They cooperate: the CPU loads data and schedules, the GPU computes.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：高 Occupancy 为什么不保证高性能？</span><span class="en">Interview: why doesn't high occupancy guarantee performance?</span></summary><div>
+    <p class="zh">驻留的 Warp 可能都在等同一类内存依赖，访存可能不合并，可能有分支发散或没走 Tensor Core。反过来，寄存器复用充分、ILP 高的计算 Kernel 在 50% Occupancy 下就可能接近峰值。目标是消除真实瓶颈，不是把 Occupancy 拉到 100%。</p>
+    <p class="en">Resident warps may all be stalled on the same memory dependency, accesses may be uncoalesced, branches may diverge, or the math may not use Tensor Cores. Conversely, a compute kernel with good register reuse and ILP can reach near-peak at 50% occupancy. The goal is to remove the real bottleneck, not to hit 100% occupancy.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：RTX 4090 和 RTX 5090 分别属于哪一代？</span><span class="en">Interview: which generation are RTX 4090 and RTX 5090?</span></summary><div>
+    <p class="zh">RTX 4090 是 Ada Lovelace（CC 8.9）；RTX 5090 是 Blackwell 消费级（CC 12.0）。5090 与 B200（CC 10.x）同属 Blackwell，但资源、互联和架构专用指令不同，不能视为同一个 CUDA 目标。</p>
+    <p class="en">RTX 4090 is Ada Lovelace (CC 8.9); RTX 5090 is consumer Blackwell (CC 12.0). The 5090 and B200 (CC 10.x) share the Blackwell name but differ in resources, interconnect and arch-specific instructions, so they aren't one CUDA target.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">CPU 是几位老师傅，GPU 是上百个车间的大军团：一排（Warp）等料，班长立刻换下一排上，机器从不停。</p>
+  <p class="en">A CPU is a few master craftsmen; a GPU is a huge crew in 100+ workshops: when one row (warp) waits for parts, the foreman swaps in the next and the machines never stop.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="cuda-kernel,warp-simt,occupancy,memory-hierarchy,tensor-core,roofline"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/">CUDA C++ Programming Guide</a> — NVIDIA (SIMT, compute capabilities table)</li><li>NVIDIA H100 Tensor Core GPU Architecture (whitepaper) — NVIDIA, 2022</li><li>NVIDIA A100 Tensor Core GPU Architecture (whitepaper) — NVIDIA, 2020</li><li>Roofline: An Insightful Visual Performance Model for Multicore Architectures — S. Williams, A. Waterman, D. Patterson, 2009</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const $ = id => document.getElementById(id);
+  const L = (zh, en) => FA.lang() === 'en' ? en : zh;
+  const BLUE = '#1d5fd6', RED = '#d93a1f', YEL = '#ffc400', STEEL = '#22313f', GREEN = '#15803d', GREY = '#9aa6b2';
+  // ---- CPU factory
+  const cpu = $('cpu');
+  S('rect', { x: 20, y: 20, width: 290, height: 236, rx: 12, fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-dasharray': '6 5', opacity: .55 }, cpu);
+  S('text', { x: 34, y: 44, 'font-size': 16, 'font-weight': 700, fill: 'currentColor', text: 'CPU' }, cpu);
+  const masters = [];
+  [[78, 100], [158, 100], [78, 190], [158, 190]].forEach(([x, y], k) => {
+    masters.push(S('circle', { class: 'w', cx: x, cy: y, r: 26, fill: '#ffffff', stroke: STEEL, 'stroke-width': 3 }, cpu));
+    S('text', { x: x, y: y + 5, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#1b2026', text: 'core ' + k }, cpu);
+  });
+  S('rect', { x: 210, y: 56, width: 84, height: 52, rx: 6, fill: '#7a3fd1', opacity: .25 }, cpu);
+  S('text', { x: 252, y: 87, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: 'Control' }, cpu);
+  S('rect', { x: 210, y: 118, width: 84, height: 122, rx: 6, fill: GREY, opacity: .45 }, cpu);
+  S('text', { x: 252, y: 184, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: 'Cache' }, cpu);
+  // ---- GPU factory
+  const gpu = $('gpu'), dots = [];
+  S('rect', { x: 330, y: 20, width: 550, height: 236, rx: 12, fill: 'none', stroke: BLUE, 'stroke-width': 2, 'stroke-dasharray': '6 5' }, gpu);
+  S('text', { x: 344, y: 44, 'font-size': 16, 'font-weight': 700, fill: BLUE, text: 'GPU' }, gpu);
+  const gpuNote = S('text', { x: 866, y: 44, 'text-anchor': 'end', 'font-size': 12, fill: 'currentColor', text: '' }, gpu);
+  for (let r = 0; r < 4; r++) for (let c = 0; c < 6; c++) {
+    const x = 344 + c * 88, y = 56 + r * 49;
+    S('rect', { x: x, y: y, width: 80, height: 42, rx: 5, fill: BLUE, opacity: .1, stroke: BLUE, 'stroke-opacity': .6 }, gpu);
+    S('text', { x: x + 4, y: y + 12, 'font-size': 9, fill: BLUE, text: 'SM' }, gpu);
+    for (let k = 0; k < 8; k++) dots.push(S('circle', { class: 'w', cx: x + 26 + (k % 4) * 14, cy: y + 15 + Math.floor(k / 4) * 15, r: 5, fill: '#ffffff', stroke: BLUE }, gpu));
+  }
+  // ---- chip area bars
+  const area = $('area');
+  const areaT = S('text', { x: 20, y: 286, 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: '' }, area);
+  const segs = (x0, y, parts) => { let x = x0; parts.forEach(([w, c]) => { S('rect', { x: x, y: y, width: w * 3.2, height: 22, fill: c }, area); x += w * 3.2; }); };
+  S('text', { x: 20, y: 312, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'CPU' }, area);
+  segs(60, 297, [[25, RED], [50, GREY], [25, '#7a3fd1']]);
+  S('text', { x: 450, y: 312, 'font-size': 13, 'font-weight': 700, fill: BLUE, text: 'GPU' }, area);
+  segs(492, 297, [[90, RED], [5, GREY], [5, '#7a3fd1']]);
+  const lg = [];
+  [[RED, 60], [GREY, 260], ['#7a3fd1', 460]].forEach(([c, x]) => { S('rect', { x: x, y: 330, width: 14, height: 14, fill: c }, area); lg.push(S('text', { x: x + 20, y: 342, 'font-size': 12, fill: 'currentColor', text: '' }, area)); });
+  // ---- job + progress
+  const job = $('job');
+  for (let k = 0; k < 6; k++) S('rect', { x: 20 + k * 9, y: 362 - k * 3, width: 26, height: 18, rx: 2, fill: '#c08a3e', stroke: '#6b4a1e' }, job);
+  const jobT = S('text', { x: 100, y: 376, 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: '' }, job);
+  const prog = $('prog');
+  const pbar = (y, label, c) => {
+    S('text', { x: 20, y: y + 16, 'font-size': 13, 'font-weight': 700, fill: c, text: label }, prog);
+    S('rect', { x: 60, y: y, width: 600, height: 20, rx: 4, fill: 'none', stroke: GREY }, prog);
+    const b = S('rect', { class: 'bar', x: 60, y: y, width: 600, height: 20, rx: 4, fill: c }, prog);
+    const t = S('text', { x: 672, y: y + 16, 'font-size': 13, fill: 'currentColor', text: '' }, prog);
+    return { b, t };
+  };
+  const pc = pbar(392, 'CPU', STEEL), pg = pbar(418, 'GPU', BLUE);
+  const steps = [
+    { zh: '两座工厂：CPU 只有几位全能老师傅，带着大缓存和调度室；GPU 有上百个车间（H100 SXM 132 个 SM），每个车间站满工人。', en: 'Two factories: the CPU has a few all-round masters with big caches and a planning office; the GPU has 100+ workshops (132 SMs on H100 SXM), each full of workers.' },
+    { zh: '看厂房面积怎么分（示意比例）：CPU 把大块面积给缓存和控制，运算单元只占一小部分；GPU 把大部分面积给运算单元，缓存和控制只留一点。', en: 'How the floor space is split (illustrative proportions): the CPU gives big areas to cache and control, leaving a small share for compute; the GPU gives most of its area to compute and keeps little for cache and control.' },
+    { zh: '来了一张大订单：一百万件完全相同的小活（例如 100 万次加法），彼此独立。', en: 'A big order arrives: a million identical small jobs (say, a million additions), all independent.' },
+    { zh: 'CPU 老师傅们每人都很快，但一次只能做几件，进度条爬得很慢。', en: 'Each CPU master is fast, but only a few jobs move at a time, so the progress bar crawls.' },
+    { zh: 'GPU 所有车间同时开工，每排 32 人齐步走（SIMT），同一时间处理几万件，很快完工。这就是吞吐。', en: 'Every GPU workshop starts at once; rows of 32 march in lockstep (SIMT) and tens of thousands of jobs move together. That is throughput.' },
+    { zh: '换成一件复杂的单件活：CPU 老师傅马上做完；GPU 还要下工单、启动 Kernel（约数微秒）、一个慢工人去做。GPU 不是低延迟机器。', en: 'Now a single complex job: the CPU master finishes it right away; the GPU must issue a work order, launch a kernel (a few microseconds) and let one slow worker do it. The GPU is not a low-latency machine.' }
+  ];
+  const render = i => {
+    gpuNote.textContent = L('A100: 108 SM · H100 SXM: 132 SM', 'A100: 108 SMs · H100 SXM: 132 SMs');
+    areaT.textContent = L('芯片面积分配（示意）', 'Chip area split (illustrative)');
+    ['运算 ALU', '缓存 Cache', '控制 Control'].forEach((z, k) => lg[k].textContent = L(z, ['Compute (ALU)', 'Cache', 'Control'][k]));
+    $('area').classList.toggle('hide', i < 1);
+    $('job').classList.toggle('hide', i < 2);
+    jobT.textContent = i === 5 ? L('1 件复杂的单件活', '1 complex single job') : L('1,000,000 件相同的小活', '1,000,000 identical small jobs');
+    masters.forEach((m, k) => m.setAttribute('fill', (i >= 3 && (i < 5 || k === 0)) ? YEL : '#ffffff'));
+    dots.forEach((d, k) => d.setAttribute('fill', (i === 4) ? YEL : (i === 5 && k === 0 ? YEL : '#ffffff')));
+    const cp = [0, 0, 0, .06, .1, 1][i], gp = [0, 0, 0, 0, 1, .35][i];
+    pc.b.style.transform = `scaleX(${cp || 0.0001})`; pg.b.style.transform = `scaleX(${gp || 0.0001})`;
+    pc.t.textContent = i < 3 ? '' : (i === 5 ? L('完成', 'done') : Math.round(cp * 100) + '%');
+    pg.t.textContent = i < 4 ? (i === 3 ? '0%' : '') : (i === 5 ? L('还在 launch…', 'still launching…') : '100%');
+  };
+  FA.player('#a1', { steps, render, interval: 3000 });
+}
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const $ = id => document.getElementById(id);
+  const L = (zh, en) => FA.lang() === 'en' ? en : zh;
+  const GREEN = '#15803d', GREY = '#9aa6b2', RED = '#d93a1f', YEL = '#ffc400', BLUE = '#1d5fd6';
+  const sm = $('sm'), tl = $('tl'), segG = $('segs');
+  const names = ['A', 'B', 'C', 'D'], rowY = [70, 120, 170, 220];
+  S('rect', { x: 20, y: 20, width: 290, height: 300, rx: 12, fill: 'none', stroke: BLUE, 'stroke-width': 2, 'stroke-dasharray': '6 5' }, sm);
+  S('text', { x: 34, y: 42, 'font-size': 15, 'font-weight': 700, fill: BLUE, text: 'SM' }, sm);
+  // foreman
+  S('circle', { cx: 160, cy: 270, r: 16, fill: YEL, stroke: '#1b2026' }, sm);
+  S('text', { x: 160, y: 304, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: 'Warp Scheduler' }, sm);
+  const pointer = S('rect', { x: 28, y: 0, width: 274, height: 34, rx: 8, fill: 'none', stroke: RED, 'stroke-width': 2.5 }, sm);
+  const ws = [], st = [];
+  names.forEach((n, r) => {
+    S('text', { x: 34, y: rowY[r] + 5, 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: 'Warp ' + n }, sm);
+    const row = [];
+    for (let k = 0; k < 8; k++) row.push(S('circle', { class: 'w', cx: 106 + k * 15, cy: rowY[r], r: 6, fill: '#ffffff', stroke: BLUE }, sm));
+    ws.push(row);
+    st.push(S('text', { x: 232, y: rowY[r] + 5, 'font-size': 12, 'font-weight': 700, fill: 'currentColor', text: '' }, sm));
+  });
+  // timeline frame
+  const X = t => 380 + t * 26;
+  names.forEach((n, r) => S('text', { x: 350, y: rowY[r] + 5, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: n }, tl));
+  S('text', { x: 336, y: 285, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'ALU' }, tl);
+  S('line', { x1: X(0), y1: 320, x2: X(18), y2: 320, stroke: 'currentColor', 'stroke-width': 1.5 }, tl);
+  for (let t = 0; t <= 18; t += 2) S('text', { x: X(t), y: 338, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: t * 80 }, tl);
+  const axisT = S('text', { x: X(18), y: 360, 'text-anchor': 'end', 'font-size': 12, fill: 'currentColor', text: '' }, tl);
+  // segments: [row(0-3 warp, 4 = ALU), t0, t1, kind, step, scenario]
+  const full = [
+    [0, 0, 2, 'c', 1], [0, 2, 8, 'w', 1], [4, 0, 2, 'a', 1],
+    [1, 2, 4, 'c', 2], [1, 4, 10, 'w', 2], [4, 2, 4, 'a', 2],
+    [2, 4, 6, 'c', 3], [2, 6, 12, 'w', 3], [3, 6, 8, 'c', 3], [3, 8, 14, 'w', 3], [4, 4, 8, 'a', 3],
+    [0, 8, 10, 'c', 4], [1, 10, 12, 'c', 4], [2, 12, 14, 'c', 4], [3, 14, 16, 'c', 4], [4, 8, 16, 'a', 4]
+  ];
+  const lone = [[0, 0, 2, 'c'], [0, 2, 8, 'w'], [0, 8, 10, 'c'], [0, 10, 16, 'w'], [0, 16, 18, 'c'], [4, 0, 2, 'a'], [4, 2, 8, 'i'], [4, 8, 10, 'a'], [4, 10, 16, 'i'], [4, 16, 18, 'a']];
+  const col = { c: GREEN, w: GREY, a: GREEN, i: RED };
+  const mk = (s, tag) => S('rect', { class: 'seg hide', x: X(s[1]), y: (s[0] === 4 ? 270 : rowY[s[0]] - 12), width: X(s[2]) - X(s[1]) - 2, height: 24, rx: 3, fill: col[s[3]], opacity: 1, 'data-k': tag }, segG);
+  const fullEl = full.map(s => mk(s, 'f')), loneEl = lone.map(s => mk(s, 'l'));
+  const steps = [
+    { zh: '一个 SM 车间里同时驻留 4 排工人（Warp A–D），由班长（Warp Scheduler）每拍挑一排发指令。', en: 'One SM workshop holds 4 rows of workers (warps A–D). Each cycle the foreman (warp scheduler) picks one row to issue.' },
+    { zh: 'Warp A 先算了一会儿，然后要去大仓库（HBM）取料：一趟要数百个时钟周期，只能干等（灰色）。', en: 'Warp A computes for a bit, then needs data from the warehouse (HBM): hundreds of cycles away, so it just waits (grey).' },
+    { zh: '班长不陪着等：立刻切到已就绪的 Warp B。切换几乎零成本，因为每排的“手”（寄存器）一直留在车间里。', en: 'The foreman does not wait with it: he switches straight to ready warp B. Switching is almost free because every row keeps its own hands (registers) on site.' },
+    { zh: 'B 也去取料了，再换 C、D。四排轮流，计算单元（ALU）一直是绿的。', en: 'B goes for data too, so C and D take turns. With four rows rotating, the math units (ALU) stay green.' },
+    { zh: 'A 的料到了，接着算；B、C、D 依次回来。等料时间被别人的计算填满了，这就是延迟隐藏。', en: "A's data arrives and it carries on; B, C, D return in turn. Each row's wait is filled by others' work: that is latency hiding." },
+    { zh: '反例：如果寄存器或 Shared Memory 用太多，车间只能驻留 1 排（低 Occupancy），等料时 ALU 只能空转（红色）。', en: 'Counter-example: if each row uses too many registers or too much shared memory, only one row fits (low occupancy) and the ALU idles while it waits (red).' }
+  ];
+  const stat = (i, r) => {
+    if (i === 5) return r === 0 ? L('运行/等待', 'run/wait') : L('驻留不下', 'no room');
+    const tbl = [['', '', '', ''], ['等料', '就绪', '就绪', '就绪'], ['等料', '运行', '就绪', '就绪'], ['等料', '等料', '等料', '运行'], ['运行', '等料', '等料', '等料']][i];
+    const en = { '等料': 'waiting', '就绪': 'ready', '运行': 'running', '': '' };
+    return L(tbl[r], en[tbl[r]]);
+  };
+  const render = i => {
+    axisT.textContent = L('时间（时钟周期，示意）', 'time (cycles, schematic)');
+    fullEl.forEach((e, k) => e.classList.toggle('hide', i === 5 || full[k][4] > i));
+    loneEl.forEach(e => e.classList.toggle('hide', i !== 5));
+    const runRow = [-1, 0, 1, 3, 0, 0][i];
+    names.forEach((n, r) => {
+      const absent = i === 5 && r > 0;
+      ws[r].forEach(c => { c.setAttribute('fill', absent ? '#e5e7eb' : (r === runRow ? GREEN : '#ffffff')); c.setAttribute('stroke', absent ? GREY : BLUE); });
+      st[r].textContent = stat(i, r);
+      st[r].setAttribute('fill', /等料|waiting|驻留|no room/.test(st[r].textContent) ? RED : 'currentColor');
+    });
+    pointer.setAttribute('opacity', runRow < 0 ? 0 : 1); if (runRow >= 0) pointer.setAttribute('y', rowY[runRow] - 17);
+  };
+  FA.player('#a2', { steps, render, interval: 2900 });
+}
+</script>
+</body>
+</html>

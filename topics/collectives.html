@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>集合通信原语 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .crate rect{transition:fill .5s,stroke .5s,opacity .5s}
+#a1 .crate text{transition:fill .5s}
+#a1 .arc{transition:opacity .4s;stroke-dasharray:7 6;animation:a1flow 1s linear infinite}
+#a1 .tab rect{transition:fill .4s}
+#a1 .tab text{transition:fill .4s}
+#a1 .hide{opacity:0}
+@keyframes a1flow{to{stroke-dashoffset:-13}}
+@media (prefers-reduced-motion:reduce){#a1 .arc{animation:none}}
+</style>
+</head>
+<body data-topic="collectives">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">集团有 4 个<b>分厂</b>（4 张 GPU），按<b>同一套图纸</b>各自试生产。每个分厂试完都会写出一摞<b>质检返修单</b>（梯度），而且每摞都按工序分成 4 格（4 个 chunk）。问题来了：图纸只能有一个版本，4 个分厂的返修意见必须<b>加在一起</b>，再让每个分厂都拿到同一份结果，否则下一轮大家改出来的图纸就不一样了。</p>
+    <p class="zh">集团签约的<b>物流公司</b>（NCCL）不接受“随便寄”，只提供几种<b>标准物流服务</b>：<b>广播</b>——总厂把新图纸复印给每个分厂；<b>汇总</b>——大家把单子寄到总厂加起来；<b>全汇总</b>——加完后人人一份；<b>分片汇总</b>——每个分厂只负责把“第 k 格”加总；<b>全收集</b>——每个分厂把自己那格复印给所有人；<b>互换</b>——每个分厂把零件按目的地分好，一对一交换。</p>
+    <p class="zh">关键在于：这些服务可以<b>拼起来</b>。“分片汇总 + 全收集”恰好等于“全汇总”，而且每个分厂只需要寄出约 2 份货的量，不管集团有多少分厂。规矩也很严：所有分厂必须<b>同时、按同样顺序</b>办理同一种业务，有一家没来，其他人就在门口<b>一直等</b>。</p>
+    <p class="en">The group runs 4 <b>branch plants</b> (4 GPUs), each trial-building from the <b>same blueprint</b>. After each trial, every plant writes a stack of <b>correction notes</b> (gradients), filed in 4 slots (4 chunks). The blueprint can only have one version, so the notes from all 4 plants must be <b>added together</b> and every plant must get the same result. Otherwise the plants would drift apart next round.</p>
+    <p class="en">The contracted <b>logistics company</b> (NCCL) doesn't do ad-hoc parcels. It sells a few <b>standard services</b>: <b>broadcast</b> (HQ copies the new blueprint to everyone), <b>reduce</b> (everyone mails notes to HQ to be summed), <b>all-reduce</b> (summed, and everyone gets a copy), <b>reduce-scatter</b> (each plant sums just “slot k”), <b>all-gather</b> (each plant copies its slot to everyone), and <b>all-to-all</b> (each plant sorts parts by destination and swaps one-to-one).</p>
+    <p class="en">The trick is that the services <b>compose</b>. Reduce-scatter followed by all-gather is exactly an all-reduce, and each plant ships only about 2 loads of goods no matter how many plants there are. The rules are strict too: every plant must request the <b>same service in the same order</b>. If one plant doesn't show up, the others <b>wait at the gate forever</b>.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">集合通信</span><span class="en">Collectives</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">一个分厂</span><span class="en">One branch plant</span></td><td>Rank / GPU</td><td><span class="zh">一般一卡一进程</span><span class="en">Usually one process per GPU</span></td></tr>
+      <tr><td><span class="zh">签了同一份物流合同的分厂</span><span class="en">Plants on the same logistics contract</span></td><td>Communicator / process group</td><td><span class="zh">DP、TP、PP 各有自己的组</span><span class="en">DP, TP, PP each get their own group</span></td></tr>
+      <tr><td><span class="zh">标准物流服务</span><span class="en">A standard shipping service</span></td><td>Collective (Broadcast, All-Reduce …)</td><td><span class="zh">只有几种，组合出一切</span><span class="en">Only a few; they compose into everything</span></td></tr>
+      <tr><td><span class="zh">返修单按格分 4 份</span><span class="en">Notes filed in 4 slots</span></td><td>Chunk（tensor 切成 N 块）</td><td><span class="zh">Reduce-Scatter / Ring 的基本单位</span><span class="en">The unit of Reduce-Scatter and Ring</span></td></tr>
+      <tr><td><span class="zh">把单子加在一起</span><span class="en">Adding the notes up</span></td><td>Reduction op: SUM / MAX / AVG</td><td><span class="zh">DDP 用 SUM 再除以 world size</span><span class="en">DDP sums, then divides by world size</span></td></tr>
+      <tr><td><span class="zh">总厂</span><span class="en">HQ plant</span></td><td>Root rank</td><td><span class="zh">只有 Broadcast / Reduce 有 root</span><span class="en">Only Broadcast / Reduce have a root</span></td></tr>
+      <tr><td><span class="zh">所有分厂同时办同一业务</span><span class="en">All plants request the same service together</span></td><td><span class="zh">集合调用顺序一致</span><span class="en">Same collective, same order on all ranks</span></td><td><span class="zh">不一致不会报错，而是挂死</span><span class="en">A mismatch hangs instead of erroring</span></td></tr>
+      <tr><td><span class="zh">每单起步价 + 按重量计费</span><span class="en">Fixed fee per shipment + price per kg</span></td><td>T = α + S / B</td><td><span class="zh">小单看起步价，大单看重量</span><span class="en">Small jobs pay latency, big jobs pay bandwidth</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：六种标准物流</span><span class="en">Animation: six standard services</span></h2>
+  <p class="zh">4 个分厂，每个分厂的货分 4 格。字母表示来自哪个分厂（a=GPU0 … d=GPU3），数字表示第几格，Σ 表示 4 家已经加在一起。上方弧线是向右寄，下方弧线是向左寄。</p>
+  <p class="en">4 plants, each with goods in 4 slots. The letter says which plant it came from (a = GPU0 … d = GPU3), the digit is the slot, and Σ means all 4 plants have been summed. Arcs above ship to the right, arcs below ship to the left.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 420" role="img" aria-label="Collective primitives animation">
+      <defs>
+        <marker id="c1ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="#0369a1"/></marker>
+      </defs>
+      <g id="c1tabs"></g>
+      <g id="c1arcs"></g>
+      <g id="c1plants"></g>
+      <text id="c1f" x="450" y="402" text-anchor="middle" font-size="16" font-weight="700" fill="currentColor"></text>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>集合通信（Collective Communication）</b>是一组进程（rank）<b>共同参与</b>的通信操作：所有 rank 用相同参数调用同一个函数，数据按固定模式在它们之间流动，可能伴随归约运算。它和点对点 Send/Recv 不同：用户描述“结果是什么”，库（NCCL、Gloo、MPI）决定“怎么走”。</p>
+  <p class="en">A <b>collective</b> is a communication operation that a whole group of processes (ranks) <b>joins together</b>: every rank calls the same function with matching arguments, and data moves among them in a fixed pattern, sometimes with a reduction. Unlike point-to-point send/recv, you describe <b>what the result is</b>; the library (NCCL, Gloo, MPI) decides <b>how it travels</b>.</p>
+  <h3><span class="zh">两个维度分类</span><span class="en">Two ways to classify them</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">原语</span><span class="en">Primitive</span></th><th><span class="zh">谁发 → 谁收</span><span class="en">Who sends → who receives</span></th><th><span class="zh">归约？</span><span class="en">Reduce?</span></th><th><span class="zh">训练中的用途</span><span class="en">Use in training</span></th></tr></thead>
+    <tbody>
+      <tr><td>Broadcast</td><td><span class="zh">1 → 全部</span><span class="en">1 → all</span></td><td><span class="zh">否</span><span class="en">No</span></td><td><span class="zh">rank 0 加载权重后同步给所有卡；下发配置</span><span class="en">Rank 0 loads weights and syncs everyone; config</span></td></tr>
+      <tr><td>Reduce</td><td><span class="zh">全部 → 1</span><span class="en">all → 1</span></td><td><span class="zh">是</span><span class="en">Yes</span></td><td><span class="zh">把指标汇总到主节点</span><span class="en">Collect metrics on the main rank</span></td></tr>
+      <tr><td>All-Reduce</td><td><span class="zh">全部 → 全部（同一结果）</span><span class="en">all → all (same result)</span></td><td><span class="zh">是</span><span class="en">Yes</span></td><td><span class="zh">DDP 梯度同步；TP 层输出求和</span><span class="en">DDP gradient sync; summing TP layer outputs</span></td></tr>
+      <tr><td>Reduce-Scatter</td><td><span class="zh">全部 → 全部（各得 1/N）</span><span class="en">all → all (each gets 1/N)</span></td><td><span class="zh">是</span><span class="en">Yes</span></td><td><span class="zh">ZeRO/FSDP 梯度分片；序列并行</span><span class="en">ZeRO/FSDP gradient shards; sequence parallel</span></td></tr>
+      <tr><td>All-Gather</td><td><span class="zh">全部 → 全部（拼成整体）</span><span class="en">all → all (concatenate)</span></td><td><span class="zh">否</span><span class="en">No</span></td><td><span class="zh">FSDP 按需拼回参数；TP 激活拼接</span><span class="en">FSDP rebuilds params on demand; TP activations</span></td></tr>
+      <tr><td>All-to-All</td><td><span class="zh">每个 → 每个（各不相同）</span><span class="en">each → each (all different)</span></td><td><span class="zh">否</span><span class="en">No</span></td><td><span class="zh">MoE token 分发 / 回收（EP）</span><span class="en">MoE token dispatch / combine (EP)</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">两条恒等式</span><span class="en">Two identities</span></h3>
+  <div class="formula">All-Reduce = Reduce-Scatter + All-Gather</div>
+  <div class="formula">All-Reduce = Reduce + Broadcast</div>
+  <p class="zh">第一条是带宽最优的拆法：每个 rank 只负责 1/N 的归约，Ring All-Reduce 正是“先 Reduce-Scatter（N−1 步）再 All-Gather（N−1 步）”。第二条概念上成立，但 root 一个人要收 N 份、发 N 份，会变成瓶颈。注意这只说明<b>数据运动结构</b>可以这样分解，不代表框架真的调用两个 API；但 ZeRO/FSDP 正是把两半<b>拆开在不同时刻</b>用。</p>
+  <p class="en">The first is the bandwidth-optimal split: each rank reduces only 1/N of the data. Ring all-reduce is literally “reduce-scatter (N−1 steps), then all-gather (N−1 steps)”. The second is true in concept, but the root must receive N copies and send N copies, so it becomes the bottleneck. These describe how <b>data movement</b> decomposes, not that a framework calls two APIs; ZeRO/FSDP, however, really do use the two halves <b>at different times</b>.</p>
+  <h3><span class="zh">通信量（N 个 rank，每个持有 M 字节）</span><span class="en">Traffic (N ranks, M bytes each)</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">原语</span><span class="en">Primitive</span></th><th><span class="zh">每 rank 发送</span><span class="en">Sent per rank</span></th><th><span class="zh">每 rank 接收</span><span class="en">Received per rank</span></th><th><span class="zh">时间（忽略 α）</span><span class="en">Time (ignoring α)</span></th></tr></thead>
+    <tbody>
+      <tr><td>Broadcast</td><td><span class="zh">root：M</span><span class="en">root: M</span></td><td>M</td><td><span class="zh">树形 ≈ log N · M/β；流水线化后 ≈ M/β</span><span class="en">tree ≈ log N · M/β; ≈ M/β when pipelined</span></td></tr>
+      <tr><td>All-Reduce (Ring)</td><td>2(N−1)/N · M</td><td>2(N−1)/N · M</td><td>≈ 2M/β</td></tr>
+      <tr><td>Reduce-Scatter</td><td>(N−1)/N · M</td><td>(N−1)/N · M</td><td>≈ M/β</td></tr>
+      <tr><td>All-Gather<span class="zh">（每 rank 贡献 M）</span><span class="en"> (each rank contributes M)</span></td><td>(N−1) · M</td><td>(N−1) · M</td><td>≈ N·M/β</td></tr>
+      <tr><td>All-to-All</td><td>(N−1)/N · M</td><td>(N−1)/N · M</td><td><span class="zh">≈ M/β，但最忙的 rank 决定尾巴</span><span class="en">≈ M/β, but the busiest rank sets the tail</span></td></tr>
+    </tbody>
+  </table></div>
+  <ul class="zh">
+    <li><b>All-Reduce 的每卡通信量约 2M，与 N 几乎无关</b>——加卡不会让每卡多寄货，这是数据并行能扩展的根本原因。</li>
+    <li><b>All-Gather 的输出随 N 线性变大</b>（总量 O(N²)），这也是 TP 组不宜太大的原因之一。</li>
+    <li>Reduce-Scatter 正好是 All-Reduce 的一半工作量：只“归约”，不“收集”。</li>
+    <li>所有原语都满足 <b>T ≈ α + S/B</b>：小消息（KB 级）被启动延迟 α 主导，大消息（MB–GB 级）被带宽主导。所以 DDP 要把小梯度<b>打包成桶</b>再通信。</li>
+  </ul>
+  <ul class="en">
+    <li><b>All-reduce costs about 2M per rank, almost independent of N.</b> Adding GPUs doesn't make each one ship more, which is why data parallelism scales.</li>
+    <li><b>All-gather output grows linearly with N</b> (O(N²) in total), one reason TP groups stay small.</li>
+    <li>Reduce-scatter is exactly half the work of all-reduce: reduce, no gather.</li>
+    <li>Every primitive follows <b>T ≈ α + S/B</b>: tiny messages (KB) are dominated by the start-up latency α, large ones (MB–GB) by bandwidth. That is why DDP <b>packs small gradients into buckets</b>.</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：用数字跑一遍</span><span class="en">Example: run it with numbers</span></h2>
+  <p class="zh">4 张卡，每张持有长度 4 的向量：GPU0 = [1,2,3,4]，GPU1 = [10,20,30,40]，GPU2 = [100,200,300,400]，GPU3 = [1000,2000,3000,4000]。</p>
+  <p class="en">4 GPUs, each holding a length-4 vector: GPU0 = [1,2,3,4], GPU1 = [10,20,30,40], GPU2 = [100,200,300,400], GPU3 = [1000,2000,3000,4000].</p>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">操作</span><span class="en">Operation</span></th><th><span class="zh">GPU0 得到</span><span class="en">GPU0 ends with</span></th><th><span class="zh">GPU2 得到</span><span class="en">GPU2 ends with</span></th></tr></thead>
+    <tbody>
+      <tr><td>Broadcast(root=0)</td><td>[1,2,3,4]</td><td>[1,2,3,4]</td></tr>
+      <tr><td>Reduce(root=0, SUM)</td><td>[1111,2222,3333,4444]</td><td><span class="zh">不变 / 未定义</span><span class="en">unchanged / undefined</span></td></tr>
+      <tr><td>All-Reduce(SUM)</td><td>[1111,2222,3333,4444]</td><td>[1111,2222,3333,4444]</td></tr>
+      <tr><td>Reduce-Scatter(SUM)</td><td>[1111]</td><td>[3333]</td></tr>
+      <tr><td><span class="zh">再 All-Gather</span><span class="en">then All-Gather</span></td><td>[1111,2222,3333,4444]</td><td>[1111,2222,3333,4444]</td></tr>
+      <tr><td>All-to-All</td><td>[1,10,100,1000]</td><td>[3,30,300,3000]</td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">All-to-All 相当于把 4×4 的表<b>转置</b>：GPU k 收到每张卡的第 k 格。MoE 里第 k 格就是“要送给专家 k 的 token”。</p>
+  <p class="en">All-to-all is a <b>transpose</b> of the 4×4 table: GPU k receives slot k from every card. In MoE, slot k is “the tokens headed for expert k”.</p>
+  <pre><code>import torch, torch.distributed as dist
+rank, N = dist.get_rank(), dist.get_world_size()
+x = torch.arange(1, 5, device="cuda", dtype=torch.float32) * 10 ** rank  # [1,2,3,4]*10^rank
+
+y = x.clone(); dist.all_reduce(y, op=dist.ReduceOp.SUM)        # [1111, 2222, 3333, 4444]
+shard = torch.empty(1, device="cuda"); dist.reduce_scatter_tensor(shard, x)  # rank k: chunk k summed
+full = torch.empty(4, device="cuda");  dist.all_gather_into_tensor(full, shard)  # == y
+assert torch.equal(full, y)                                     # RS + AG == All-Reduce
+t = torch.empty(4, device="cuda");     dist.all_to_all_single(t, x)           # rank 0: [1,10,100,1000]
+# run with exactly 4 ranks (torchrun --nproc-per-node=4)</code></pre>
+  <h3><span class="zh">估算通信时间（示意）</span><span class="en">Estimating comm time (illustrative)</span></h3>
+  <p class="zh">假设：8 张 H100 SXM 纯数据并行训练 7B 模型，BF16 梯度 M = 7×10⁹ × 2 B = 14 GB。Ring All-Reduce 每卡发送 2×(8−1)/8 × 14 = <b>24.5 GB</b>（同时也接收 24.5 GB）。H100 的 NVLink 标称 900 GB/s 是<b>双向合计</b>，单向约 450 GB/s，所以理想下限 ≈ 24.5 / 450 ≈ <b>54 ms</b>；实测 busbw 总低于标称值，真实时间会更长。若一步前向+反向需 400 ms（假设值），不重叠时通信约占 54 / (400+54) ≈ <b>12%</b>；换成每卡一张 400 Gb/s（≈50 GB/s 单向）网卡的跨机通信，同样的数据要约 0.49 s，比计算还长——这就是为什么要分桶重叠、分层 All-Reduce 和 ZeRO 分片。</p>
+  <p class="en">Assume pure data parallelism of a 7B model on 8 H100 SXM GPUs: BF16 gradients M = 7×10⁹ × 2 B = 14 GB. Ring all-reduce sends 2×(8−1)/8 × 14 = <b>24.5 GB</b> per GPU (and receives 24.5 GB at the same time). H100's NVLink figure of 900 GB/s is the <b>bidirectional total</b>, about 450 GB/s each way, so the ideal lower bound is ≈ 24.5 / 450 ≈ <b>54 ms</b>; measured busbw is always below the spec, so real time is longer. If forward + backward takes 400 ms (an assumed value), un-overlapped comm is about 54 / (400 + 54) ≈ <b>12%</b> of the step. Over one 400 Gb/s NIC per GPU (≈ 50 GB/s each way) the same data takes about 0.49 s, longer than the compute. That is why bucketed overlap, hierarchical all-reduce and ZeRO sharding exist.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>以为 All-Reduce 默认求平均。</b>SUM 之后要除以 world size（或用 AVG），否则学习率等效放大 N 倍。</li>
+    <li><b>把 All-Gather 当成便宜操作。</b>每卡接收 (N−1)·M，组越大越贵。</li>
+    <li><b>不同 rank 调用顺序不同。</b>某个 rank 走了 if 分支少调一次，或一个调 All-Reduce 另一个调 Broadcast，结果是所有人挂起直到 watchdog 超时。</li>
+    <li><b>用 Reduce + Broadcast 实现 All-Reduce。</b>root 收发 N 份，成为单点瓶颈；Ring/Tree 才能让所有链路同时干活。</li>
+    <li><b>只看 All-to-All 的平均量。</b>MoE 热点专家让最忙的那张卡决定整步时间。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Assuming all-reduce averages.</b> After SUM you must divide by world size (or use AVG); otherwise the effective learning rate is N× larger.</li>
+    <li><b>Treating all-gather as cheap.</b> Each rank receives (N−1)·M; the bigger the group, the costlier.</li>
+    <li><b>Different call orders on different ranks.</b> One rank skips a call inside an if, or calls Broadcast while others call All-Reduce: everyone hangs until the watchdog timeout.</li>
+    <li><b>Building all-reduce from reduce + broadcast.</b> The root sends and receives N copies and becomes the bottleneck; ring/tree keep all links busy.</li>
+    <li><b>Looking only at average all-to-all volume.</b> With a hot MoE expert, the busiest GPU sets the step time.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：为什么 All-Reduce 可以拆成 Reduce-Scatter + All-Gather？这有什么用？</span><span class="en">Interview: why can all-reduce be split into reduce-scatter + all-gather, and why does it matter?</span></summary><div>
+    <p class="zh">Reduce-Scatter 让每个 rank 得到 1/N 片的完整归约结果；All-Gather 再把这 N 片交换给所有人，于是人人拿到完整结果。用处：①Ring 算法就是这样实现的，每卡只需收发约 2(N−1)/N·M，带宽最优；②ZeRO-2/FSDP 只做前半段（每卡只保存自己那片梯度并更新自己那片参数），等需要时再 All-Gather 参数，从而省显存。</p>
+    <p class="en">Reduce-scatter gives each rank 1/N of the fully reduced result; all-gather then shares those N pieces so everyone has the whole thing. Why it matters: (1) the ring algorithm works exactly this way, so each rank moves only about 2(N−1)/N·M, which is bandwidth-optimal; (2) ZeRO-2/FSDP stop after the first half (each rank keeps and updates only its gradient shard) and all-gather parameters only when needed, saving memory.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：DP、TP、PP、EP 分别主要用什么通信？</span><span class="en">Interview: which collective does each of DP, TP, PP and EP mainly use?</span></summary><div>
+    <p class="zh">DP：梯度 All-Reduce（ZeRO/FSDP 为 Reduce-Scatter + All-Gather）；TP：每层前向/反向的 All-Reduce（序列并行时拆成 Reduce-Scatter / All-Gather），高频且延迟敏感，所以放在 NVLink 域内；PP：相邻 stage 之间的 Send/Recv；EP（MoE）：token 的 All-to-All 分发与回收。</p>
+    <p class="en">DP: gradient all-reduce (reduce-scatter + all-gather under ZeRO/FSDP). TP: an all-reduce per layer in forward and backward (split into reduce-scatter / all-gather with sequence parallelism); frequent and latency-sensitive, so it stays inside the NVLink domain. PP: send/recv between neighbouring stages. EP (MoE): all-to-all to dispatch and combine tokens.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：为什么数据并行加卡后每卡通信量不涨？</span><span class="en">Interview: why doesn't per-GPU traffic grow when you add data-parallel GPUs?</span></summary><div>
+    <p class="zh">Ring All-Reduce 每卡收发 2(N−1)/N·M，N 从 8 到 1024，系数从 1.75 只涨到 1.998，几乎不变。变差的是延迟项：步数 2(N−1) 线性增加，以及跨节点慢链路和慢节点。这就是大集群要用 Tree、层次化 All-Reduce 和拓扑感知的原因。</p>
+    <p class="en">Ring all-reduce moves 2(N−1)/N·M per rank. Going from N = 8 to 1024 only moves the factor from 1.75 to 1.998. What gets worse is latency: 2(N−1) steps grow linearly, plus slow inter-node links and stragglers. That is why large clusters use tree, hierarchical all-reduce and topology awareness.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">物流公司只卖六种标准服务；“分片汇总 + 全收集 = 全汇总”，每个分厂只寄约 2 份货，但大家必须同时来办同一种业务。</p>
+  <p class="en">The logistics firm sells six standard services; reduce-scatter + all-gather = all-reduce, each plant ships about 2 loads, and everyone must request the same service at the same time.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="ring-tree,nccl,comm-overlap,cluster-network,data-parallel,zero,fsdp,tensor-parallel,expert-parallel"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/">NCCL User Guide (Collective Operations)</a> — NVIDIA</li><li><a href="https://docs.pytorch.org/docs/stable/distributed.html">torch.distributed documentation</a> — PyTorch</li><li><a href="https://arxiv.org/abs/1910.02054">ZeRO: Memory Optimizations Toward Training Trillion Parameter Models</a> — Rajbhandari et al., 2019</li><li>Optimization of Collective Communication Operations in MPICH — Thakur, Rabenseifner, Gropp, 2005</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const tabsG = document.getElementById('c1tabs'), arcsG = document.getElementById('c1arcs');
+  const plantsG = document.getElementById('c1plants'), fT = document.getElementById('c1f');
+  const DEPT = '#0369a1';
+  const col = ['#1d5fd6', '#15803d', '#c2410c', '#7a3fd1'];
+  const L = ['a', 'b', 'c', 'd'];
+  const names = ['Broadcast', 'Reduce', 'All-Reduce', 'Reduce-Scatter', 'All-Gather', 'All-to-All'];
+  const tabs = names.map((n, i) => {
+    const g = S('g', { class: 'tab' }, tabsG);
+    const r = S('rect', { x: 14 + i * 147, y: 10, width: 138, height: 32, rx: 16, fill: 'none', stroke: DEPT, 'stroke-width': 1.5 }, g);
+    const t = S('text', { x: 83 + i * 147, y: 31, 'text-anchor': 'middle', 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: n }, g);
+    return { r, t };
+  });
+  const X = k => 25 + k * 220, CX = k => X(k) + 95;
+  const crates = [];
+  for (let k = 0; k < 4; k++) {
+    const x = X(k);
+    S('path', { d: `M${x} 165 L${x} 140 L${x + 40} 152 L${x + 40} 140 L${x + 80} 152 L${x + 80} 140 L${x + 120} 152 L${x + 120} 165 Z`, fill: '#22313f', opacity: .85 }, plantsG);
+    S('rect', { x: x + 150, y: 128, width: 16, height: 37, fill: '#22313f', opacity: .85 }, plantsG);
+    S('rect', { x: x, y: 165, width: 190, height: 115, rx: 6, fill: col[k], 'fill-opacity': .07, stroke: col[k], 'stroke-width': 2 }, plantsG);
+    S('text', { x: x + 10, y: 186, 'font-size': 14, 'font-weight': 700, fill: col[k], text: 'GPU ' + k + '  (' + L[k] + ')' }, plantsG);
+    const row = [];
+    for (let j = 0; j < 4; j++) {
+      const g = S('g', { class: 'crate' }, plantsG);
+      const cx = x + 12 + j * 43;
+      const r = S('rect', { x: cx, y: 210, width: 38, height: 38, rx: 4, fill: '#fff', stroke: '#9aa6b2', 'stroke-width': 1.5 }, g);
+      S('line', { x1: cx, y1: 222, x2: cx + 38, y2: 222, stroke: '#000', 'stroke-opacity': .15 }, g);
+      const t = S('text', { x: cx + 19, y: 241, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#fff', text: '' }, g);
+      S('text', { x: cx + 19, y: 266, 'text-anchor': 'middle', 'font-size': 11, fill: 'currentColor', opacity: .6, text: '#' + j }, plantsG);
+      row.push({ r, t });
+    }
+    crates.push(row);
+  }
+  // arcs: i<j above, i>j below
+  const arcs = {};
+  for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) {
+    if (i === j) continue;
+    const d = Math.abs(i - j), h = 2 * (18 + 17 * d);
+    let p;
+    if (i < j) p = `M${CX(i) + 6 + 5 * j} 138 Q${(CX(i) + CX(j)) / 2} ${138 - h} ${CX(j) - 6 - 5 * i} 138`;
+    else p = `M${CX(i) - 6 - 5 * j} 284 Q${(CX(i) + CX(j)) / 2} ${284 + h} ${CX(j) + 6 + 5 * i} 284`;
+    arcs[i + '-' + j] = S('path', { class: 'arc hide', d: p, fill: 'none', stroke: DEPT, 'stroke-width': 2, 'marker-end': 'url(#c1ah)' }, arcsG);
+  }
+  const own = k => [0, 1, 2, 3].map(j => ({ l: L[k] + j, c: col[k] }));
+  const sig = j => ({ l: 'Σ' + j, c: '#22313f', tc: '#ffc400' });
+  const all = () => Object.keys(arcs);
+  const steps = [
+    { zh: '起点：4 个分厂各有自己的 4 格货（返修单），颜色表示来源。所有人加入同一个通信组（communicator）。', en: 'Start: each of the 4 plants has its own 4 slots of goods (correction notes); colour shows the origin. All of them join one communicator.' },
+    { zh: 'Broadcast（广播）：总厂 GPU0 把自己的货复印给每个分厂。一发多收，不做加法。用于初始化时同步权重。', en: 'Broadcast: HQ plant GPU0 copies its goods to every plant. One sender, many receivers, no adding. Used to sync weights at start-up.' },
+    { zh: 'Reduce（汇总）：所有分厂把货寄到总厂，总厂逐格相加得到 Σ。只有 root 拿到结果，root 收件压力最大。', en: 'Reduce: every plant ships to HQ, which adds slot by slot into Σ. Only the root gets the result, and it takes the heaviest inbound load.' },
+    { zh: 'All-Reduce（全汇总）：逐格求和后，每个分厂都拿到同一份 Σ0–Σ3。这就是 DDP 的梯度同步。', en: 'All-Reduce: slots are summed and every plant ends with the same Σ0–Σ3. This is DDP gradient sync.' },
+    { zh: 'Reduce-Scatter（分片汇总）：GPU k 只负责第 k 格，其他分厂把第 k 格寄给它。结果每家只有 1/N 的 Σ。', en: 'Reduce-Scatter: GPU k owns slot k only; the others ship slot k to it. Each plant ends with 1/N of the sum.' },
+    { zh: 'All-Gather（全收集）：每家拿着自己的一格，复印给所有人，最后人人有完整的 4 格。不做加法，只拼接。', en: 'All-Gather: each plant holds one slot and copies it to everyone, so all end with all 4 slots. No adding, just concatenation.' },
+    { zh: '把两步拼起来：先 Reduce-Scatter 得到各自的 Σk，再 All-Gather 交换 Σk，结果和 All-Reduce 完全一样。Ring 算法、ZeRO/FSDP 都靠这个恒等式。', en: 'Compose them: reduce-scatter gives each plant its Σk, all-gather swaps the Σk, and the result equals all-reduce exactly. Ring and ZeRO/FSDP rely on this identity.' },
+    { zh: 'All-to-All（互换）：每个分厂把第 j 格寄给 GPU j，相当于整张表转置。MoE 用它把 token 送到对应专家；最忙的那条线路决定耗时。', en: 'All-to-All: each plant ships slot j to GPU j, a transpose of the whole table. MoE uses it to send tokens to their experts; the busiest lane sets the time.' }
+  ];
+  const plan = [
+    { st: k => own(k), arcs: [], tab: [], f: 'each GPU k holds its own chunks k0 … k3' },
+    { st: () => own(0), arcs: ['0-1', '0-2', '0-3'], tab: [0], f: 'Broadcast(root=0):  out_k = in_0' },
+    { st: k => k === 0 ? [0, 1, 2, 3].map(sig) : own(k), arcs: ['1-0', '2-0', '3-0'], tab: [1], f: 'Reduce(root=0):  out_0 = a + b + c + d' },
+    { st: () => [0, 1, 2, 3].map(sig), arcs: all(), tab: [2], f: 'All-Reduce:  out_k = a + b + c + d   for every k' },
+    { st: k => [0, 1, 2, 3].map(j => j === k ? sig(j) : null), arcs: all(), tab: [3], f: 'Reduce-Scatter:  GPU k gets Σ of chunk k  (1/N each)' },
+    { st: () => [0, 1, 2, 3].map(j => ({ l: L[j] + j, c: col[j] })), arcs: all(), tab: [4], f: 'All-Gather:  everyone gets [a0, b1, c2, d3]' },
+    { st: () => [0, 1, 2, 3].map(sig), arcs: all(), tab: [2, 3, 4], f: 'Reduce-Scatter + All-Gather = All-Reduce' },
+    { st: k => [0, 1, 2, 3].map(j => ({ l: L[j] + k, c: col[j] })), arcs: all(), tab: [5], f: 'All-to-All:  GPU k gets chunk k from everyone (transpose)' }
+  ];
+  const render = i => {
+    const p = plan[i];
+    for (let k = 0; k < 4; k++) {
+      const s = p.st(k);
+      for (let j = 0; j < 4; j++) {
+        const c = crates[k][j], v = s[j];
+        if (v) {
+          c.r.setAttribute('fill', v.c); c.r.setAttribute('stroke', v.c); c.r.removeAttribute('stroke-dasharray');
+          c.t.textContent = v.l; c.t.setAttribute('fill', v.tc || '#fff');
+        } else {
+          c.r.setAttribute('fill', 'transparent'); c.r.setAttribute('stroke', '#9aa6b2'); c.r.setAttribute('stroke-dasharray', '4 3');
+          c.t.textContent = '';
+        }
+      }
+    }
+    Object.keys(arcs).forEach(key => arcs[key].classList.toggle('hide', p.arcs.indexOf(key) < 0));
+    tabs.forEach((t, k) => {
+      const on = p.tab.indexOf(k) >= 0;
+      t.r.setAttribute('fill', on ? DEPT : 'none');
+      t.t.setAttribute('fill', on ? '#fff' : 'currentColor');
+    });
+    fT.textContent = p.f;
+  };
+  FA.player('#a1', { steps, render, interval: 3200 });
+}
+</script>
+</body>
+</html>

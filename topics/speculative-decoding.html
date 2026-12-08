@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>推测解码 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .card{transition:opacity .5s}
+#a1 .seg{transition:opacity .5s}
+#a1 .hide{opacity:0}
+#a2 .calc{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px 16px;padding:14px 16px;border-top:1px solid var(--line);background:var(--panel)}
+#a2 label{display:flex;flex-direction:column;font-size:13.5px;font-weight:600;gap:4px}
+#a2 input{width:100%;min-height:32px}
+#a2 .out{padding:12px 16px;font-size:16px;border-top:1px solid var(--line)}
+#a2 .out b{font-variant-numeric:tabular-nums}
+#a2 .b{transition:height .4s,y .4s}
+</style>
+</head>
+<body data-topic="speculative-decoding">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">老师傅（目标大模型）手艺好但出货慢：每出<b>一件</b>货，叉车都要把整套模具从大仓库拉一趟（decode 受显存带宽限制），冲压机只冲一下就闲着。冲压机的力气大部分浪费了。</p>
+    <p class="zh">厂长给他配了个<b>学徒</b>（草稿模型 / Draft）。学徒模具小、手脚快，先凭经验<b>猜着做 4 件</b>。然后老师傅<b>一趟模具、一次开机</b>把这 4 件同时检查（一次前向并行验证 4 个位置）：从左往右，对的就收下；遇到第一件不对的，老师傅当场给出正确的那件，后面的全部作废。</p>
+    <p class="zh">学徒猜得准时，老师傅一趟出 3–5 件；猜得差时，白白多做了学徒的活和多余的检查。<b>质量不会变</b>，最终每一件都由老师傅拍板（拒绝采样保证分布与目标模型完全相同）。省下来的是<b>串行的趟数</b>。</p>
+    <p class="en">The master craftsman (the target model) is skilled but slow: for <b>every single</b> product the forklift hauls all the molds from the warehouse (decode is bandwidth-bound), and the press works for a moment and then idles. Most of the press's power is wasted.</p>
+    <p class="en">The manager gives him an <b>apprentice</b> (a draft model). With small molds and quick hands, the apprentice <b>guesses ahead and makes 4 items</b>. Then the master checks all 4 in <b>one trip and one press run</b> (one forward pass verifies 4 positions in parallel): left to right, correct items are kept; at the first wrong one the master puts the right item in its place and throws the rest away.</p>
+    <p class="en">When the apprentice guesses well, one master trip yields 3–5 items; when he guesses badly, the apprentice's work and the extra checking are wasted. <b>Quality never changes</b>: the master signs off every item (rejection sampling keeps the output distribution exactly the target's). What you save is the number of <b>serial trips</b>.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">推理系统</span><span class="en">Inference system</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">老师傅</span><span class="en">Master craftsman</span></td><td>Target model</td><td><span class="zh">最终输出完全由它决定</span><span class="en">It alone decides the final output</span></td></tr>
+      <tr><td><span class="zh">学徒先猜 K 件</span><span class="en">Apprentice guesses K items</span></td><td>Draft (K speculative tokens)</td><td><span class="zh">小模型、n-gram、额外解码头、MTP 都可以当学徒</span><span class="en">A small model, n-gram, extra heads or MTP can be the apprentice</span></td></tr>
+      <tr><td><span class="zh">一趟模具同时检查 K 件</span><span class="en">One trip checks K items</span></td><td>Parallel verify (one forward pass)</td><td><span class="zh">一次读权重服务多个位置，提高算术强度</span><span class="en">One weight read serves several positions; higher arithmetic intensity</span></td></tr>
+      <tr><td><span class="zh">对的收下，第一件错的当场改正</span><span class="en">Keep correct ones, fix the first wrong</span></td><td><span class="zh">接受前缀 + 1 个修正 token</span><span class="en">Accepted prefix + 1 corrected token</span></td><td><span class="zh">每轮至少前进 1 个 token</span><span class="en">Every round advances at least 1 token</span></td></tr>
+      <tr><td><span class="zh">猜中的比例</span><span class="en">Share of good guesses</span></td><td><span class="zh">接受率 α / 平均接受长度</span><span class="en">Acceptance rate α / mean accepted length</span></td><td><span class="zh">决定每轮提交多少 token</span><span class="en">Decides tokens committed per round</span></td></tr>
+      <tr><td><span class="zh">作废件的笔记撕掉</span><span class="en">Tear out notes for rejected items</span></td><td>KV rollback</td><td><span class="zh">Paged KV 里只需改逻辑长度 / 释放块</span><span class="en">With paged KV just shrink the length / free blocks</span></td></tr>
+      <tr><td><span class="zh">车间已经满负荷时</span><span class="en">When the shop is already full</span></td><td><span class="zh">大 batch / 高 QPS</span><span class="en">Large batch / high QPS</span></td><td><span class="zh">验证扩张不再免费，收益消失</span><span class="en">Extra verify work is no longer free; the gain disappears</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 1：学徒猜、师傅批</span><span class="en">Animation 1: apprentice guesses, master checks</span></h2>
+  <p class="zh">已有上下文 “GPUs run”。底部时间线：大块 = 师傅一趟（一次目标模型前向），小块 = 学徒一步。</p>
+  <p class="en">Context so far: "GPUs run". Timeline at the bottom: big block = one master trip (a target forward pass), small block = one apprentice step.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 430" role="img" aria-label="Speculative decoding animation">
+      <g id="sd"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 2：加速比计算器</span><span class="en">Animation 2: speedup calculator</span></h2>
+  <p class="zh">按 Leviathan 等人（2023）的简化分析：每个草稿 token 以固定概率 α 独立被接受。柱子是 K = 1…8 时的加速比，红线 = 1（低于它就是变慢）。</p>
+  <p class="en">Using the simplified analysis of Leviathan et al. (2023): each draft token is accepted independently with a fixed probability α. Bars show the speedup for K = 1…8; the red line is 1 (below it you get slower).</p>
+  <div class="anim" id="a2">
+    <div class="stage"><svg viewBox="0 0 900 230" role="img" aria-label="Speedup vs K"><g id="spbar"></g></svg></div>
+    <div class="calc">
+      <label><span class="zh">接受率 α</span><span class="en">Acceptance rate α</span> <span id="vA"></span><input id="iA" type="range" min="0.05" max="0.98" step="0.01" value="0.8"></label>
+      <label><span class="zh">草稿长度 K</span><span class="en">Draft length K</span> <span id="vK"></span><input id="iK" type="range" min="1" max="8" step="1" value="4"></label>
+      <label><span class="zh">草稿一步 / 目标一步 (t_D/t_T)</span><span class="en">Draft step / target step (t_D/t_T)</span> <span id="vC"></span><input id="iC" type="range" min="0" max="0.5" step="0.01" value="0.05"></label>
+      <label><span class="zh">验证每多 1 位置的额外成本 β</span><span class="en">Extra verify cost per position β</span> <span id="vB"></span><input id="iB" type="range" min="0" max="0.3" step="0.01" value="0.03"></label>
+    </div>
+    <div class="out" id="spout"></div>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh">Decode 每步只生成一个 token，矩阵很小，却要把整套权重从显存读一遍：GPU 不是算不动，而是每次只干一点活就得等下一步。推测解码<b>不改变目标模型</b>，用便宜的草稿器先猜 K 个 token，再让目标模型用因果掩码<b>一次前向</b>算出这 K 个位置的分布并验证。它优化的是<b>串行轮数</b>，而不是把模型量化或缩小。</p>
+  <p class="en">Each decode step makes one token with tiny matrices yet reads all weights from memory: the GPU isn't short of compute, it does a little work and then waits for the next step. Speculative decoding <b>doesn't change the target model</b>: a cheap drafter guesses K tokens, and the target computes the distributions at all K positions in <b>one forward pass</b> with a causal mask and verifies them. It cuts the number of <b>serial rounds</b>; it isn't quantizing or shrinking the model.</p>
+  <pre><code>Normal : Target(x)-&gt;t1 -&gt; Target(x,t1)-&gt;t2 -&gt; Target(...)-&gt;t3 -&gt; Target(...)-&gt;t4   # 4 passes
+Spec   : Draft: d1 -&gt; d2 -&gt; d3 -&gt; d4
+         Target: [verify d1..d4 in one pass]
+         Result: longest correct prefix + one target token</code></pre>
+  <h3><span class="zh">接受规则：为什么是“无损”的</span><span class="en">Acceptance rule: why it is "lossless"</span></h3>
+  <p class="zh"><b>Greedy（温度 0）</b>：草稿 token 等于目标 argmax 就接受，从左到右遇到第一个不等就停，用目标 token 替换，后面丢弃。草稿 A B X Y、目标 A B C… → 提交 A B C。</p>
+  <p class="en"><b>Greedy (temperature 0)</b>: accept a draft token if it equals the target argmax; stop at the first mismatch, replace it with the target token and drop the rest. Draft A B X Y, target A B C… → commit A B C.</p>
+  <p class="zh"><b>Sampling</b>：目标分布 p(x)、草稿分布 q(x)。从 q 采到 x 后以概率 a(x) 接受；被拒时从修正分布 p′ 重新采样。这样最终样本<b>严格服从 p</b>。“无损”指分布不变，不是固定种子下逐字相同。</p>
+  <p class="en"><b>Sampling</b>: target distribution p(x), draft q(x). Having sampled x from q, accept with probability a(x); on rejection resample from the corrected distribution p′. The final sample then follows <b>exactly p</b>. "Lossless" means the distribution is unchanged, not identical text under a fixed seed.</p>
+  <div class="formula">a(x) = min(1, p(x)/q(x)),&nbsp;&nbsp; p′(x) = max(0, p(x) − q(x)) / Σ_y max(0, p(y) − q(y))</div>
+  <h3><span class="zh">性能模型</span><span class="en">Performance model</span></h3>
+  <p class="zh">下面是 Leviathan 等人（2023）的分析：假设每个草稿 token 独立地以概率 α 被接受。</p><p class="en">The analysis below follows Leviathan et al. (2023), assuming each draft token is accepted independently with probability α.</p>
+  <div class="formula">E[N] = 1 + α + α² + … + α^K = (1 − α^(K+1)) / (1 − α)</div>
+  <div class="formula">S ≈ E[N] · t_T / (K · t_D + t_V(K) + t_O)</div>
+  <p class="zh">t<sub>T</sub> 目标模型普通一步；t<sub>D</sub> 草稿一步；t<sub>V</sub>(K) 验证 K 个候选；t<sub>O</sub> 调度、采样、KV 回滚等开销。α = 1 时 E[N] = K + 1。三条规律：K 大潜在提交多但草稿和验证也更贵；草稿器太重会吃掉收益；<b>大 batch 下 GPU 已饱和，t<sub>V</sub>(K) 近似线性增长，收益消失</b>。推测解码通常改善 TPOT/ITL，不一定改善 TTFT（草稿器初始化、图捕获可能让首 token 更慢）。</p>
+  <p class="en">t<sub>T</sub> is one normal target step; t<sub>D</sub> one draft step; t<sub>V</sub>(K) verifying K candidates; t<sub>O</sub> scheduling, sampling, KV rollback and other overhead. With α = 1, E[N] = K + 1. Three rules: bigger K means more potential tokens but costlier drafting and verifying; a heavy drafter eats the gain; <b>at large batch the GPU is already saturated, t<sub>V</sub>(K) grows nearly linearly, and the gain vanishes</b>. It usually improves TPOT/ITL, not necessarily TTFT (drafter setup and graph capture can slow the first token).</p>
+  <h3><span class="zh">学徒从哪来</span><span class="en">Where the apprentice comes from</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">路线</span><span class="en">Route</span></th><th><span class="zh">草稿来源</span><span class="en">Draft source</span></th><th><span class="zh">特点</span><span class="en">Traits</span></th></tr></thead>
+    <tbody>
+      <tr><td>Draft / Target</td><td><span class="zh">同 tokenizer 的小模型</span><span class="en">A small model with the same tokenizer</span></td><td><span class="zh">通用；多占一份权重和 KV，跨卡还要同步</span><span class="en">General; extra weights and KV, sync if on another GPU</span></td></tr>
+      <tr><td>N-gram / Prompt lookup</td><td><span class="zh">从 prompt 或已生成文本找重复片段</span><span class="en">Repeated spans in the prompt or output</span></td><td><span class="zh">几乎零成本；代码、复述、模板命中高，开放创作低</span><span class="en">Almost free; high hit on code, rewriting, templates; low on open writing</span></td></tr>
+      <tr><td>Medusa</td><td><span class="zh">目标模型上加多个解码头 + 候选树</span><span class="en">Extra decoding heads + candidate tree</span></td><td><span class="zh">需训练额外头，tree attention 验证</span><span class="en">Heads must be trained; tree-attention verify</span></td></tr>
+      <tr><td>EAGLE</td><td><span class="zh">在特征（隐藏状态）空间外推</span><span class="en">Extrapolates in feature (hidden-state) space</span></td><td><span class="zh">比完整小模型轻，需匹配的 checkpoint</span><span class="en">Lighter than a full draft model; needs a matching checkpoint</span></td></tr>
+      <tr><td>MTP</td><td><span class="zh">模型原生的多 token 预测模块</span><span class="en">The model's native multi-token prediction module</span></td><td><span class="zh">DeepSeek-V3/R1 典型；与训练强耦合，不是任意模型加个参数就有；DeepSeek-V3 报告第 2 个预测 token 的接受率约 85%–90%，TPS 约 1.8 倍</span><span class="en">DeepSeek-V3/R1 is the classic case; tied to training, not a flag for any model; the DeepSeek-V3 report gives an 85–90% acceptance rate for the 2nd predicted token and about 1.8× TPS</span></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">系统实现要点：调度器为每请求预留最多 K 个草稿 token 的 KV；验证后提交接受 token 和修正 token，<b>回滚</b>被拒后缀（Paged KV 中调整逻辑长度或释放块，不复制整段）；草稿和目标的 tokenizer、temperature、top-p/top-k 必须一致；批内不同请求接受长度不同会造成分歧。</p>
+  <p class="en">System details: the scheduler reserves KV for up to K draft tokens per request; after verify it commits the accepted and corrected tokens and <b>rolls back</b> the rejected suffix (with paged KV, shrink the logical length or free blocks, no copying); drafter and target must share tokenizer, temperature and top-p/top-k; different acceptance lengths inside one batch cause divergence.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：什么时候值得开</span><span class="en">Example: when is it worth it?</span></h2>
+  <pre><code># alpha = 0.8, K = 4, t_D = 0.05 t_T, t_V(4) = 1.12 t_T, t_O ~ 0 (assumed)
+E[N] = (1 - 0.8^5) / (1 - 0.8) = (1 - 0.32768) / 0.2 = 3.36 tokens per round
+S    = 3.36 / (4 x 0.05 + 1.12)  = 3.36 / 1.32       = ~2.5x
+
+# alpha = 0.35, same costs
+E[N] = (1 - 0.35^5) / 0.65 = 1.53         S = 1.53 / 1.32 = ~1.16x
+
+# alpha = 0.35, heavier drafter t_D = 0.2 t_T
+S    = 1.53 / (4 x 0.2 + 1.12) = 1.53 / 1.92 = ~0.8x   -&gt; SLOWER than baseline</code></pre>
+  <p class="zh">这些成本比例是为了演示而设定的假设值，不是某款 GPU 的实测。实际调优时，要用真实 prompt 集、不同温度、不同并发扫描 K = 1, 2, 4, 6, 8，并拆分 draft / verify / rewind 时间。</p>
+  <p class="en">These cost ratios are assumptions for illustration, not measurements on any GPU. In practice, sweep K = 1, 2, 4, 6, 8 over real prompts, temperatures and concurrency, and split draft / verify / rewind time.</p>
+  <pre><code># vLLM: JSON speculative config (field names vary by version; check your docs)
+vllm serve /path/to/target-model \
+  --speculative-config '{"method": "ngram", "num_speculative_tokens": 4, "prompt_lookup_max": 4}'</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>“接受率越高，加速一定越大。”</b>一个很准但很重的草稿模型也可能更慢，要看每轮提交量与总成本之比。</li>
+    <li><b>“推测解码在任何负载下都加速。”</b>高 QPS、大 batch 时 GPU 已填满，验证扩张只是多干活。</li>
+    <li><b>“推测解码会降低输出质量。”</b>正确的拒绝采样保持目标分布；若实现省略了修正采样，才会失去这一性质。</li>
+    <li><b>忘了回滚被拒 token 的 KV。</b>错误状态会污染后续生成，并浪费显存。</li>
+    <li><b>草稿放到另一张卡。</b>双消费卡走 PCIe，同步可能超过省下的轮次；先放同卡或用 n-gram。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>"Higher acceptance always means more speedup."</b> A very accurate but heavy drafter can be slower; what counts is tokens per round versus total cost.</li>
+    <li><b>"It speeds up any workload."</b> At high QPS and large batches the GPU is full; extra verify positions are just extra work.</li>
+    <li><b>"It lowers output quality."</b> Correct rejection sampling keeps the target distribution; only an implementation that skips the correction step loses that.</li>
+    <li><b>Forgetting to roll back KV of rejected tokens.</b> Stale state pollutes later generation and wastes memory.</li>
+    <li><b>Putting the drafter on another GPU.</b> On consumer cards over PCIe the sync can exceed the saved rounds; keep it on the same GPU or use n-gram first.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：为什么一次验证 K 个 token 可能比逐 token 解码快？</span><span class="en">Interview: why can verifying K tokens at once beat decoding one by one?</span></summary><div>
+    <p class="zh">小 batch decode 读权重多、计算少，GPU 利用率低。批量验证把 K 个位置塞进同一次前向，一次权重读取对应更多计算，验证耗时只略高于一步普通 decode；如果平均每轮能提交 E[N] &gt; 1 个 token 且草稿足够便宜，总轮数就减少。大 batch 已能填满 GPU 时，这个“免费”的算力不存在了。</p>
+    <p class="en">Small-batch decode reads lots of weights for little compute, so the GPU is underused. Batched verify packs K positions into one forward pass, so one weight read does more work and verify costs only a little more than one normal step. If each round commits E[N] &gt; 1 tokens and drafting is cheap, the number of rounds drops. When a large batch already fills the GPU, that "free" compute is gone.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：Medusa、EAGLE、MTP 的共同点和区别？</span><span class="en">Interview: what do Medusa, EAGLE and MTP share, and how do they differ?</span></summary><div>
+    <p class="zh">共同目标：用比完整目标模型逐 token 执行更便宜的方式提出多个未来候选，再由目标模型验证。区别在候选来源：Medusa 是额外解码头 + 候选树；EAGLE 在特征空间预测；MTP 是模型训练时原生的多 token 预测模块（如 DeepSeek-V3）。</p>
+    <p class="en">Shared goal: propose several future candidates more cheaply than running the full target token by token, then verify with the target. They differ in the source: Medusa uses extra decoding heads plus a candidate tree; EAGLE predicts in feature space; MTP is a native multi-token prediction module trained with the model (e.g. DeepSeek-V3).</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">学徒先猜 K 件，师傅一趟模具一次批改：对的全收、错的第一件当场改——质量不变，省的是趟数。</p>
+  <p class="en">The apprentice guesses K items, the master checks them all in one trip: keep the right ones, fix the first wrong one — same quality, fewer trips.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="inference-arch,kv-cache,continuous-batching,moe-inference,deepseek-case"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/2211.17192">Fast Inference from Transformers via Speculative Decoding</a> — Leviathan, Kalman, Matias, ICML 2023</li><li><a href="https://arxiv.org/abs/2302.01318">Accelerating Large Language Model Decoding with Speculative Sampling</a> — Chen et al., 2023</li><li><a href="https://arxiv.org/abs/2401.10774">Medusa: Simple LLM Inference Acceleration Framework with Multiple Decoding Heads</a> — Cai et al., 2024</li><li><a href="https://arxiv.org/abs/2401.15077">EAGLE: Speculative Sampling Requires Rethinking Feature Uncertainty</a> — Li et al., 2024</li><li><a href="https://arxiv.org/abs/2412.19437">DeepSeek-V3 Technical Report (MTP)</a> — DeepSeek-AI, 2024</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const g = document.getElementById('sd');
+  const en = () => FA.lang() === 'en';
+  const L = []; const tx = (x, y, zh, e, a) => { const el = S('text', Object.assign({ x, y, 'font-size': 13, fill: 'currentColor' }, a || {}), g); L.push([el, zh, e]); return el; };
+  // master and apprentice
+  S('circle', { cx: 70, cy: 70, r: 34, fill: '#0e7490' }, g); S('text', { x: 70, y: 75, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#fff', text: 'Target' }, g);
+  tx(70, 124, '老师傅（大模型）', 'Master (big model)', { 'text-anchor': 'middle', 'font-weight': 700 });
+  S('circle', { cx: 70, cy: 190, r: 20, fill: '#ffc400' }, g); S('text', { x: 70, y: 194, 'text-anchor': 'middle', 'font-size': 11, 'font-weight': 700, fill: '#1b2026', text: 'Draft' }, g);
+  tx(70, 230, '学徒（草稿）', 'Apprentice (draft)', { 'text-anchor': 'middle', 'font-weight': 700 });
+  // committed row
+  tx(170, 40, '已交付', 'Shipped', { 'font-weight': 700 });
+  const card = (x, y, w, fill, stroke) => { const gg = S('g', { class: 'card' }, g); S('rect', { x, y, width: w, height: 32, rx: 5, fill, stroke: stroke || 'none', 'stroke-width': 2 }, gg); const t = S('text', { x: x + w / 2, y: y + 21, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 600, fill: '#1b2026' }, gg); return { gg, t }; };
+  const ctx = ['GPUs', 'run'], r1 = ['many', 'threads', 'at', 'once'], d1 = ['many', 'threads', 'in', 'sync'], d2 = ['once', 'with', 'low', 'latency'];
+  const shipped = []; const words = ctx.concat(['many', 'threads', 'at', 'once', 'with', 'low', 'latency', '.']);
+  words.forEach((w, k) => { const c = card(170 + k * 66, 52, 62, k < 2 ? '#e2e8f0' : '#bbf7d0'); c.t.textContent = w; shipped.push(c); });
+  // draft row
+  const dLab = tx(170, 168, '学徒的草稿', 'Apprentice draft', { 'font-weight': 700 });
+  const drafts = [0, 1, 2, 3].map(k => card(300 + k * 80, 178, 74, '#fff8d6', '#b45309'));
+  const marks = [0, 1, 2, 3].map(k => S('text', { x: 337 + k * 80, y: 240, 'text-anchor': 'middle', 'font-size': 20, 'font-weight': 800 }, g));
+  const fix = card(460, 252, 74, '#bbf7d0', '#15803d'); const fixL = tx(545, 273, '', '', { 'font-size': 12, fill: '#15803d', 'font-weight': 700 });
+  const verify = S('rect', { x: 292, y: 150, width: 330, height: 70, rx: 10, fill: 'none', stroke: '#0e7490', 'stroke-width': 3, 'stroke-dasharray': '8 5' }, g);
+  const vLab = tx(630, 190, '一次前向验证 4 个', 'verify 4 in one pass', { 'font-size': 12, 'font-weight': 700, fill: '#0e7490' });
+  // timeline
+  const TY = [330, 380], X0 = 170;
+  const rowL = [tx(14, TY[0] + 20, '普通 decode', 'Normal decode', { 'font-weight': 700 }), tx(14, TY[1] + 20, '推测解码', 'Speculative', { 'font-weight': 700 })];
+  const seg = (x, y, w, fill, label) => { const gg = S('g', { class: 'seg' }, g); S('rect', { x, y, width: w - 3, height: 30, rx: 4, fill }, gg); if (label) S('text', { x: x + (w - 3) / 2, y: y + 20, 'text-anchor': 'middle', 'font-size': 12, fill: '#fff', text: label }, gg); return gg; };
+  const norm = []; for (let k = 0; k < 8; k++) norm.push(seg(X0 + k * 80, TY[0], 80, '#0e7490', '+1'));
+  const spec = [];
+  [0, 1].forEach(r => { const base = X0 + r * 190; for (let k = 0; k < 4; k++) spec.push({ r, el: seg(base + k * 16, TY[1], 16, '#d4a017', '') }); spec.push({ r, v: 1, el: seg(base + 64, TY[1], 120, '#0e7490', r ? '+5' : '+3') }); });
+  const sum = S('text', { x: X0, y: 425, 'font-size': 13, 'font-weight': 700, fill: '#d93a1f' }, g);
+  const steps = [
+    { zh: '普通 decode：老师傅每跑一趟（读一遍全部权重）只出 1 个 token。8 个 token = 8 趟，串行。', en: 'Normal decode: each master trip (one full read of the weights) yields 1 token. 8 tokens = 8 serial trips.' },
+    { zh: '学徒先猜 4 个：“many threads in sync”。学徒模型小，4 步加起来也很便宜（时间线上的小黄块）。', en: 'The apprentice guesses 4 tokens: "many threads in sync". Its model is small, so 4 steps are cheap (small yellow blocks).' },
+    { zh: '老师傅一趟模具、一次前向，同时算出这 4 个位置上自己会写什么。这一趟只比普通一步稍贵。', en: 'The master makes one trip and one forward pass, computing what he would write at all 4 positions. This costs only a bit more than one normal step.' },
+    { zh: '从左往右比对：many ✓、threads ✓、in ✗（师傅要的是 at）。第一个错处之后的 sync 不再看。', en: 'Compare left to right: many ✓, threads ✓, in ✗ (the master wants "at"). Everything after the first miss, "sync", is skipped.' },
+    { zh: '提交接受前缀 “many threads” + 师傅的修正 “at”：一趟出 3 个 token。in、sync 作废，它们写进 KV 的笔记要回滚。', en: 'Commit the accepted prefix "many threads" + the master\'s fix "at": 3 tokens from one trip. "in" and "sync" are dropped and their KV entries rolled back.' },
+    { zh: '第二轮：学徒猜 “once with low latency”，4 个全对，师傅还顺手多给 1 个 “.”（bonus token）：一趟出 5 个。', en: 'Round 2: the apprentice guesses "once with low latency", all 4 correct, and the master adds one more "." (the bonus token): 5 tokens from one trip.' },
+    { zh: '对比：8 个 token，普通 decode 要 8 趟；推测解码只要 2 趟师傅 + 8 步学徒。前提是学徒够便宜、猜得够准、GPU 还有余力。', en: 'Compare: for 8 tokens, normal decode needs 8 master trips; speculative needs 2 master trips + 8 cheap apprentice steps. It works only if the apprentice is cheap, accurate enough, and the GPU has spare compute.' }
+  ];
+  const render = i => {
+    L.forEach(([e, z, n]) => { e.textContent = en() ? n : z; });
+    const nShip = [2, 2, 2, 2, 5, 10, 10][i];
+    shipped.forEach((c, k) => c.gg.classList.toggle('hide', k >= nShip));
+    const dw = i >= 5 ? d2 : d1;
+    drafts.forEach((c, k) => { c.t.textContent = dw[k]; c.gg.classList.toggle('hide', i < 1 || i === 6 || (i === 4 && k >= 2)); });
+    [dLab].forEach(e => e.classList.toggle('hide', i < 1 || i === 6));
+    const mk = i === 3 ? ['✓', '✓', '✗', ''] : i === 5 ? ['✓', '✓', '✓', '✓'] : ['', '', '', ''];
+    marks.forEach((m, k) => { m.textContent = mk[k]; m.setAttribute('fill', mk[k] === '✗' ? '#d93a1f' : '#15803d'); });
+    fix.t.textContent = i === 5 ? '.' : 'at';
+    fix.gg.classList.toggle('hide', !(i === 3 || i === 5));
+    fix.gg.style.transform = i === 5 ? 'translate(160px,0)' : '';
+    fixL.setAttribute('x', i === 5 ? 705 : 545);
+    fixL.textContent = i === 3 ? (en() ? 'master\'s fix' : '师傅的修正') : i === 5 ? (en() ? 'bonus' : '奖励 token') : '';
+    [verify, vLab].forEach(e => e.classList.toggle('hide', !(i >= 2 && i <= 3) && i !== 5));
+    norm.forEach(e => e.classList.toggle('hide', false));
+    spec.forEach(({ r, v, el }) => el.classList.toggle('hide', i < 1 || (r === 0 && v && i < 2) || (r === 1 && i < 5)));
+    sum.textContent = i === 6 ? (en() ? '8 tokens: 8 master trips  vs  2 master trips + 8 draft steps' : '8 个 token：8 趟师傅  vs  2 趟师傅 + 8 步学徒') : '';
+  };
+  FA.player('#a1', { steps, render, interval: 3200 });
+}
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const $ = id => document.getElementById(id);
+  const en = () => FA.lang() === 'en';
+  const g = $('spbar'), X0 = 70, BW = 90, H = 150, Y0 = 180, MAX = 5;
+  S('line', { x1: X0 - 10, y1: Y0, x2: X0 + 8 * BW, y2: Y0, stroke: 'currentColor', opacity: .5 }, g);
+  const one = Y0 - H / MAX;
+  S('line', { x1: X0 - 10, y1: one, x2: X0 + 8 * BW, y2: one, stroke: '#d93a1f', 'stroke-width': 2, 'stroke-dasharray': '6 4' }, g);
+  S('text', { x: X0 - 16, y: one + 4, 'text-anchor': 'end', 'font-size': 12, fill: '#d93a1f', text: '1×' }, g);
+  const bars = [], vals = [];
+  for (let k = 1; k <= 8; k++) {
+    bars.push(S('rect', { class: 'b', x: X0 + (k - 1) * BW + 14, y: Y0, width: BW - 28, height: 0, rx: 3, fill: '#0e7490' }, g));
+    vals.push(S('text', { x: X0 + (k - 1) * BW + BW / 2, y: Y0, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: 'currentColor' }, g));
+    S('text', { x: X0 + (k - 1) * BW + BW / 2, y: Y0 + 20, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: 'K=' + k }, g);
+  }
+  const EN = (a, K) => a >= 1 ? K + 1 : (1 - Math.pow(a, K + 1)) / (1 - a);
+  const SP = (a, K, c, b) => EN(a, K) / (K * c + 1 + b * K);
+  function calc() {
+    const a = +$('iA').value, K = +$('iK').value, c = +$('iC').value, b = +$('iB').value;
+    $('vA').textContent = a.toFixed(2); $('vK').textContent = K; $('vC').textContent = c.toFixed(2); $('vB').textContent = b.toFixed(2);
+    for (let k = 1; k <= 8; k++) {
+      const s = SP(a, k, c, b), h = Math.min(s, MAX) / MAX * H;
+      bars[k - 1].setAttribute('height', h); bars[k - 1].setAttribute('y', Y0 - h);
+      bars[k - 1].setAttribute('fill', k === K ? '#ffc400' : (s < 1 ? '#d93a1f' : '#0e7490'));
+      vals[k - 1].setAttribute('y', Y0 - h - 6); vals[k - 1].textContent = s.toFixed(2) + '×';
+    }
+    const e = EN(a, K), s = SP(a, K, c, b);
+    $('spout').innerHTML = 'E[N] = (1 − α<sup>K+1</sup>)/(1 − α) = <b>' + e.toFixed(2) + '</b> ' + (en() ? 'tokens / round' : '个 token / 轮') + ' &nbsp;·&nbsp; S = E[N] / (K·t_D/t_T + 1 + β·K) = <b>' + s.toFixed(2) + '×</b>' + (s < 1 ? (en() ? ' &nbsp;<b style="color:#d93a1f">slower than baseline</b>' : ' &nbsp;<b style="color:#d93a1f">比不开还慢</b>') : '');
+  }
+  ['iA', 'iK', 'iC', 'iB'].forEach(id => $(id).addEventListener('input', calc));
+  document.addEventListener('fa-lang', calc);
+  calc();
+}
+</script>
+</body>
+</html>

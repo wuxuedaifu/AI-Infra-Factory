@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>数据精度：FP32 到 FP4 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .bit{transition:opacity .4s,stroke-width .3s}
+#a1 .row{transition:opacity .5s}
+#a1 .val{transition:fill .4s}
+#a1 .dim{opacity:.28}
+</style>
+</head>
+<body data-topic="low-precision">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">质检室里挂着一排尺子。最好的那把 <b>FP32</b> 有 32 格：1 格记正负，8 格决定<b>量程</b>（能量到多大、多小，指数位），23 格决定<b>刻度有多细</b>（尾数位）。它又准又能量大东西，就是又重又贵：同样一车货，用它记账要 4 字节一个数，传送带运得也慢。</p>
+    <p class="zh">于是厂里做了几把便宜的 16 格尺子。<b>FP16</b> 刻度细（10 位尾数），但量程短（5 位指数），最大只能量到 65504，超过就“爆表”（Inf），太小的数直接读成 0。<b>BF16</b> 反过来：保留和 FP32 一样的 8 位量程，只留 7 位刻度，读数粗一点，但几乎从不爆表。训练时，大数和小数的“数量级”比小数点后第几位更要紧，所以大模型训练首选 BF16。</p>
+    <p class="zh">再往下是 8 格的 <b>FP8</b> 和 4 格的 <b>FP4</b>，轻到一车能多装 2–4 倍，冲压机（Tensor Core）也压得更快。可它们量程太短，必须先把货<b>按比例缩放</b>（scale）到尺子能量的范围里，量完再除回去：就像称重时先把一批货的读数统一换算一个倍数。缩放因子放得好不好，决定了这把便宜尺子能不能用。</p>
+    <p class="en">The inspection room has a row of rulers. The best, <b>FP32</b>, has 32 marks: 1 for the sign, 8 setting the <b>range</b> (how big or small it can measure: the exponent), and 23 setting <b>how fine the ticks are</b> (the mantissa). Accurate and wide-ranging, but heavy: every number costs 4 bytes, and the conveyor moves fewer of them.</p>
+    <p class="en">So the plant made cheaper 16-mark rulers. <b>FP16</b> has fine ticks (10 mantissa bits) but a short range (5 exponent bits): it tops out at 65504, anything bigger “blows the gauge” (Inf), and very small values read as 0. <b>BF16</b> is the reverse: the same 8-bit range as FP32 with only 7 bits of ticks. Readings are coarser, but it almost never overflows. In training, the order of magnitude matters more than the fifth decimal place, so BF16 is the default for large models.</p>
+    <p class="en">Further down are 8-mark <b>FP8</b> and 4-mark <b>FP4</b>: a truck carries 2–4× more and the press (Tensor Core) stamps faster. But their range is so short that goods must first be <b>scaled</b> into what the ruler can read, then divided back afterwards, like converting a batch of weights by a common factor. How well that scale factor is chosen decides whether the cheap ruler is usable.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">数值格式</span><span class="en">Number format</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">尺子的格数</span><span class="en">Marks on the ruler</span></td><td><span class="zh">位宽（32/16/8/4）</span><span class="en">Bit width (32/16/8/4)</span></td><td><span class="zh">决定显存、带宽和吞吐</span><span class="en">Sets memory, bandwidth and throughput</span></td></tr>
+      <tr><td><span class="zh">正负号格</span><span class="en">Sign mark</span></td><td>Sign bit</td><td>1 bit</td></tr>
+      <tr><td><span class="zh">量程</span><span class="en">Range</span></td><td>Exponent bits</td><td><span class="zh">决定会不会上溢/下溢</span><span class="en">Decides overflow / underflow</span></td></tr>
+      <tr><td><span class="zh">刻度细不细</span><span class="en">Tick fineness</span></td><td>Mantissa (fraction) bits</td><td><span class="zh">决定舍入误差</span><span class="en">Decides rounding error</span></td></tr>
+      <tr><td><span class="zh">爆表</span><span class="en">Gauge blown</span></td><td>Overflow → Inf/NaN</td><td><span class="zh">FP16 最大 65504</span><span class="en">FP16 max is 65504</span></td></tr>
+      <tr><td><span class="zh">太小读成 0</span><span class="en">Too small reads 0</span></td><td>Underflow</td><td><span class="zh">小梯度消失</span><span class="en">Small gradients vanish</span></td></tr>
+      <tr><td><span class="zh">批量称重再除回去</span><span class="en">Weigh in bulk, divide back</span></td><td>Loss scaling</td><td><span class="zh">FP16 训练必需，BF16 通常不用</span><span class="en">Needed for FP16, usually not for BF16</span></td></tr>
+      <tr><td><span class="zh">换算倍数</span><span class="en">Conversion factor</span></td><td>Scale factor / amax</td><td><span class="zh">FP8/FP4 的命根子</span><span class="en">The lifeline of FP8/FP4</span></td></tr>
+      <tr><td><span class="zh">便宜尺子量，精确账本记</span><span class="en">Measure cheap, record precisely</span></td><td><span class="zh">低精度计算 + FP32 累加 / 主权重</span><span class="en">Low-precision compute + FP32 accumulate / master weights</span></td><td><span class="zh">存储、计算、累加精度可以不同</span><span class="en">Storage, compute and accumulate precision can differ</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：七把尺子量同一个数</span><span class="en">Animation: seven rulers measure the same number</span></h2>
+  <p class="zh"><span style="color:#d93a1f">■</span> 符号位 <span style="color:#1d5fd6">■</span> 指数位（量程） <span style="color:#15803d">■</span> 尾数位（刻度）。每格 = 1 bit。</p>
+  <p class="en"><span style="color:#d93a1f">■</span> sign <span style="color:#1d5fd6">■</span> exponent (range) <span style="color:#15803d">■</span> mantissa (ticks). One box = 1 bit.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 450" role="img" aria-label="Floating point format bit layouts animation">
+      <g id="rows"></g>
+      <g id="foot"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <div class="formula">x = (−1)<sup>s</sup> × (1.m) × 2<sup>e − bias</sup></div>
+  <p class="zh">指数位决定<b>动态范围</b>，尾数位决定相邻可表示数之间的<b>精细程度</b>。这是两条独立的轴：“BF16 精度低于 FP16”只说了尾数这一条轴；在训练里，BF16 的大范围通常让整体行为更稳定。</p>
+  <p class="en">Exponent bits set the <b>dynamic range</b>; mantissa bits set <b>how close neighbouring values are</b>. They are separate axes. “BF16 is less precise than FP16” only talks about the mantissa; in training BF16's wide range usually makes things more stable overall.</p>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">格式</span><span class="en">Format</span></th><th>S+E+M</th><th><span class="zh">最大值</span><span class="en">Max</span></th><th><span class="zh">相对步长 2<sup>−M</sup></span><span class="en">Relative step 2<sup>−M</sup></span></th><th><span class="zh">常见用途</span><span class="en">Typical use</span></th><th><span class="zh">Tensor Core 起始</span><span class="en">Tensor Core from</span></th></tr></thead>
+    <tbody>
+      <tr><td>FP32</td><td>1+8+23</td><td>3.4e38</td><td>1.2e-7</td><td><span class="zh">主权重、敏感归约、基准</span><span class="en">Master weights, sensitive reductions, reference</span></td><td>—</td></tr>
+      <tr><td>TF32</td><td>1+8+10</td><td>3.4e38</td><td>9.8e-4</td><td><span class="zh">FP32 GEMM 的内部计算路径，不是存储格式</span><span class="en">Internal path for FP32 GEMM, not a storage type</span></td><td>Ampere</td></tr>
+      <tr><td>BF16</td><td>1+8+7</td><td>3.4e38</td><td>7.8e-3</td><td><span class="zh">现代训练主力</span><span class="en">Main training format today</span></td><td>Ampere</td></tr>
+      <tr><td>FP16</td><td>1+5+10</td><td>65504</td><td>9.8e-4</td><td><span class="zh">训练（需 Loss Scaling）、推理</span><span class="en">Training (with loss scaling), inference</span></td><td>Volta</td></tr>
+      <tr><td>FP8 E4M3</td><td>1+4+3</td><td>448</td><td>0.125</td><td><span class="zh">前向：权重、激活</span><span class="en">Forward: weights, activations</span></td><td>Ada / Hopper</td></tr>
+      <tr><td>FP8 E5M2</td><td>1+5+2</td><td>57344</td><td>0.25</td><td><span class="zh">反向：梯度（范围大）</span><span class="en">Backward: gradients (wide range)</span></td><td>Ada / Hopper</td></tr>
+      <tr><td>FP4 E2M1 (NVFP4)</td><td>1+2+1</td><td>6</td><td>0.5</td><td><span class="zh">配合分块 scale 的推理/训练</span><span class="en">Inference/training with block scales</span></td><td>Blackwell</td></tr>
+      <tr><td>INT8 / INT4</td><td><span class="zh">整数</span><span class="en">integer</span></td><td>127 / 7</td><td><span class="zh">均匀</span><span class="en">uniform</span></td><td><span class="zh">权重/激活量化（scale + zero point）</span><span class="en">Weight/activation quantisation (scale + zero point)</span></td><td>Turing</td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">四种“精度”要分开说</span><span class="en">Four kinds of “precision” to keep apart</span></h3>
+  <p class="zh"><b>存储 dtype</b>（Tensor 在显存里是什么）、<b>输入计算 dtype</b>（MMA 读进去的格式）、<b>累加精度</b>（通常 FP32）、<b>输出 dtype</b>。典型模式：低精度 A × 低精度 B → FP32 累加器 → 指定输出。PyTorch 里开了 TF32，Tensor 仍是 <code>float32</code>，只是 cuBLAS 在内部按 TF32 读尾数。</p>
+  <p class="en"><b>Storage dtype</b> (what the tensor is in memory), <b>input compute dtype</b> (what the MMA reads), <b>accumulator precision</b> (usually FP32) and <b>output dtype</b>. The usual pattern: low-precision A × low-precision B → FP32 accumulator → chosen output. With TF32 enabled in PyTorch the tensor is still <code>float32</code>; cuBLAS just reads a TF32 mantissa internally.</p>
+  <h3><span class="zh">FP8 / FP4 为什么一定要 scale</span><span class="en">Why FP8 / FP4 always need a scale</span></h3>
+  <div class="formula">x_fp8 = cast_fp8(x · s),   x̂ = cast_high(x_fp8) / s,   s ≈ FP8_max / amax</div>
+  <ul class="zh">
+    <li>缩放策略要决定：用历史 amax 还是当前 amax；粒度是每 Tensor、每通道还是每 Block；多久更新；分布式下 amax 是否跨 Rank 归约。粒度越细越准，元数据和计算开销越大。</li>
+    <li>Transformer Engine 负责管理 FP8/NVFP4 的配方（recipe）、amax 历史、scale 与高性能 Kernel，并不是“把所有层都降到最低精度”。</li>
+    <li>NVFP4 ≠ INT4：它是 E2M1 浮点值 + 每 16 个元素一个 FP8（E4M3）分块 scale + 每 Tensor 一个 FP32 scale，表示集合、硬件路径和精度行为都不同。</li>
+  </ul>
+  <ul class="en">
+    <li>A scaling recipe decides: historical or current amax; per-tensor, per-channel or per-block granularity; update frequency; whether amax is reduced across ranks. Finer granularity is more accurate but adds metadata and compute.</li>
+    <li>Transformer Engine manages FP8/NVFP4 recipes, amax history, scales and fast kernels. It does not “push every layer to the lowest precision”.</li>
+    <li>NVFP4 ≠ INT4: it is E2M1 floating values + one FP8 (E4M3) scale per 16-element block + one FP32 per-tensor scale. Value set, hardware path and accuracy behaviour all differ.</li>
+  </ul>
+  <h3><span class="zh">选型经验</span><span class="en">Rules of thumb</span></h3>
+  <ul class="zh">
+    <li>新项目、大模型训练：直接 BF16，范围够大，不需要 GradScaler。</li>
+    <li>Ampere 上的 FP32 代码：先开 TF32（零改代码）拿加速，再考虑 BF16/FP16。</li>
+    <li>Volta/Turing 老卡：没有 BF16/TF32，只能 FP16 + 动态 Loss Scaling。</li>
+    <li>FP8 训练：Hopper/Blackwell + 成熟的 TE 配方；RTX 4090 有 FP8 指令，但不等于 H100 的训练体验。</li>
+  </ul>
+  <ul class="en">
+    <li>New projects, large-model training: just use BF16; the range is wide enough and no GradScaler is needed.</li>
+    <li>FP32 code on Ampere: turn on TF32 first (no code change), then consider BF16/FP16.</li>
+    <li>Old Volta/Turing cards: no BF16/TF32, so FP16 with dynamic loss scaling.</li>
+    <li>FP8 training: Hopper/Blackwell with a mature TE recipe. RTX 4090 has FP8 instructions, but that isn't the H100 training experience.</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：一个 7B 模型在不同尺子下有多重</span><span class="en">Example: how heavy is a 7B model on each ruler?</span></h2>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">格式</span><span class="en">Format</span></th><th><span class="zh">每参数</span><span class="en">Per param</span></th><th><span class="zh">权重大小</span><span class="en">Weight size</span></th></tr></thead>
+    <tbody>
+      <tr><td>FP32</td><td>4 B</td><td>7e9 × 4 = 28 GB</td></tr>
+      <tr><td>BF16 / FP16</td><td>2 B</td><td>14 GB</td></tr>
+      <tr><td>FP8</td><td>1 B</td><td>7 GB</td></tr>
+      <tr><td>NVFP4</td><td><span class="zh">4 bit + 每 16 个 1 字节 scale = 4.5 bit</span><span class="en">4 bits + 1-byte scale per 16 = 4.5 bits</span></td><td>7e9 × 4.5 / 8 ≈ 3.9 GB</td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">注意：混合精度训练通常还保留 FP32 主权重和 FP32 优化器状态，所以训练显存<b>不会</b>简单减半；低精度主要省的是激活、部分模型副本和算子流量。</p>
+  <p class="en">Note: mixed-precision training usually keeps FP32 master weights and FP32 optimizer states, so training memory does <b>not</b> simply halve; low precision mostly saves activations, some model copies and operator traffic.</p>
+  <h3><span class="zh">Loss Scaling 算一遍</span><span class="en">Loss scaling, worked through</span></h3>
+  <p class="zh">某个梯度是 1e-8。FP16 最小的次正规数约 6e-8，所以它直接变 0。把 loss 乘 S = 65536（2<sup>16</sup>），梯度也变成 1e-8 × 65536 ≈ 6.6e-4，在 FP16 里稳稳能表示；优化器更新前再除以 S，数学上完全抵消。如果放大后出现 Inf/NaN，动态 GradScaler 跳过这一步并把 S 减半。</p>
+  <p class="en">A gradient is 1e-8. FP16's smallest subnormal is about 6e-8, so it becomes 0. Multiply the loss by S = 65536 (2<sup>16</sup>) and the gradient becomes 1e-8 × 65536 ≈ 6.6e-4, comfortably representable in FP16; divide by S before the optimizer step and the maths cancels exactly. If scaling causes Inf/NaN, the dynamic GradScaler skips that step and halves S.</p>
+  <pre><code>import torch
+for dt in (torch.float32, torch.bfloat16, torch.float16):
+    fi = torch.finfo(dt)
+    print(dt, "max", fi.max, "tiny", fi.tiny, "eps", fi.eps)
+x = torch.tensor([1000.7, 70000.0, 1e-8])
+print(x.to(torch.bfloat16))   # 1000., 70144., 1.0012e-08  (coarse, but in range)
+print(x.to(torch.float16))    # 1000.5, inf, 0.             (finer, but overflow/underflow)</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>TF32 是一种 19 位存储格式。</b>它是 FP32 运算的内部计算路径，Tensor 仍是 FP32。</li>
+    <li><b>BF16 一定比 FP16 精确。</b>BF16 范围大，但尾数更短；要分别看溢出率和相对误差。</li>
+    <li><b>BF16 训练照搬 FP16 的 GradScaler。</b>BF16 通常不需要 Loss Scaling。</li>
+    <li><b>FP8 只要 dtype 支持就能训练。</b>还需要 scale、amax、配方、形状约束和高精度主状态。</li>
+    <li><b>把任意 4-bit 当成 NVFP4，或认为 RTX 4090 能跑 NVFP4。</b>4090 是 Ada（CC 8.9），NVFP4 是 Blackwell 路径。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>TF32 is a 19-bit storage format.</b> It's an internal compute path for FP32 ops; tensors stay FP32.</li>
+    <li><b>BF16 is always more accurate than FP16.</b> BF16 has more range but a shorter mantissa; measure overflow rate and relative error separately.</li>
+    <li><b>Copying FP16's GradScaler into BF16 training.</b> BF16 usually needs no loss scaling.</li>
+    <li><b>FP8 trains as soon as the dtype exists.</b> It also needs scales, amax, a recipe, shape constraints and high-precision master state.</li>
+    <li><b>Treating any 4-bit format as NVFP4, or running NVFP4 on an RTX 4090.</b> The 4090 is Ada (CC 8.9); NVFP4 is a Blackwell path.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：BF16 与 FP16 如何选？</span><span class="en">Interview: BF16 or FP16?</span></summary><div>
+    <p class="zh">BF16 有 8 位指数，范围与 FP32 相同，训练稳定，通常不需要 Loss Scaling；FP16 有 10 位尾数，精度更细但最大只有 65504，训练常需动态 Loss Scaling。硬件支持 BF16（Ampere 及以后）时大模型训练首选 BF16；还要考虑 Kernel 性能、收敛和推理生态。</p>
+    <p class="en">BF16 has 8 exponent bits, the same range as FP32, so training is stable and usually needs no loss scaling. FP16 has 10 mantissa bits, finer ticks but a 65504 ceiling, so it usually needs dynamic loss scaling. Where BF16 is supported (Ampere onward) it is the default for large-model training; also weigh kernel speed, convergence and the inference ecosystem.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：FP8 E4M3 与 E5M2 的权衡？为什么 FP8 需要 scale？</span><span class="en">Interview: E4M3 vs E5M2, and why does FP8 need a scale?</span></summary><div>
+    <p class="zh">E4M3 尾数多，精度好但最大 448，常用于前向权重和激活；E5M2 指数多，最大 57344，精度更低，常用于梯度。FP8 的范围和有效位都很少，原始分布可能溢出或挤在少数几个刻度上；scale 把局部 amax 映射到可表示范围，粒度越细越准，元数据成本越高。</p>
+    <p class="en">E4M3 has more mantissa bits, better precision but a max of 448, so it's used for forward weights and activations. E5M2 has more exponent bits, max 57344 and less precision, so it's used for gradients. FP8 has so little range and so few bits that raw values overflow or crowd onto a few ticks; a scale maps the local amax into range. Finer granularity is more accurate and costs more metadata.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：Loss Scaling 为什么不改变理想梯度？</span><span class="en">Interview: why doesn't loss scaling change the ideal gradient?</span></summary><div>
+    <p class="zh">L′ = S·L，反向传播是线性的，所以 ∇L′ = S·∇L；更新前再除以 S，数学上抵消。它只是让小梯度在 FP16 的可表示范围内参与计算，同时要检测放大后的溢出。</p>
+    <p class="en">L′ = S·L and backprop is linear, so ∇L′ = S·∇L; dividing by S before the update cancels it exactly. It only lifts small gradients into FP16's representable range, while overflow after scaling must be detected.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">指数位是尺子的量程，尾数位是刻度：BF16 量程长刻度粗不爆表，FP16 刻度细会爆表，FP8/FP4 必须先按比例缩放再量。</p>
+  <p class="en">Exponent bits are the ruler's range, mantissa bits its ticks: BF16 is long-range and coarse and rarely overflows, FP16 is fine but overflows, and FP8/FP4 must be scaled before measuring.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="tensor-core,mixed-precision,memory-breakdown,training-stability,deepseek-case,gpu-arch"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/1710.03740">Mixed Precision Training</a> — Micikevicius et al., 2017</li><li><a href="https://arxiv.org/abs/2209.05433">FP8 Formats for Deep Learning</a> — Micikevicius et al., 2022</li><li><a href="https://docs.pytorch.org/docs/stable/amp.html">Automatic Mixed Precision (torch.amp)</a> — PyTorch docs</li><li><a href="https://docs.nvidia.com/deeplearning/transformer-engine/">Transformer Engine User Guide</a> — NVIDIA</li><li><a href="https://arxiv.org/abs/2412.19437">DeepSeek-V3 Technical Report</a> (FP8 training at scale) — DeepSeek-AI, 2024</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const $ = id => document.getElementById(id);
+  const L = (zh, en) => FA.lang() === 'en' ? en : zh;
+  const RED = '#d93a1f', BLUE = '#1d5fd6', GREEN = '#15803d', YEL = '#ffc400';
+  const fm = [
+    { n: 'FP32', e: 8, m: 23, max: '3.4e38', eps: '1.2e-7', v1: '1000.7', v2: '70000', v3: '1.0e-8' },
+    { n: 'TF32', e: 8, m: 10, max: '3.4e38', eps: '9.8e-4', v1: '1000.5', v2: '70016', v3: '1.0e-8' },
+    { n: 'BF16', e: 8, m: 7, max: '3.4e38', eps: '7.8e-3', v1: '1000', v2: '70144', v3: '1.0e-8' },
+    { n: 'FP16', e: 5, m: 10, max: '65504', eps: '9.8e-4', v1: '1000.5', v2: 'Inf', v3: '0' },
+    { n: 'E4M3', e: 4, m: 3, max: '448', eps: '0.125', v1: 'overflow', v2: 'overflow', v3: '0' },
+    { n: 'E5M2', e: 5, m: 2, max: '57344', eps: '0.25', v1: '1024', v2: 'Inf', v3: '0' },
+    { n: 'FP4', e: 2, m: 1, max: '6', eps: '0.5', v1: 'overflow', v2: 'overflow', v3: '0' }
+  ];
+  const rowsG = $('rows'), foot = $('foot'), BW = 19, X0 = 92;
+  const colT = S('text', { x: 892, y: 24, 'text-anchor': 'end', 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: '' }, rowsG);
+  fm.forEach((f, r) => {
+    const y = 36 + r * 46;
+    f.g = S('g', { class: 'row' }, rowsG);
+    S('text', { x: 20, y: y + 19, 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: f.n }, f.g);
+    const bits = 1 + f.e + f.m;
+    f.cells = [];
+    for (let b = 0; b < bits; b++) {
+      const c = b === 0 ? RED : (b <= f.e ? BLUE : GREEN);
+      f.cells.push(S('rect', { class: 'bit', x: X0 + b * BW, y: y, width: BW - 2, height: 26, rx: 2, fill: c, 'fill-opacity': .75, stroke: '#1b2026', 'stroke-width': 0 }, f.g));
+    }
+    f.bitT = S('text', { x: X0 + bits * BW + 8, y: y + 18, 'font-size': 12, fill: 'currentColor', text: '1+' + f.e + '+' + f.m }, f.g);
+    f.val = S('text', { class: 'val', x: 892, y: y + 19, 'text-anchor': 'end', 'font-size': 15, 'font-weight': 700, fill: 'currentColor', text: '' }, f.g);
+  });
+  const f1 = S('text', { x: 20, y: 372, 'font-size': 15, 'font-weight': 700, fill: 'currentColor', text: '' }, foot);
+  const f2 = S('text', { x: 20, y: 400, 'font-size': 13, fill: 'currentColor', text: '' }, foot);
+  const f3 = S('text', { x: 20, y: 426, 'font-size': 13, fill: RED, 'font-weight': 700, text: '' }, foot);
+  const steps = [
+    { zh: '七把尺子：位数越少越便宜（省显存、省带宽、冲压机更快），但能量的范围和刻度都在变差。', en: 'Seven rulers: fewer bits are cheaper (less memory, less bandwidth, faster presses), but range and tick fineness both suffer.' },
+    { zh: '拆开 FP32：1 位符号 + 8 位指数（量程）+ 23 位尾数（刻度）。值 = (−1)^s × 1.m × 2^(e−bias)。', en: 'Open up FP32: 1 sign bit + 8 exponent bits (range) + 23 mantissa bits (ticks). Value = (−1)^s × 1.m × 2^(e−bias).' },
+    { zh: '看蓝色（指数）：它决定最大能量多少。BF16、TF32 与 FP32 同为 8 位，最大约 3.4e38；FP16 只有 5 位，最大 65504；E4M3 只有 448。', en: 'Look at the blue (exponent): it sets the largest value. BF16 and TF32 share FP32\'s 8 bits, max about 3.4e38; FP16 has 5 bits, max 65504; E4M3 only 448.' },
+    { zh: '看绿色（尾数）：它决定刻度。相邻两个数的相对间距约 2^−M：FP32 约 1e-7，FP16 约 1e-3，BF16 约 8e-3，FP8 已经是 0.125–0.25。', en: 'Look at the green (mantissa): it sets the ticks. Neighbouring values are about 2^−M apart: ~1e-7 for FP32, ~1e-3 for FP16, ~8e-3 for BF16, and 0.125–0.25 for FP8.' },
+    { zh: '量 1000.7：FP16 读 1000.5，BF16 只能读 1000（刻度粗）；E5M2 读成 1024；E4M3 和 FP4 直接超量程。', en: 'Measure 1000.7: FP16 reads 1000.5, BF16 only 1000 (coarse ticks); E5M2 reads 1024; E4M3 and FP4 are out of range.' },
+    { zh: '量 70000（比如一个大激活或累加和）：FP16 爆表成 Inf，训练出 NaN；BF16 读 70144，粗但还在量程内。', en: 'Measure 70000 (a large activation or running sum): FP16 overflows to Inf and training hits NaN; BF16 reads 70144, coarse but in range.' },
+    { zh: '量一个小梯度 1e-8：FP16 下溢成 0，梯度消失；BF16 照样能表示。FP16 的补救：loss × 65536 再反传（Loss Scaling），更新前除回去。', en: 'Measure a tiny gradient, 1e-8: FP16 underflows to 0 and the gradient vanishes; BF16 still represents it. FP16\'s fix: multiply the loss by 65536 before backprop (loss scaling) and divide back before the update.' },
+    { zh: 'FP8/FP4 量程太短，必须先缩放：s ≈ 448 / amax，把数据搬进尺子能量的区间。NVFP4 每 16 个数配一个 FP8 scale。', en: 'FP8/FP4 ranges are too short, so data must be scaled first: s ≈ 448 / amax moves values into the ruler\'s window. NVFP4 pairs every 16 values with an FP8 scale.' }
+  ];
+  const render = i => {
+    fm.forEach((f, r) => {
+      f.g.classList.toggle('dim', i === 1 && r !== 0 || i === 7 && r < 4);
+      f.cells.forEach((c, b) => {
+        const isE = b > 0 && b <= f.e, isM = b > f.e;
+        const off = (i === 2 && !isE) || (i === 3 && !isM);
+        c.style.opacity = off ? .2 : 1;
+      });
+      let v = '', bad = false;
+      if (i === 2) v = 'max ' + f.max;
+      else if (i === 3) v = '2^-' + f.m + ' ≈ ' + f.eps;
+      else if (i === 4) { v = f.v1; bad = f.v1 === 'overflow'; }
+      else if (i === 5) { v = f.v2; bad = /Inf|overflow/.test(f.v2); }
+      else if (i === 6) { v = f.v3; bad = f.v3 === '0'; }
+      else if (i === 7) v = r === 4 ? 'x·s → E4M3' : (r === 5 ? 'grad → E5M2' : (r === 6 ? '±{0,.5,1,1.5,2,3,4,6} / s' : ''));
+      f.val.textContent = v;
+      f.val.setAttribute('fill', bad ? RED : 'currentColor');
+    });
+    colT.textContent = [L('', ''), '', L('最大值', 'max'), L('相对步长', 'relative step'), L('读数', 'reading'), L('读数', 'reading'), L('读数', 'reading'), L('缩放', 'scaling')][i];
+    const t = [
+      [L('位数：32 → 16 → 8 → 4', 'Bits: 32 → 16 → 8 → 4'), L('每少一半位数：同样显存装 2 倍数据，Tensor Core 吞吐约翻倍', 'Halving the bits: 2× data per byte of memory, roughly 2× Tensor Core throughput'), ''],
+      ['x = (−1)^s × 1.m × 2^(e − 127)', L('FP32 的 bias = 127；8 位指数 → 范围 ~1e-38 到 3.4e38', 'FP32 bias = 127; 8 exponent bits → range ~1e-38 to 3.4e38'), ''],
+      [L('指数位 = 量程（会不会爆表）', 'Exponent = range (will it overflow?)'), L('BF16 保留了 FP32 的 8 位指数：范围一样', 'BF16 keeps FP32\'s 8 exponent bits: same range'), ''],
+      [L('尾数位 = 刻度（舍入误差）', 'Mantissa = ticks (rounding error)'), L('FP16 刻度比 BF16 细 8 倍（10 位 vs 7 位）', 'FP16 ticks are 8× finer than BF16 (10 vs 7 bits)'), ''],
+      [L('测试值：1000.7', 'Test value: 1000.7'), L('BF16 误差 0.07%，FP16 误差 0.02%', 'BF16 error 0.07%, FP16 error 0.02%'), L('E4M3 最大 448，FP4 最大 6', 'E4M3 max 448, FP4 max 6')],
+      [L('测试值：70000', 'Test value: 70000'), L('FP16 最大 65504 → Inf，一个 Inf 会把整个 loss 变 NaN', 'FP16 max 65504 → Inf; one Inf turns the whole loss into NaN'), L('这就是大模型训练偏爱 BF16 的原因', 'This is why large-model training prefers BF16')],
+      [L('测试值：1e-8（一个很小的梯度）', 'Test value: 1e-8 (a tiny gradient)'), L('FP16 最小次正规数约 6e-8 → 读成 0', 'FP16 smallest subnormal ≈ 6e-8 → reads 0'), L('Loss Scaling：1e-8 × 65536 ≈ 6.6e-4，FP16 能表示', 'Loss scaling: 1e-8 × 65536 ≈ 6.6e-4, fits in FP16')],
+      ['x_fp8 = cast(x · s),  x′ = x_fp8 / s', L('例：amax = 3.2 → s = 448 / 3.2 = 140', 'e.g. amax = 3.2 → s = 448 / 3.2 = 140'), L('scale 粒度越细越准：per-tensor → per-channel → per-block', 'Finer scale granularity is more accurate: per-tensor → per-channel → per-block')]
+    ][i];
+    f1.textContent = t[0]; f2.textContent = t[1]; f3.textContent = t[2];
+  };
+  FA.player('#a1', { steps, render, interval: 3200 });
+}
+</script>
+</body>
+</html>

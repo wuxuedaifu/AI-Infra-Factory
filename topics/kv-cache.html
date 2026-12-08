@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>KV Cache · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .c{transition:fill .4s,opacity .4s}
+#a1 .mem{transition:width .7s}
+#a1 .hide{opacity:0}
+#a2 .calc{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px 14px;padding:14px 16px;border-top:1px solid var(--line);background:var(--panel)}
+#a2 label{display:flex;flex-direction:column;font-size:13.5px;font-weight:600;gap:4px}
+#a2 input,#a2 select{font:15px var(--mono);padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink);min-height:38px}
+#a2 .pre{display:flex;flex-wrap:wrap;gap:8px;padding:12px 16px 0}
+#a2 .pre button{font:600 13.5px var(--sans);min-height:38px;padding:0 12px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink);cursor:pointer}
+#a2 .pre button:hover{border-color:var(--ink)}
+#a2 .out{padding:12px 16px;font-size:16px;border-top:1px solid var(--line)}
+#a2 .out b{font-variant-numeric:tabular-nums}
+#a2 .bar{transition:width .5s}
+</style>
+</head>
+<body data-topic="kv-cache">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">工人在一件一件地出货。每做下一件之前，他必须回顾整张订单的每一个字（Attention 要看所有历史 token）。笨办法是：每做一件，就把订单从第一个字开始<b>重新读一遍、重新理解一遍</b>（重新计算每个历史 token 的 K 和 V）。第 1 件读 1 个字，第 100 件读 100 个字……总工作量随长度<b>平方</b>增长。</p>
+    <p class="zh">聪明的工人准备了一本<b>订单笔记本</b>：每读懂一个字，就把它的“检索标签”（Key）和“内容摘要”（Value）记成一行。以后每做一件新货，只需<b>处理这一个新字</b>、在笔记本末尾<b>追加一行</b>，然后翻一遍整本笔记就够了。这本笔记就是 <b>KV Cache</b>：用显存换计算。</p>
+    <p class="zh">代价也很实在：笔记本放在大仓库（HBM），每张订单、每一层都有一本，订单越长、同时接的单越多，笔记就越厚。很快，仓库里<b>笔记比模具（权重）还占地方</b>，能同时接多少单，取决于笔记本放不放得下；而且每出一件货都要把整本笔记翻一遍，翻笔记的速度（显存带宽）又决定了出货节奏。</p>
+    <p class="en">A worker ships products one at a time. Before making the next one, he must look back at every word of the order (attention looks at all past tokens). The naive way: for every product, <b>re-read and re-understand the order from word one</b> (recompute K and V for every past token). Product 1 reads 1 word, product 100 reads 100 words… the total work grows with the <b>square</b> of the length.</p>
+    <p class="en">A smart worker keeps an <b>order notebook</b>: for every word he understands, he writes one line with its "search tag" (Key) and "content summary" (Value). For each new product he only <b>processes the one new word</b>, <b>appends one line</b>, and reads through the notebook. That notebook is the <b>KV cache</b>: memory traded for compute.</p>
+    <p class="en">The cost is real: the notebooks live in the warehouse (HBM), one per order per layer. Longer orders and more orders at once mean thicker notebooks. Soon the <b>notebooks take more room than the molds (weights)</b>, and how many orders you can take at once depends on whether the notebooks fit. And every product requires flipping through the whole notebook, so reading speed (memory bandwidth) sets the shipping rhythm.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">推理系统</span><span class="en">Inference system</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">订单笔记本</span><span class="en">Order notebook</span></td><td>KV Cache</td><td><span class="zh">每层、每个历史 token 的 K/V</span><span class="en">K/V of every past token in every layer</span></td></tr>
+      <tr><td><span class="zh">检索标签 / 内容摘要</span><span class="en">Search tag / content summary</span></td><td>Key / Value</td><td><span class="zh">Q·K 决定看谁，V 是看到的内容</span><span class="en">Q·K decides what to look at, V is what you get</span></td></tr>
+      <tr><td><span class="zh">每次从头重读订单</span><span class="en">Re-read the order every time</span></td><td><span class="zh">无缓存重算</span><span class="en">Recompute without cache</span></td><td><span class="zh">历史 K/V 投影重复计算，O(n²)</span><span class="en">Past K/V projections redone, O(n²)</span></td></tr>
+      <tr><td><span class="zh">只处理新字、追加一行</span><span class="en">Process the new word, append a line</span></td><td><span class="zh">有缓存的 decode</span><span class="en">Decode with cache</span></td><td><span class="zh">只算新 token 的 Q/K/V，O(n)</span><span class="en">Only the new token's Q/K/V, O(n)</span></td></tr>
+      <tr><td><span class="zh">每次都翻整本笔记</span><span class="en">Flip through the whole notebook</span></td><td><span class="zh">读全部历史 KV</span><span class="en">Read all past KV</span></td><td><span class="zh">缓存省掉计算，没省掉读取：长上下文吃带宽</span><span class="en">Cache saves compute, not reads: long context eats bandwidth</span></td></tr>
+      <tr><td><span class="zh">几个工人合用一本笔记</span><span class="en">Several workers share one notebook</span></td><td>GQA / MQA</td><td><span class="zh">减少 KV head 数，笔记变薄</span><span class="en">Fewer KV heads, thinner notebook</span></td></tr>
+      <tr><td><span class="zh">把笔记压缩成速记</span><span class="en">Compress notes into shorthand</span></td><td><span class="zh">MLA / KV 量化（FP8）</span><span class="en">MLA / KV quantization (FP8)</span></td><td><span class="zh">更小的潜向量或更少字节</span><span class="en">Smaller latents or fewer bytes</span></td></tr>
+      <tr><td><span class="zh">旧笔记搬去厂外仓库</span><span class="en">Move old notes to an outside depot</span></td><td>KV offload (CPU DRAM / NVMe)</td><td><span class="zh">扩容但取回慢，适合冷会话</span><span class="en">More room but slow to fetch; for cold sessions</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 1：重读订单 vs 记笔记</span><span class="en">Animation 1: re-read vs keep notes</span></h2>
+  <p class="zh">每一行是一次生成步骤，每一格是一个 token 的 K/V。红格 = 这一步要重新计算，灰格 = 从笔记本读，黄格 = 新算并追加。</p>
+  <p class="en">Each row is one generation step; each cell is one token's K/V. Red = recomputed this step, grey = read from the notebook, yellow = newly computed and appended.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 420" role="img" aria-label="KV cache vs recompute animation">
+      <g id="kv1"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 2：KV 显存计算器</span><span class="en">Animation 2: KV memory calculator</span></h2>
+  <p class="zh">选一个模型，或自己改参数。条形图对比一张 80 GB 显卡。</p>
+  <p class="en">Pick a model or edit the numbers. The bar compares against one 80 GB GPU.</p>
+  <div class="anim" id="a2">
+    <div class="pre" id="kvpre"></div>
+    <div class="stage"><svg viewBox="0 0 900 120" role="img" aria-label="KV size bar"><g id="kvbar"></g></svg></div>
+    <div class="calc">
+      <label><span class="zh">层数 L</span><span class="en">Layers L</span><input id="kL" type="number" min="1" value="32"></label>
+      <label><span class="zh">KV head 数</span><span class="en">KV heads</span><input id="kH" type="number" min="1" value="32"></label>
+      <label>head_dim<input id="kD" type="number" min="1" value="128"></label>
+      <label><span class="zh">序列长度</span><span class="en">Sequence length</span><input id="kS" type="number" min="1" value="4096"></label>
+      <label>batch<input id="kB" type="number" min="1" value="8"></label>
+      <label><span class="zh">每元素字节</span><span class="en">Bytes / element</span><select id="kE"><option value="2">2 (FP16/BF16)</option><option value="1">1 (FP8/INT8)</option><option value="0.5">0.5 (4-bit)</option></select></label>
+    </div>
+    <div class="out" id="kvout"></div>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <h3><span class="zh">为什么能缓存</span><span class="en">Why caching works</span></h3>
+  <p class="zh">单层 Self-Attention：Q = XW<sub>Q</sub>，K = XW<sub>K</sub>，V = XW<sub>V</sub>，Attention = softmax(QKᵀ/√d + Mask)·V。因为有因果掩码，Decode 第 t 步时历史 token 的 K<sub>1..t−1</sub>、V<sub>1..t−1</sub> <b>不会再变</b>。所以只需算新 token 的 Q<sub>t</sub>、K<sub>t</sub>、V<sub>t</sub>，把 K<sub>t</sub>、V<sub>t</sub> 追加进缓存：</p>
+  <p class="en">Single-layer self-attention: Q = XW<sub>Q</sub>, K = XW<sub>K</sub>, V = XW<sub>V</sub>, Attention = softmax(QKᵀ/√d + Mask)·V. With the causal mask, at decode step t the past K<sub>1..t−1</sub> and V<sub>1..t−1</sub> <b>never change</b>. So we compute only the new token's Q<sub>t</sub>, K<sub>t</sub>, V<sub>t</sub> and append K<sub>t</sub>, V<sub>t</sub> to the cache:</p>
+  <div class="formula">O_t = softmax( Q_t · [K_1 … K_t]ᵀ / √d ) · [V_1 … V_t]</div>
+  <p class="zh">KV Cache <b>消除了历史 K/V 投影的重复计算，但没有消除对历史 KV 的读取</b>。上下文越长，每步读取越多。所以 KV 优化既是容量问题，也是 HBM 带宽问题。</p>
+  <p class="en">The KV cache <b>removes the repeated K/V projections but not the reads of past KV</b>. The longer the context, the more each step reads. So KV optimization is both a capacity problem and an HBM bandwidth problem.</p>
+
+  <h3><span class="zh">容量公式</span><span class="en">Capacity formula</span></h3>
+  <div class="formula">M_token = 2 × L × H_kv × D_head × B_elem</div>
+  <div class="formula">M_active = M_token × Σ_i S_i &nbsp;&nbsp;(= 2·L·H_kv·D_head·seq·batch·bytes when all equal)</div>
+  <p class="zh">2 是 K 和 V；L 层数；H<sub>kv</sub> 是 <b>KV head 数</b>（不是 Query head 数）；D<sub>head</sub> 每个 head 的维度；B<sub>elem</sub> 每元素字节。容量取决于<b>所有在途 token 的总数</b>，不只是并发数。真实系统还要加 Block 碎片、元数据和 Runtime 预留。</p>
+  <p class="en">2 is for K and V; L is layers; H<sub>kv</sub> is the number of <b>KV heads</b> (not query heads); D<sub>head</sub> is the head dimension; B<sub>elem</sub> is bytes per element. Capacity depends on <b>the total of all in-flight tokens</b>, not just concurrency. Real systems add block fragmentation, metadata and runtime reserve.</p>
+
+  <h3><span class="zh">让笔记变薄的结构</span><span class="en">Structures that thin the notebook</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">结构</span><span class="en">Structure</span></th><th><span class="zh">KV head 数</span><span class="en">KV heads</span></th><th><span class="zh">KV 容量 / Decode 读取</span><span class="en">KV size / decode reads</span></th><th><span class="zh">例子</span><span class="en">Example</span></th></tr></thead>
+    <tbody>
+      <tr><td>MHA</td><td><span class="zh">= Query head 数</span><span class="en">= query heads</span></td><td><span class="zh">最大</span><span class="en">Largest</span></td><td>Llama-2-7B (32/32)</td></tr>
+      <tr><td>GQA</td><td><span class="zh">一组 Query head 共享一个 KV head</span><span class="en">A group of query heads shares one KV head</span></td><td><span class="zh">较小</span><span class="en">Smaller</span></td><td>Llama-2-70B (64 Q / 8 KV)</td></tr>
+      <tr><td>MQA</td><td>1</td><td><span class="zh">最小（质量风险更大）</span><span class="en">Smallest (more quality risk)</span></td><td>PaLM, Falcon-7B</td></tr>
+      <tr><td>MLA</td><td><span class="zh">缓存一个低秩潜向量，用时再展开</span><span class="en">Cache one low-rank latent, expand when used</span></td><td><span class="zh">很小</span><span class="en">Very small</span></td><td><span class="zh">DeepSeek-V2/V3：每层每 token 512+64 维</span><span class="en">DeepSeek-V2/V3: 512+64 dims per layer per token</span></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">GQA/MQA/MLA 是<b>模型结构</b>，不是部署时能随手打开的 Runtime 开关；改结构需要训练或专门的权重转换并验证质量。</p>
+  <p class="en">GQA/MQA/MLA are <b>model architecture</b>, not runtime switches you flip at deploy time; changing them needs training or a dedicated weight conversion plus quality checks.</p>
+
+  <h3><span class="zh">其他手段</span><span class="en">Other levers</span></h3>
+  <ul class="zh">
+    <li><b>低精度 KV</b>：FP16→FP8，容量和读取字节约减半；但要看 Attention kernel 是否原生支持、scale 元数据、量化/反量化开销和长上下文质量。CLI 接受 <code>fp8</code> 不代表走了高效路径。</li>
+    <li><b>Sliding Window</b>：只保留最近 W 个 token，M<sub>layer</sub> ∝ min(S, W)；混合全局/局部层的模型需要 Hybrid KV Manager，擅自丢全局层的旧 KV 会改变语义。</li>
+    <li><b>TP 分片</b>：KV head 分到各 rank，每卡近似 1/TP，但 head 数不能整除时可能复制，要看启动日志。</li>
+    <li><b>Offload 层级</b>：GPU HBM（活跃）→ CPU DRAM（温）→ NVMe / 远程 KV Store（冷）。只有当 P<sub>hit</sub> × T<sub>recompute</sub> &gt; T<sub>lookup</sub> + T<sub>move</sub> + T<sub>contention</sub> 时才有净收益。</li>
+    <li><b>不要每步 <code>torch.cat</code></b>：每步都分配更大的张量并复制全部历史，累计搬运量近似二次增长；应预分配或用分页 Block。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Low-precision KV</b>: FP16→FP8 roughly halves size and bytes read, but it depends on native kernel support, scale metadata, quant/dequant cost and long-context quality. The CLI accepting <code>fp8</code> doesn't prove a fast path.</li>
+    <li><b>Sliding window</b>: keep only the last W tokens, M<sub>layer</sub> ∝ min(S, W). Models mixing global and local layers need a hybrid KV manager; dropping old KV from global layers changes the model.</li>
+    <li><b>TP sharding</b>: KV heads split across ranks, about 1/TP per GPU, but heads may be replicated when counts don't divide; check the startup log.</li>
+    <li><b>Offload tiers</b>: GPU HBM (hot) → CPU DRAM (warm) → NVMe / remote KV store (cold). It only pays when P<sub>hit</sub> × T<sub>recompute</sub> &gt; T<sub>lookup</sub> + T<sub>move</sub> + T<sub>contention</sub>.</li>
+    <li><b>Don't <code>torch.cat</code> every step</b>: each step allocates a bigger tensor and copies all history, so total copying grows roughly quadratically; pre-allocate or use paged blocks.</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：算一算笔记本有多厚</span><span class="en">Example: how thick is the notebook?</span></h2>
+  <pre><code># Llama-3-8B: 32 layers, 8 KV heads (GQA), head_dim 128, BF16
+M_token = 2 x 32 x 8 x 128 x 2 B = 131,072 B = 128 KiB
+one 4096-token request          = 4096 x 128 KiB = 512 MiB
+32 such requests                = 16 GiB          (weights not included!)
+
+# Llama-2-7B: 32 layers, 32 KV heads (MHA), head_dim 128, FP16
+M_token = 2 x 32 x 32 x 128 x 2 B = 512 KiB       (4x the GQA model)
+4096 tokens x batch 32          = 64 GiB (~68.7 GB) -&gt; + 13.5 GB weights = ~82 GB &gt; an 80 GB card
+
+# Llama-2-70B: 80 layers, 8 KV heads (GQA), head_dim 128, FP16
+M_token = 2 x 80 x 8 x 128 x 2 B = 320 KiB       (MHA with 64 heads would be 2.5 MiB)
+
+# DeepSeek-V3 MLA: 61 layers, cache (512 + 64) dims per layer, BF16
+M_token = 61 x 576 x 2 B = 70,272 B ~ 69 KiB      (no factor 2: one shared latent)</code></pre>
+  <p class="zh">并发容量粗估（示意）：一张 80 GB 卡，显存使用上限 90% → 72 GB；Llama-3-8B 的 BF16 权重约 16.1 GB，再给 Runtime（Workspace、CUDA Graph、通信 Buffer）预留约 4 GB，剩约 51.9 GB 给 KV。51.9 GB ÷ 128 KiB ≈ <b>39.6 万</b>个 token，每请求平均 4096 token 时约可同时服务 <b>96</b> 个请求。换成 MHA 的 Llama-2-7B（权重约 13.5 GB，剩约 54.5 GB）：54.5 GB ÷ 512 KiB ≈ 10.4 万 token，只够约 <b>25</b> 个请求——GQA 让同一张卡多接近 4 倍的单。</p>
+  <p class="en">Rough concurrency estimate (illustrative): one 80 GB card capped at 90% → 72 GB. Llama-3-8B BF16 weights are about 16.1 GB; reserve about 4 GB for the runtime (workspace, CUDA graphs, comm buffers), leaving about 51.9 GB for KV. 51.9 GB ÷ 128 KiB ≈ <b>396k</b> tokens, or about <b>96</b> concurrent requests at 4096 tokens each. Swap in MHA Llama-2-7B (weights about 13.5 GB, leaving about 54.5 GB): 54.5 GB ÷ 512 KiB ≈ 104k tokens, enough for only about <b>25</b> requests. GQA lets the same card take nearly 4× the orders.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>公式里用 Query head 数。</b>GQA/MQA 模型会被严重高估，必须读模型配置的 <code>num_key_value_heads</code>。</li>
+    <li><b>“有了 KV Cache，decode 就不受上下文长度影响。”</b>计算省了，读取没省，TPOT 随上下文增长。</li>
+    <li><b>把权重显存当全部显存。</b>模型能加载不代表能并发；KV、Workspace、CUDA Graph、通信 Buffer 都要算。</li>
+    <li><b>“开 FP8 KV 一定更快。”</b>要检查 kernel 路径、质量和端到端 TPOT，不能只看能否启动。</li>
+    <li><b><code>nvidia-smi</code> 显存不降就是泄漏。</b>Allocator 会保留内存池；活动 KV Block 和引用计数持续增长才是泄漏证据。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Using query heads in the formula.</b> GQA/MQA models get badly over-estimated; read <code>num_key_value_heads</code> from the config.</li>
+    <li><b>"With a KV cache, decode doesn't care about context length."</b> Compute is saved, reads are not; TPOT grows with context.</li>
+    <li><b>Treating weight memory as all memory.</b> Loading isn't serving; count KV, workspace, CUDA graphs and comm buffers.</li>
+    <li><b>"FP8 KV is always faster."</b> Check the kernel path, quality and end-to-end TPOT, not just that it starts.</li>
+    <li><b>"<code>nvidia-smi</code> didn't drop, so it leaks."</b> Allocators keep pools; steadily growing active KV blocks and ref counts are the real evidence.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：KV Cache 为什么能加速 decode？代价是什么？</span><span class="en">Interview: why does the KV cache speed up decode, and what does it cost?</span></summary><div>
+    <p class="zh">它保存每层历史 token 的 K/V，后续步骤只算新 token 的投影，再读缓存做 Attention，把每步的 K/V 计算从 O(t) 降到 O(1)，总量从 O(n²) 降到 O(n)。代价是显存：随层数、KV head、head_dim、精度和在途 token 总数线性增长，并且每步要读全部历史 KV，长上下文变成带宽问题。</p>
+    <p class="en">It stores past K/V per layer, so later steps only project the new token and read the cache for attention: per-step K/V work drops from O(t) to O(1), total from O(n²) to O(n). The cost is memory, linear in layers, KV heads, head_dim, precision and total in-flight tokens; and each step reads all past KV, so long context becomes a bandwidth problem.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：GQA 为什么有利于推理？</span><span class="en">Interview: why is GQA good for inference?</span></summary><div>
+    <p class="zh">多个 Query head 共享更少的 KV head，KV 每 token 容量和 decode 读取流量同比下降（Llama-2-70B 从 64 降到 8，省 8 倍），从而提高并发和长上下文能力；Query 侧计算量并不按同样比例下降。</p>
+    <p class="en">Several query heads share fewer KV heads, so per-token KV size and decode read traffic shrink by the same factor (Llama-2-70B goes from 64 to 8, an 8× saving), raising concurrency and context length. Query-side compute does not shrink by the same factor.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">KV Cache 是订单笔记本：每个新字只记一行、不重读整单，但笔记会越记越厚，最后仓库装得下多少笔记，就能接多少单。</p>
+  <p class="en">The KV cache is the order notebook: one new line per word instead of re-reading the order, but it keeps getting thicker, and the warehouse space for notebooks decides how many orders you can take.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="inference-arch,paged-attention,continuous-batching,pd-disaggregation,flash-attention,memory-breakdown"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/1911.02150">Fast Transformer Decoding: One Write-Head is All You Need (MQA)</a> — Shazeer, 2019</li><li><a href="https://arxiv.org/abs/2305.13245">GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints</a> — Ainslie et al., 2023</li><li><a href="https://arxiv.org/abs/2405.04434">DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model (MLA)</a> — DeepSeek-AI, 2024</li><li><a href="https://arxiv.org/abs/2307.09288">Llama 2: Open Foundation and Fine-Tuned Chat Models</a> — Touvron et al., 2023</li><li><a href="https://arxiv.org/abs/2309.06180">Efficient Memory Management for Large Language Model Serving with PagedAttention</a> — Kwon et al., SOSP 2023</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const g = document.getElementById('kv1');
+  const en = () => FA.lang() === 'en';
+  const N = 6, CS = 38, GX = [100, 560], GY = 70;
+  const titles = GX.map((x, p) => S('text', { x: x - 80, y: 36, 'font-size': 15, 'font-weight': 700, fill: p ? '#15803d' : '#d93a1f' }, g));
+  const cells = [[], []];
+  GX.forEach((x0, p) => {
+    for (let r = 0; r < N; r++) {
+      S('text', { x: x0 - 12, y: GY + r * CS + 24, 'text-anchor': 'end', 'font-size': 12, fill: 'currentColor', text: 't=' + (r + 1) }, g);
+      const row = [];
+      for (let c = 0; c < N; c++) row.push(S('rect', { class: 'c', x: x0 + c * CS, y: GY + r * CS, width: CS - 4, height: CS - 4, rx: 4, fill: 'none', stroke: 'currentColor', 'stroke-opacity': c <= r ? .25 : 0 }, g));
+      cells[p].push(row);
+    }
+    for (let c = 0; c < N; c++) S('text', { x: x0 + c * CS + 17, y: GY - 8, 'text-anchor': 'middle', 'font-size': 11, fill: 'currentColor', opacity: .7, text: 'x' + (c + 1) }, g);
+  });
+  const cnt = GX.map(x => S('text', { x: x - 80, y: GY + N * CS + 28, 'font-size': 14, 'font-weight': 700, fill: 'currentColor' }, g));
+  // notebook memory bar under right grid
+  const memL = S('text', { x: GX[1] - 80, y: GY + N * CS + 60, 'font-size': 13, fill: 'currentColor' }, g);
+  const mem = S('rect', { class: 'mem', x: GX[1] + 40, y: GY + N * CS + 46, width: 0, height: 20, rx: 3, fill: '#ffc400', stroke: '#1b2026', 'stroke-width': .6 }, g);
+  const big = S('text', { x: 450, y: 400, 'text-anchor': 'middle', 'font-size': 15, 'font-weight': 700, fill: '#d93a1f' }, g);
+  // legend
+  const lg = [['#d93a1f', '重算', 'recompute'], ['#9aa6b2', '读笔记', 'read note'], ['#ffc400', '新算+追加', 'new + append']];
+  const legend = lg.map(([c, z, e], k) => { S('rect', { x: 360, y: 130 + k * 30, width: 18, height: 18, rx: 3, fill: c }, g); return S('text', { x: 384, y: 144 + k * 30, 'font-size': 13, fill: 'currentColor' }, g); });
+  const steps = [];
+  for (let t = 1; t <= N; t++) steps.push({
+    zh: t === 1 ? 'Prefill 后生成第 1 步：两边都只需算 1 个 token 的 K/V。右边把它记进笔记本。' : `第 ${t} 步：左边从头重算 ${t} 个 token 的 K/V（红）；右边只新算 1 个（黄），前 ${t - 1} 个直接从笔记本读（灰）。`,
+    en: t === 1 ? 'Step 1: both sides compute K/V for 1 token. The right side writes it into the notebook.' : `Step ${t}: the left recomputes K/V for all ${t} tokens (red); the right computes only 1 new token (yellow) and reads the other ${t - 1} from the notebook (grey).`
+  });
+  steps.push({ zh: '总账：6 步里，无缓存要算 1+2+…+6 = 21 次 K/V，有缓存只要 6 次。n = 1000 时是 500,500 次 vs 1,000 次。代价是笔记本（黄条）随长度线性变厚。', en: 'The bill: over 6 steps, no cache computes 1+2+…+6 = 21 K/V sets, with cache only 6. At n = 1000 it is 500,500 vs 1,000. The price is the notebook (yellow bar) growing linearly with length.' });
+  const render = i => {
+    const t = Math.min(i + 1, N);
+    titles[0].textContent = en() ? 'No cache: re-read the order' : '无缓存：每次重读整单';
+    titles[1].textContent = en() ? 'KV cache: keep notes' : 'KV Cache：记笔记';
+    lg.forEach(([c, z, e], k) => { legend[k].textContent = en() ? e : z; });
+    for (let r = 0; r < N; r++) for (let c = 0; c < N; c++) {
+      const vis = r < t && c <= r;
+      const L = cells[0][r][c], R = cells[1][r][c];
+      L.setAttribute('fill', vis ? '#d93a1f' : 'transparent'); L.setAttribute('opacity', vis ? (r === t - 1 ? 1 : .45) : 1);
+      R.setAttribute('fill', vis ? (c === r ? '#ffc400' : '#9aa6b2') : 'transparent'); R.setAttribute('opacity', vis ? (r === t - 1 ? 1 : .45) : 1);
+    }
+    const a = t * (t + 1) / 2;
+    cnt[0].textContent = (en() ? 'K/V computed: ' : '累计计算 K/V：') + a;
+    cnt[1].textContent = (en() ? 'K/V computed: ' : '累计计算 K/V：') + t;
+    memL.textContent = en() ? 'notebook' : '笔记本';
+    mem.setAttribute('width', t * CS - 4);
+    big.textContent = i === N ? (en() ? 'O(n²) compute  vs  O(n) compute + O(n) memory' : 'O(n²) 计算  vs  O(n) 计算 + O(n) 显存') : '';
+  };
+  FA.player('#a1', { steps, render, interval: 2600 });
+}
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const $ = id => document.getElementById(id);
+  const en = () => FA.lang() === 'en';
+  const P = [
+    ['Llama-2-7B (MHA)', 32, 32, 128], ['Llama-2-70B (GQA)', 80, 8, 128], ['Llama-2-70B as MHA', 80, 64, 128], ['Llama-3-8B (GQA)', 32, 8, 128]
+  ];
+  const pre = $('kvpre');
+  P.forEach(([n, l, h, d]) => { const b = document.createElement('button'); b.type = 'button'; b.textContent = n; b.onclick = () => { $('kL').value = l; $('kH').value = h; $('kD').value = d; calc(); }; pre.appendChild(b); });
+  const bg = $('kvbar');
+  S('rect', { x: 20, y: 40, width: 860, height: 36, rx: 6, fill: 'none', stroke: 'currentColor', opacity: .4 }, bg);
+  const bar = S('rect', { class: 'bar', x: 20, y: 40, width: 0, height: 36, rx: 6, fill: '#ffc400' }, bg);
+  const over = S('text', { x: 450, y: 64, 'text-anchor': 'middle', 'font-size': 15, 'font-weight': 700, fill: '#1b2026' }, bg);
+  const lab = S('text', { x: 20, y: 28, 'font-size': 13, fill: 'currentColor' }, bg);
+  const lab2 = S('text', { x: 880, y: 100, 'text-anchor': 'end', 'font-size': 12, fill: 'currentColor', opacity: .7 }, bg);
+  const fmt = b => b >= 2 ** 30 ? (b / 2 ** 30).toFixed(2) + ' GiB' : b >= 2 ** 20 ? (b / 2 ** 20).toFixed(1) + ' MiB' : (b / 1024).toFixed(1) + ' KiB';
+  function calc() {
+    const v = id => Math.max(0, +$(id).value || 0);
+    const per = 2 * v('kL') * v('kH') * v('kD') * +$('kE').value;
+    const tot = per * v('kS') * v('kB');
+    const cap = 80e9;
+    bar.setAttribute('width', Math.min(1, tot / cap) * 860);
+    bar.setAttribute('fill', tot > cap ? '#d93a1f' : '#ffc400');
+    over.textContent = tot > cap ? (en() ? 'exceeds 80 GB!' : '超过 80 GB！') : '';
+    lab.textContent = en() ? 'KV cache vs one 80 GB GPU (weights not included)' : 'KV Cache 占一张 80 GB 卡的比例（未含权重）';
+    lab2.textContent = '80 GB';
+    $('kvout').innerHTML = (en() ? 'Per token: <b>' : '每 token：<b>') + fmt(per) + '</b> &nbsp;·&nbsp; ' + (en() ? 'Per request: <b>' : '每请求：<b>') + fmt(per * v('kS')) + '</b> &nbsp;·&nbsp; ' + (en() ? 'Total: <b>' : '总计：<b>') + fmt(tot) + '</b> = 2 × ' + v('kL') + ' × ' + v('kH') + ' × ' + v('kD') + ' × ' + v('kS') + ' × ' + v('kB') + ' × ' + $('kE').value + ' B';
+  }
+  ['kL', 'kH', 'kD', 'kS', 'kB', 'kE'].forEach(id => $(id).addEventListener('input', calc));
+  document.addEventListener('fa-lang', calc);
+  calc();
+}
+</script>
+</body>
+</html>

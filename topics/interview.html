@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI Infra 岗位与面试 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .hide{opacity:0}
+#a1 .stn rect{transition:fill .4s,stroke .4s}
+#a1 .card{transform-origin:0 0;transition:transform .9s cubic-bezier(.4,.1,.2,1)}
+#a1 .seg{transition:width .8s,x .8s}
+.qgrp{margin-top:26px}
+.qgrp h3{margin-bottom:4px}
+.qgrp .links{font-size:14px;color:var(--mute);margin:0 0 6px}
+</style>
+</head>
+<body data-topic="interview">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">超级工厂招<b>高级技工</b>。进厂考核不是背操作手册，而是把你带到一台<b>慢下来的机床</b>前：“它为什么慢？你打算怎么修？修完能快多少？你怎么证明？”考官会顺着你的回答一路追问：你说是传送带不够快，那你量过吗？用的什么秒表？改了之后别的地方会不会出问题？</p>
+    <p class="en">The super factory is hiring <b>senior technicians</b>. The entrance exam isn't reciting the manual. They walk you to a <b>machine that has slowed down</b>: “Why is it slow? How will you fix it? How much faster will it get? How will you prove it?” The examiner follows every answer down: you say the conveyor is too slow, did you measure it? With which stopwatch? Will the fix break something else?</p>
+    <p class="zh">考核有四个房间：<b>项目深挖</b>（你亲手修过什么）、<b>基础知识</b>（OS、网络、体系结构、GPU 原理）、<b>手撕</b>（现场写 kernel 或算法）、<b>系统设计</b>（给你一千个分厂，怎么排产、怎么容错）。能过关的人，回答都有同一个骨架：<b>目标 → 测量 → 定位 → 方案 → 量化 → 边界</b>。</p>
+    <p class="en">There are four exam rooms: <b>project deep-dive</b> (what you've actually fixed), <b>fundamentals</b> (OS, networking, architecture, how GPUs work), <b>live coding</b> (a kernel or an algorithm on the spot) and <b>system design</b> (here are a thousand plants: schedule them and keep them running). People who pass share one answer skeleton: <b>goal → measure → locate → fix → quantify → limits</b>.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">进厂考核</span><span class="en">Entrance exam</span></th><th><span class="zh">真实面试</span><span class="en">Real interview</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">“你修过哪台机床？”</span><span class="en">“Which machine did you fix?”</span></td><td><span class="zh">项目深挖</span><span class="en">Project deep-dive</span></td><td><span class="zh">追问是否亲手做过、收益从哪来</span><span class="en">Did you do it yourself, where did the gain come from</span></td></tr>
+      <tr><td><span class="zh">设备原理笔试</span><span class="en">Equipment theory test</span></td><td><span class="zh">基础知识（OS/网络/体系结构/GPU）</span><span class="en">Fundamentals (OS / network / architecture / GPU)</span></td><td><span class="zh">常常单独一轮</span><span class="en">Often a separate round</span></td></tr>
+      <tr><td><span class="zh">现场磨一个模具</span><span class="en">Grind a die on the spot</span></td><td><span class="zh">手撕 CUDA kernel / 算法</span><span class="en">Live CUDA kernel / algorithm</span></td><td><span class="zh">GEMM、Softmax、LayerNorm、链表、滑窗</span><span class="en">GEMM, softmax, LayerNorm, linked lists, sliding windows</span></td></tr>
+      <tr><td><span class="zh">规划一千个分厂</span><span class="en">Plan a thousand plants</span></td><td><span class="zh">系统设计</span><span class="en">System design</span></td><td><span class="zh">如：万卡训练、大规模推理服务</span><span class="en">E.g. 10K-GPU training, large-scale serving</span></td></tr>
+      <tr><td><span class="zh">看一份生产日志找毛病</span><span class="en">Read a production log, find the fault</span></td><td><span class="zh">性能分析题</span><span class="en">Performance analysis</span></td><td><span class="zh">给训练日志定位瓶颈</span><span class="en">Locate the bottleneck from training logs</span></td></tr>
+      <tr><td><span class="zh">秒表读数</span><span class="en">Stopwatch reading</span></td><td><span class="zh">量化收益（MFU、TTFT、P99、成本）</span><span class="en">Quantified gains (MFU, TTFT, P99, cost)</span></td><td><span class="zh">“站在地上”的数字才可信</span><span class="en">Only grounded numbers are credible</span></td></tr>
+      <tr><td><span class="zh">技工等级证</span><span class="en">Technician grade</span></td><td><span class="zh">岗位方向：算子 / 训练框架 / 推理系统 / 集群与通信</span><span class="en">Tracks: kernels / training frameworks / serving / clusters &amp; comms</span></td><td><span class="zh">考察重心随方向不同</span><span class="en">The focus shifts with the track</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：一道题的标准答法</span><span class="en">Animation: the standard way to answer one question</span></h2>
+  <p class="zh">题目：“7B 模型 8 卡训练，MFU 只有 30%，你怎么提升？”答案像一件产品，在六个工位上依次装配。下方条形图是一步训练时间的拆分（示意数字）。</p>
+  <p class="en">Question: “A 7B model on 8 GPUs runs at only 30% MFU. How would you raise it?” The answer is assembled like a product across six stations. The bar below splits one training step's time (illustrative numbers).</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 350" role="img" aria-label="Interview answer framework animation">
+      <g id="line"></g>
+      <g id="card" class="card">
+        <rect x="-26" y="-18" width="52" height="36" rx="4" fill="#fff8d6" stroke="#1b2026"/>
+        <text x="0" y="6" text-anchor="middle" font-size="14" font-weight="800" fill="#1b2026">Q</text>
+      </g>
+      <text id="l1" x="40" y="176" font-size="15" font-weight="700" fill="currentColor"></text>
+      <text id="l2" x="40" y="202" font-size="14" fill="currentColor"></text>
+      <text id="l3" x="40" y="226" font-size="14" fill="currentColor"></text>
+      <g id="bar"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念：岗位能力栈</span><span class="en">The real concept: the job skill stack</span></h2>
+  <p class="zh">AI Infra 是交叉学科岗位：要懂深度学习算法、分布式系统工程和底层性能优化。常见的能力要求与本站对应的站点如下：</p>
+  <p class="en">AI Infra is a cross-disciplinary role: deep-learning algorithms, distributed-systems engineering and low-level performance work. Commonly expected skills, mapped to stations on this site:</p>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">能力块</span><span class="en">Skill block</span></th><th><span class="zh">要求</span><span class="en">What's expected</span></th><th><span class="zh">对应站点</span><span class="en">Stations</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">编程</span><span class="en">Programming</span></td><td><span class="zh">Python 必备；C++/CUDA 高频门槛；Go/Rust 加分；扎实数据结构与算法</span><span class="en">Python required; C++/CUDA a frequent bar; Go/Rust a plus; solid DS&amp;A</span></td><td><a href="cuda-kernel.html">CUDA</a> · <a href="triton.html">Triton</a></td></tr>
+      <tr><td><span class="zh">GPU 与算子</span><span class="en">GPU &amp; kernels</span></td><td><span class="zh">GPU 架构、CUDA/Triton、算子融合、GEMM/Attention/MoE 算子</span><span class="en">GPU architecture, CUDA/Triton, fusion, GEMM/attention/MoE kernels</span></td><td><a href="gpu-arch.html">GPU</a> · <a href="gemm.html">GEMM</a> · <a href="flash-attention.html">FA</a> · <a href="kernel-fusion.html">Fusion</a></td></tr>
+      <tr><td><span class="zh">分布式训练</span><span class="en">Distributed training</span></td><td><span class="zh">DeepSpeed ZeRO、Megatron TP/PP、FSDP、3D/5D 并行、MoE/EP、长序列</span><span class="en">DeepSpeed ZeRO, Megatron TP/PP, FSDP, 3D/5D parallel, MoE/EP, long context</span></td><td><a href="zero.html">ZeRO</a> · <a href="fsdp.html">FSDP</a> · <a href="hybrid-parallel.html">3D</a> · <a href="expert-parallel.html">EP</a></td></tr>
+      <tr><td><span class="zh">通信与集群</span><span class="en">Comms &amp; clusters</span></td><td><span class="zh">NCCL、RDMA/InfiniBand、万卡经验、K8s/Slurm/Ray 调度</span><span class="en">NCCL, RDMA/InfiniBand, 10K-GPU experience, K8s/Slurm/Ray</span></td><td><a href="nccl.html">NCCL</a> · <a href="cluster-network.html">Network</a> · <a href="cluster-env.html">K8s</a></td></tr>
+      <tr><td><span class="zh">推理系统</span><span class="en">Inference systems</span></td><td><span class="zh">KV Cache、PagedAttention、Continuous Batching、量化、投机解码、PD 分离、vLLM/SGLang/TRT-LLM</span><span class="en">KV cache, PagedAttention, continuous batching, quantization, speculative decoding, PD split, vLLM/SGLang/TRT-LLM</span></td><td><a href="kv-cache.html">KV</a> · <a href="paged-attention.html">Paged</a> · <a href="continuous-batching.html">Batching</a> · <a href="pd-disaggregation.html">PD</a></td></tr>
+      <tr><td><span class="zh">性能分析</span><span class="en">Profiling</span></td><td><span class="zh">Nsight Systems/Compute、PyTorch Profiler、从日志定位瓶颈</span><span class="en">Nsight Systems/Compute, PyTorch Profiler, bottlenecks from logs</span></td><td><a href="nsight-systems.html">Nsys</a> · <a href="nsight-compute.html">Ncu</a> · <a href="roofline.html">Roofline</a></td></tr>
+      <tr><td><span class="zh">稳定性与存储</span><span class="en">Reliability &amp; storage</span></td><td><span class="zh">checkpoint 策略、故障恢复、数据 pipeline、高性能存储</span><span class="en">Checkpoint strategy, failure recovery, data pipelines, fast storage</span></td><td><a href="checkpoint.html">Ckpt</a> · <a href="high-availability.html">HA</a> · <a href="dataloader.html">Data</a></td></tr>
+      <tr><td><span class="zh">加分项</span><span class="en">Bonus</span></td><td><span class="zh">开源 PR（PyTorch/vLLM/DeepSpeed）、国产芯片适配、RLHF/RL Infra、多模态、端侧</span><span class="en">Open-source PRs (PyTorch/vLLM/DeepSpeed), domestic chips, RLHF/RL infra, multimodal, edge</span></td><td><a href="domestic-chips.html">Chips</a> · <a href="rlhf.html">RLHF</a></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">回答框架（六步）</span><span class="en">Answer framework (six steps)</span></h3>
+  <ol class="zh">
+    <li><b>目标与口径</b>：先复述问题，确认模型、规模、硬件、指标定义（MFU 怎么算？P99 还是平均？）。</li>
+    <li><b>测量</b>：说清用什么工具拿到基线（PyTorch Profiler、nsys、ncu、nccl-tests、服务压测）。</li>
+    <li><b>定位</b>：按计算 / 显存 / 通信 / 数据 / 调度开销拆分，用 Roofline、Amdahl 判断主瓶颈。</li>
+    <li><b>方案</b>：按“预期收益 ÷ 成本”排序，说清原理而不是罗列名词。</li>
+    <li><b>量化验证</b>：前后对比数字、多次运行、正确性检查。</li>
+    <li><b>边界与取舍</b>：代价（显存、复杂度、精度）、在什么条件下不成立、下一步做什么。</li>
+  </ol>
+  <ol class="en">
+    <li><b>Goal and definitions</b>: restate the question; confirm model, scale, hardware and metric definitions (how is MFU computed? P99 or mean?).</li>
+    <li><b>Measure</b>: say which tools give the baseline (PyTorch Profiler, nsys, ncu, nccl-tests, load tests).</li>
+    <li><b>Locate</b>: split into compute / memory / comm / data / launch overhead; use roofline and Amdahl to find the main bottleneck.</li>
+    <li><b>Fix</b>: rank by expected gain ÷ cost; explain mechanisms, don't list buzzwords.</li>
+    <li><b>Quantify</b>: before/after numbers, repeated runs, correctness checks.</li>
+    <li><b>Limits and trade-offs</b>: costs (memory, complexity, accuracy), when it doesn't hold, what's next.</li>
+  </ol>
+  <div class="callout tip"><b><span class="zh">准备建议</span><span class="en">How to prepare</span></b><span class="zh">好的回答能说清“收益从哪来”：哪个资源（算力、带宽、显存、通信、调度）原来被浪费、现在被用上了，对应的 throughput / latency / cost 变化是多少。亲手写 kernel、跑 profiler、做几轮优化迭代（比如本站的动手项目路线图），比背题更有用。</span><span class="en">A good answer explains where the gain comes from: which resource (compute, bandwidth, memory, communication, scheduling) was being wasted and is now used, and what that did to throughput / latency / cost. Writing kernels, running profilers and iterating on real optimizations (see this site's hands-on project ladder) helps more than memorizing answers.</span></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：高频题与参考答案（按部门）</span><span class="en">Example: frequent questions with model answers (by department)</span></h2>
+
+  <div class="qgrp">
+    <h3><span class="zh">工单与班组 · CUDA 编程基础</span><span class="en">Work orders &amp; crews · CUDA basics</span></h3>
+    <p class="links"><a href="cuda-kernel.html">Kernel</a> · <a href="warp-simt.html">Warp</a> · <a href="shared-memory.html">Shared Memory</a> · <a href="occupancy.html">Occupancy</a> · <a href="streams-async.html">Stream</a></p>
+    <details class="qa"><summary><span class="zh">Block 是软件概念还是硬件概念？</span><span class="en">Is a block a software or a hardware concept?</span></summary><div>
+      <p class="zh">软件概念，由 <code>&lt;&lt;&lt;grid, block&gt;&gt;&gt;</code> 定义。硬件上 Block 被调度到 SM 执行：一个 Block 只在一个 SM 上运行，一个 SM 可同时承载多个 Block（受寄存器、Shared Memory、线程数限制）。</p>
+      <p class="en">Software: it's defined by <code>&lt;&lt;&lt;grid, block&gt;&gt;&gt;</code>. In hardware a block is scheduled onto an SM: one block runs on exactly one SM, and an SM can host several blocks at once (limited by registers, shared memory and thread count).</p>
+    </div></details>
+    <details class="qa"><summary><span class="zh">Warp 是什么？Warp Divergence 为什么慢？</span><span class="en">What is a warp, and why is warp divergence slow?</span></summary><div>
+      <p class="zh">Warp 是 32 个线程组成的调度和执行基本单位，执行同一条指令（SIMT）。分支走向不同时，两条路径要串行执行、各自屏蔽另一半线程，吞吐最多减半甚至更差。</p>
+      <p class="en">A warp is 32 threads, the basic unit of scheduling and execution, all running the same instruction (SIMT). When threads branch differently, both paths run one after the other with the other half masked off, so throughput can halve or worse.</p>
+    </div></details>
+    <details class="qa"><summary><span class="zh">blockSize 和 gridSize 怎么定？</span><span class="en">How do you choose blockSize and gridSize?</span></summary><div>
+      <p class="zh">blockSize 不超过 1024、取 32 的倍数（常用 128/256），并看寄存器和 Shared Memory 用量对 occupancy 的影响；gridSize = (N + blockSize − 1) / blockSize，或用 grid-stride loop 固定为 SM 数的若干倍。最终以实测为准。</p>
+      <p class="en">blockSize ≤ 1024 and a multiple of 32 (128/256 are typical), checking how register and shared-memory use limit occupancy; gridSize = (N + blockSize − 1) / blockSize, or a grid-stride loop with a few times the SM count. Then measure.</p>
+    </div></details>
+    <details class="qa"><summary><span class="zh">Bank Conflict 是什么？怎么规避？</span><span class="en">What is a bank conflict and how do you avoid it?</span></summary><div>
+      <p class="zh">Shared Memory 分 32 个 bank，同一 warp 多个线程访问同一 bank 的不同地址时会被串行化。规避：padding（<code>__shared__ float tile[32][33]</code>）或 swizzle 位运算重排索引。</p>
+      <p class="en">Shared memory has 32 banks; when threads in a warp hit different addresses in the same bank, the accesses serialize. Avoid it with padding (<code>__shared__ float tile[32][33]</code>) or a swizzled index.</p>
+    </div></details>
+    <details class="qa"><summary><span class="zh">CUDA 常见优化方法有哪些？<code>__launch_bounds__</code> 是什么？</span><span class="en">Common CUDA optimizations? What is <code>__launch_bounds__</code>?</span></summary><div>
+      <p class="zh">访存：合并访问、Shared Memory 复用、避免 bank 冲突；计算：提高 occupancy、避免发散、float4 向量化；调度：Stream 重叠计算与传输、CUDA Graph 减少启动开销。<code>__launch_bounds__</code> 告诉编译器最大 block 大小和最少驻留 block 数，帮它分配寄存器。</p>
+      <p class="en">Memory: coalescing, shared-memory reuse, no bank conflicts. Compute: occupancy, no divergence, float4 vectorization. Scheduling: streams to overlap compute and copies, CUDA Graphs to cut launch overhead. <code>__launch_bounds__</code> tells the compiler the max block size and min resident blocks so it can budget registers.</p>
+    </div></details>
+  </div>
+
+  <div class="qgrp">
+    <h3><span class="zh">工装与模具车间 · 算子开发与优化</span><span class="en">Tooling &amp; die shop · kernels</span></h3>
+    <p class="links"><a href="gemm.html">GEMM</a> · <a href="flash-attention.html">FlashAttention</a> · <a href="kernel-fusion.html">Fusion</a> · <a href="moe-kernels.html">MoE kernels</a></p>
+    <details class="qa"><summary><span class="zh">手写 GEMM 的优化路径？</span><span class="en">The optimization path for a hand-written GEMM?</span></summary><div>
+      <p class="zh">朴素（每线程一个 C 元素，全读 global）→ Shared Memory 分块复用 → 合并访存 → padding 消 bank 冲突 → 寄存器分块累加 → 循环展开 → float4 + 双缓冲隐藏加载延迟 → Tensor Core（wmma/mma）。A100 的 FP32（非 Tensor Core）峰值是 19.5 TFLOPS：朴素版本通常只到峰值的几个百分点，因为每次乘加都要从 global memory 取两个数，受带宽限制；分块让每个取进来的数被复用 TILE 次，才可能逼近计算上限。</p>
+      <p class="en">Naive (one C element per thread, all from global) → shared-memory tiling for reuse → coalescing → padding against bank conflicts → register tiling for accumulators → unrolling → float4 + double buffering to hide loads → Tensor Cores (wmma/mma). A100 FP32 (non-Tensor-Core) peak is 19.5 TFLOPS: a naive kernel usually reaches only a few percent of it because every multiply-add fetches two values from global memory, so it is bandwidth-bound; tiling reuses each loaded value TILE times, which is what lets it approach the compute limit.</p>
+    </div></details>
+    <details class="qa"><summary><span class="zh">FlashAttention 的核心思想？Q、K、V 各循环几次？</span><span class="en">FlashAttention's core idea? How many loops over Q, K, V?</span></summary><div>
+      <p class="zh">IO 感知的 tiling：Q、K、V 分块放进 SRAM，用 online softmax 免去存整张 N×N 矩阵，全部操作融合成一个 kernel，减少 HBM 读写。外层循环遍历 Q 分块，内层循环遍历 K/V 分块（FA-2 的划分）。</p>
+      <p class="en">IO-aware tiling: load Q, K, V tiles into SRAM, use online softmax so the N×N matrix is never stored, and fuse everything into one kernel to cut HBM traffic. The outer loop walks Q tiles, the inner loop walks K/V tiles (the FA-2 split).</p>
+    </div></details>
+    <details class="qa"><summary><span class="zh">Softmax 的 CUDA 实现要注意什么？</span><span class="en">What matters in a CUDA softmax?</span></summary><div>
+      <p class="zh">数值稳定：先减最大值再 exp；online softmax 单次遍历同时更新最大值和分母；warp shuffle 做行内归约；FP16 输入时用 FP32 累加，注意动态范围；必要时 Kahan 求和提高分母精度。</p>
+      <p class="en">Stability: subtract the max before exp; online softmax updates max and denominator in one pass; warp shuffles for row reductions; with FP16 input accumulate in FP32 and watch the range; Kahan summation if the denominator needs more precision.</p>
+    </div></details>
+    <details class="qa"><summary><span class="zh">手写 FlashAttention 能达到什么性能？</span><span class="en">How fast can a hand-written FlashAttention get?</span></summary><div>
+      <p class="zh">一个直观的教学实现通常远低于库的性能；FlashAttention-2 论文报告前向在 A100 上可达理论峰值 FLOPs 的 50–73%。差距来自 Tensor Core 使用、流水线化加载、warp 级分工和精细调参；生产中优先用库，自己写的价值在理解与定制融合。</p>
+      <p class="en">A straightforward teaching version is usually far below the library; the FlashAttention-2 paper reports its forward pass reaching 50–73% of theoretical peak FLOPs on A100. The gap is Tensor Core use, pipelined loads, warp specialization and tuning. In production use the library; writing your own is for understanding and custom fusion.</p>
+    </div></details>
+  </div>
+
+  <div class="qgrp">
+    <h3><span class="zh">仓库管理部 + 多工厂协作 · 显存与分布式训练</span><span class="en">Warehouse + multi-plant · memory &amp; distributed training</span></h3>
+    <p class="links"><a href="memory-breakdown.html">Memory</a> · <a href="zero.html">ZeRO</a> · <a href="fsdp.html">FSDP</a> · <a href="tensor-parallel.html">TP</a> · <a href="pipeline-parallel.html">PP</a> · <a href="hybrid-parallel.html">3D</a></p>
+    <details class="qa"><summary><span class="zh">ZeRO 各 Stage 切分了什么？ZeRO-3 和 FSDP 怎么选？</span><span class="en">What does each ZeRO stage shard? ZeRO-3 or FSDP?</span></summary><div>
+      <p class="zh">Stage 1 切优化器状态，Stage 2 再切梯度，Stage 3 再切参数。功能上 FSDP ≈ ZeRO-3：DeepSpeed 是外部优化器包装、功能全面；FSDP 是模块包装、深度集成 PyTorch 2.x、更轻量灵活。已在 DeepSpeed 生态或需要 offload 等全套功能选 DeepSpeed，原生 PyTorch 栈选 FSDP。</p>
+      <p class="en">Stage 1 shards optimizer states, stage 2 adds gradients, stage 3 adds parameters. Functionally FSDP ≈ ZeRO-3: DeepSpeed wraps the optimizer and is feature-rich; FSDP wraps modules, is deeply integrated into PyTorch 2.x, lighter and more flexible. Pick DeepSpeed if you live in its ecosystem or need offload and friends; pick FSDP on a native PyTorch stack.</p>
+    </div></details>
+    <details class="qa"><summary><span class="zh">7B 模型全参训练要多少显存？</span><span class="en">How much memory does full training of a 7B model need?</span></summary><div>
+      <p class="zh">混合精度 AdamW 每参数约 16 字节：7B × 16 ≈ 112 GB 静态状态（参数 14 + 梯度 14 + 优化器/主权重约 84），还没算激活和碎片，所以单张 80GB 放不下，要 ZeRO-3/FSDP 或 TP/PP。例如 16 卡用 TP=2、PP=4、DP=2：每卡只持有 1/8 的层参数，静态状态约 112/8 = 14 GB（未叠加 ZeRO），再加上激活。</p>
+      <p class="en">Mixed-precision AdamW is about 16 bytes per parameter: 7B × 16 ≈ 112 GB of static state (weights 14 + grads 14 + optimizer/master ~84) before activations and fragmentation, so one 80 GB GPU can't hold it; you need ZeRO-3/FSDP or TP/PP. For example, 16 GPUs with TP=2, PP=4, DP=2: each GPU holds 1/8 of the parameters, about 112/8 = 14 GB of static state (without ZeRO), plus activations.</p>
+    </div></details>
+    <details class="qa"><summary><span class="zh">TP 为什么有按行和按列两种切分？</span><span class="en">Why does TP split by rows and by columns?</span></summary><div>
+      <p class="zh">列切分 Y = X·[A1 | A2]，各卡得到输出的一部分，需要 All-Gather 拼接；行切分 Y = X1·A1 + X2·A2，各卡得到部分和，需要 All-Reduce。MLP 先列切再行切，中间无需通信，一层只需一次 All-Reduce。</p>
+      <p class="en">Column split Y = X·[A1 | A2] gives each GPU part of the output, joined by All-Gather; row split Y = X1·A1 + X2·A2 gives partial sums, combined by All-Reduce. An MLP does column then row, so no communication in the middle and one All-Reduce per layer.</p>
+    </div></details>
+    <details class="qa"><summary><span class="zh">并行策略怎么选？</span><span class="en">How do you choose the parallel strategy?</span></summary><div>
+      <p class="zh">TP 通信最密，限制在节点内 NVLink（≤8）；PP 按层切，跨节点，层数要能整除；EP 专用于 MoE；DP 覆盖剩下的卡以扩大 batch。总卡数 = TP × PP × DP。先保证放得下，再最小化跨节点通信，最后用 profiler 调 micro-batch 和气泡。</p>
+      <p class="en">TP talks the most, so keep it inside a node on NVLink (≤8); PP splits by layer across nodes and must divide the layer count; EP is for MoE; DP covers the remaining GPUs to grow the batch. #GPUs = TP × PP × DP. First make it fit, then minimize cross-node traffic, then tune micro-batches and bubbles with a profiler.</p>
+    </div></details>
+  </div>
+
+  <div class="qgrp">
+    <h3><span class="zh">物流调度中心 · 集合通信</span><span class="en">Logistics center · collectives</span></h3>
+    <p class="links"><a href="collectives.html">Collectives</a> · <a href="ring-tree.html">Ring/Tree</a> · <a href="nccl.html">NCCL</a> · <a href="comm-overlap.html">Overlap</a> · <a href="cluster-network.html">Network</a></p>
+    <details class="qa"><summary><span class="zh">Ring All-Reduce 每卡通信量是多少？</span><span class="en">How much does each GPU send in a ring All-Reduce?</span></summary><div>
+      <p class="zh">P 卡、消息 N 字节：每卡发送约 2·N·(P−1)/P 字节，分 Reduce-Scatter 和 All-Gather 两阶段，各 P−1 步。几乎与 P 无关，所以带宽利用率高。例：7B 的 BF16 梯度 14 GB、8 卡，每卡约 24.5 GB。</p>
+      <p class="en">P GPUs, N bytes: each sends about 2·N·(P−1)/P bytes, in a reduce-scatter and an all-gather phase of P−1 steps each. It's almost independent of P, hence the high bandwidth efficiency. Example: 14 GB of BF16 grads for 7B on 8 GPUs ≈ 24.5 GB per GPU.</p>
+    </div></details>
+    <details class="qa"><summary><span class="zh">Tree 和 Ring 各适合什么？</span><span class="en">When is Tree better than Ring?</span></summary><div>
+      <p class="zh">Tree 延迟随 log P 增长，适合小消息和大规模；Ring 带宽利用率高，适合大消息（梯度同步），但延迟随 P 线性增长。NCCL 会按消息大小和拓扑自动选择。</p>
+      <p class="en">Tree latency grows with log P, so it suits small messages and large scale; Ring has the best bandwidth for large messages (gradient sync) but latency grows linearly with P. NCCL picks automatically by size and topology.</p>
+    </div></details>
+    <details class="qa"><summary><span class="zh">千卡训练里通信占了一步时间的四分之一，怎么优化？</span><span class="en">On 1000 GPUs, communication takes a quarter of each step. How do you fix it?</span></summary><div>
+      <p class="zh">先导出 NCCL 拓扑看放置：TP 组放同一 Leaf、PP 尽量同 Spine、DP 可跨 Spine；层次化 All-Reduce（节点内 NVLink、节点间 IB）；梯度分桶与计算重叠；必要时梯度压缩。用 nccl-tests 和 P50/P99 尾延迟验证。</p>
+      <p class="en">Dump the NCCL topology and fix placement: TP groups within a leaf, PP within a spine, DP may cross spines; hierarchical All-Reduce (NVLink inside, IB between nodes); bucketed overlap with compute; compression if needed. Verify with nccl-tests and P50/P99 tails.</p>
+    </div></details>
+  </div>
+
+  <div class="qgrp">
+    <h3><span class="zh">接单交付中心 · 推理</span><span class="en">Fulfillment center · inference</span></h3>
+    <p class="links"><a href="inference-arch.html">Prefill/Decode</a> · <a href="kv-cache.html">KV Cache</a> · <a href="paged-attention.html">PagedAttention</a> · <a href="continuous-batching.html">Batching</a> · <a href="speculative-decoding.html">Speculative</a> · <a href="pd-disaggregation.html">PD</a> · <a href="moe-inference.html">MoE</a></p>
+    <details class="qa"><summary><span class="zh">PagedAttention 的原理？</span><span class="en">How does PagedAttention work?</span></summary><div>
+      <p class="zh">把 KV Cache 切成固定大小的 block（如 16 token），物理上可不连续，通过 block table 做逻辑到物理映射，像操作系统分页。好处：消除碎片、按需分配、可共享前缀。</p>
+      <p class="en">Split the KV cache into fixed-size blocks (e.g. 16 tokens) that needn't be contiguous, mapped through a block table like OS paging. Benefits: no fragmentation, on-demand allocation, shareable prefixes.</p>
+    </div></details>
+    <details class="qa"><summary><span class="zh">推理的主要瓶颈和优化手段？</span><span class="en">Main inference bottlenecks and fixes?</span></summary><div>
+      <p class="zh">瓶颈：decode 阶段读 KV Cache 和权重的内存带宽；长序列 Attention 的 O(N²)；大量小 kernel 的启动开销。手段：PagedAttention、Continuous Batching、投机解码、KV 量化（FP8/INT8）、CUDA Graph、PD 分离。</p>
+      <p class="en">Bottlenecks: memory bandwidth for KV cache and weights in decode; O(N²) attention on long sequences; launch overhead of many small kernels. Fixes: PagedAttention, continuous batching, speculative decoding, KV quantization (FP8/INT8), CUDA Graphs, PD disaggregation.</p>
+    </div></details>
+    <details class="qa"><summary><span class="zh">每 token 的 KV Cache 多大？GQA 为什么省显存？</span><span class="en">KV cache bytes per token? Why does GQA save memory?</span></summary><div>
+      <p class="zh">Bytes = 2 × 层数 × KV head 数 × head 维度 × 每元素字节。例：32 层、32 个 KV head、维度 128、FP16 → 2×32×32×128×2 = 524,288 B = 512 KiB/token；改成 8 个 KV head（GQA）→ 128 KiB/token，同显存可服务 4 倍 token。公式里要用 KV head 数，不是 Query head 数。</p>
+      <p class="en">Bytes = 2 × layers × KV heads × head dim × bytes per element. Example: 32 layers, 32 KV heads, dim 128, FP16 → 2×32×32×128×2 = 524,288 B = 512 KiB/token; with 8 KV heads (GQA) → 128 KiB/token, 4× more tokens in the same memory. Use the KV-head count, not the query-head count.</p>
+    </div></details>
+    <details class="qa"><summary><span class="zh">什么时候不该做 PD 分离？</span><span class="en">When shouldn't you disaggregate prefill and decode?</span></summary><div>
+      <p class="zh">当 KV 传输时间和额外排队/网络跳数抵消了隔离收益时：短输入、低并发、没有高速互联（无 NVLink/RDMA）、或单体部署已满足 TTFT/TPOT SLO。决策依据是端到端 Goodput 和成本，而不是单阶段峰值。</p>
+      <p class="en">When KV transfer time plus extra queueing and network hops cancel the isolation gain: short prompts, low concurrency, no fast interconnect (no NVLink/RDMA), or a monolithic deployment already meets the TTFT/TPOT SLO. Decide by end-to-end goodput and cost, not per-stage peaks.</p>
+    </div></details>
+    <details class="qa"><summary><span class="zh">MoE 为什么参数大但成本可控？难点在哪？</span><span class="en">Why does MoE keep cost down despite huge parameters? What's hard?</span></summary><div>
+      <p class="zh">稀疏激活：每个 token 只走 Top-K（如 Top-2）专家，参数线性增长、计算次线性增长。难点：负载均衡（容量因子、噪声路由、辅助损失）、All-to-All 通信瓶颈、专家退化导致的训练不稳定、路由设计的权衡。</p>
+      <p class="en">Sparse activation: each token visits only Top-K experts (e.g. Top-2), so parameters grow linearly but compute sub-linearly. Hard parts: load balance (capacity factor, noisy routing, aux loss), the All-to-All bottleneck, instability from expert collapse, and routing trade-offs.</p>
+    </div></details>
+  </div>
+
+  <div class="qgrp">
+    <h3><span class="zh">质检科 + 厂长办公室 · 性能分析与方法论</span><span class="en">QC + plant manager · profiling &amp; method</span></h3>
+    <p class="links"><a href="perf-loop.html">Perf loop</a> · <a href="mfu.html">MFU</a> · <a href="roofline.html">Roofline</a> · <a href="nsight-compute.html">Nsight Compute</a> · <a href="pytorch-profiler.html">Profiler</a></p>
+    <details class="qa"><summary><span class="zh">如何判断 kernel 是计算密集还是访存密集？</span><span class="en">How do you tell compute-bound from memory-bound?</span></summary><div>
+      <p class="zh">算算术强度（FLOPs/Byte）和 Roofline 拐点比较；用 Nsight Compute 看 pipe utilization：FMA/ALU 高、LSU 低是计算密集，反之是访存密集；看 DRAM 吞吐占峰值比例（<code>--set full</code>）。大模型训练里多数非 GEMM kernel 是访存密集的。</p>
+      <p class="en">Compute arithmetic intensity (FLOPs/byte) against the roofline ridge point; in Nsight Compute check pipe utilization: high FMA/ALU with low LSU means compute-bound, the reverse memory-bound; check DRAM throughput vs peak (<code>--set full</code>). Most non-GEMM kernels in LLM training are memory-bound.</p>
+    </div></details>
+    <details class="qa"><summary><span class="zh">为什么 nvidia-smi 的 GPU 利用率不能证明程序高效？</span><span class="en">Why doesn't nvidia-smi GPU utilization prove efficiency?</span></summary><div>
+      <p class="zh">它只表示采样窗口内“有 kernel 在跑”的时间比例，不管 kernel 用了多少 SM、多少算力。一个只占 1 个 SM 的 kernel 也能让利用率显示 100%。要看 MFU、SM 占用、Tensor Core 利用率和 Roofline 位置。</p>
+      <p class="en">It only reports the share of time some kernel was running, not how many SMs or FLOPs it used. A kernel on a single SM can show 100%. Look at MFU, SM activity, Tensor Core utilization and roofline position instead.</p>
+    </div></details>
+    <details class="qa"><summary><span class="zh">MFU 的分子是什么？为什么 LLM 用 Tokens/s 而不是 Samples/s？</span><span class="en">What's MFU's numerator? Why tokens/s rather than samples/s for LLMs?</span></summary><div>
+      <p class="zh">分子是模型理论需要的 FLOPs × 吞吐（训练约 6·N·tokens/s），不含重计算等额外开销（含的话叫 HFU）；分母是卡数 × 峰值。样本长度不一，Samples/s 无法跨配置比较，Tokens/s 才对应真实工作量。</p>
+      <p class="en">The numerator is the model's theoretical FLOPs × throughput (about 6·N·tokens/s for training), excluding extra work like recomputation (including it gives HFU); the denominator is #GPUs × peak. Samples vary in length, so samples/s isn't comparable; tokens/s matches the real work.</p>
+    </div></details>
+  </div>
+
+  <div class="qgrp">
+    <h3><span class="zh">安全生产部 + 新产品线 · 稳定性、高可用、RLHF</span><span class="en">Safety dept + new product lines · stability, HA, RLHF</span></h3>
+    <p class="links"><a href="training-stability.html">Stability</a> · <a href="high-availability.html">HA</a> · <a href="checkpoint.html">Checkpoint</a> · <a href="rlhf.html">RLHF</a></p>
+    <details class="qa"><summary><span class="zh">设计一个支持万卡训练的分布式系统（容错、调度、监控）。</span><span class="en">Design a distributed system for 10K-GPU training (fault tolerance, scheduling, monitoring).</span></summary><div>
+      <p class="zh">先算故障率（作业 MTBF ≈ 单卡 MTBF / N，万卡约几小时一次），目标 ETTR 90%+。调度：拓扑感知放置（TP 同节点、PP 同 Spine）、队列与配额、热备池。容错：多层检测（DCGM、NCCL watchdog、心跳、慢节点离群检测）、自动隔离替换、异步分片 checkpoint、TorchElastic/DLRover 弹性组网。监控：每 rank step 时间、通信占比、loss/梯度范数、MFU 与 ETTR 看板，以及每次故障的停工账单。</p>
+      <p class="en">Start with failure math (job MTBF ≈ per-GPU MTBF / N, every few hours at 10K) and target 90%+ ETTR. Scheduling: topology-aware placement (TP in a node, PP in a spine), queues and quotas, a hot-spare pool. Fault tolerance: layered detection (DCGM, NCCL watchdog, heartbeats, straggler outliers), automatic isolate-and-replace, async sharded checkpoints, TorchElastic/DLRover rendezvous. Monitoring: per-rank step time, comm share, loss/grad norm, MFU and ETTR dashboards, and a downtime bill per incident.</p>
+    </div></details>
+    <details class="qa"><summary><span class="zh">遇到 loss spike 怎么办？</span><span class="en">What do you do about a loss spike?</span></summary><div>
+      <p class="zh">短期：观察是否自愈，否则回退约 100 步的 checkpoint 并跳过 200–500 个 batch；定位：梯度范数、激活峰度、NaN 比例、硬件日志；预防：warmup、梯度裁剪、BF16、自适应裁剪（ZClip/AdaGC）、SPAM 动量重置。</p>
+      <p class="en">Short term: see if it self-heals, otherwise restore a checkpoint ~100 steps back and skip 200–500 batches. Diagnose: grad norms, activation kurtosis, NaN ratios, hardware logs. Prevent: warmup, clipping, BF16, adaptive clipping (ZClip/AdaGC), SPAM moment reset.</p>
+    </div></details>
+    <details class="qa"><summary><span class="zh">RLHF 训练为什么比 SFT 难优化？</span><span class="en">Why is RLHF harder to optimize than SFT?</span></summary><div>
+      <p class="zh">四个模型（两训练两推理）显存压力大；生成→评分→训练三阶段串行有气泡；生成有长尾。对策：vLLM 生成、分离部署（OpenRLHF + Ray）、阶段融合/流式重叠（RLHFuse、OPPO），或改用 DPO 降低负载。</p>
+      <p class="en">Four models (two training, two inference) squeeze memory; the serial generate → score → train stages leave bubbles; generation has a long tail. Fixes: vLLM for generation, decoupled placement (OpenRLHF + Ray), stage fusion and streaming overlap (RLHFuse, OPPO), or DPO to cut the load.</p>
+    </div></details>
+  </div>
+
+  <div class="qgrp">
+    <h3><span class="zh">手撕与系统设计题清单</span><span class="en">Live-coding and design checklist</span></h3>
+    <ul class="zh">
+      <li>CUDA：GEMM、Softmax、FP16 输入/BF16 输出的 fused LayerNorm + GELU、Reduction。</li>
+      <li>算法：队列最大值（均摊 O(1)）、合并有序链表、滑动窗口中位数、链表反转。</li>
+      <li>系统设计：万卡训练系统（容错、调度、监控）、高并发 LLM Serving、长上下文训练基础设施。</li>
+      <li>容易被问倒的地方：量化流程（PTQ/QAT/INT8/FP8）、图捕获与图优化（torch.compile / FX）、推理引擎源码、GPU 微架构、多卡通信的实际调优。</li>
+    </ul>
+    <ul class="en">
+      <li>CUDA: GEMM, softmax, fused LayerNorm + GELU with FP16 in / BF16 out, reduction.</li>
+      <li>Algorithms: max of a queue (amortized O(1)), merge sorted lists, sliding-window median, reverse a linked list.</li>
+      <li>Design: a 10K-GPU training system (fault tolerance, scheduling, monitoring), high-concurrency LLM serving, long-context training infrastructure.</li>
+      <li>Where people often get stuck: quantization flows (PTQ/QAT/INT8/FP8), graph capture and optimization (torch.compile / FX), serving-engine internals, GPU micro-architecture, hands-on multi-GPU communication tuning.</li>
+    </ul>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>罗列名词不讲机制。</b>“我会用 FlashAttention、ZeRO、vLLM”不加分，讲清它为什么快、代价是什么才加分。</li>
+    <li><b>数字不自洽。</b>简历上的步时、tokens/step 一算 MFU 超过 100%，当场穿帮。</li>
+    <li><b>说不清收益来源。</b>同时开了五个优化，说不出每项贡献多少。</li>
+    <li><b>只准备训练或只准备推理。</b>推理和训练都是常见考点，两边都要能讲。</li>
+    <li><b>系统设计一上来画架构图。</b>先问规模、SLO、约束，再算账，最后才画图。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Listing buzzwords without mechanisms.</b> “I know FlashAttention, ZeRO, vLLM” earns nothing; explaining why each is fast and what it costs does.</li>
+    <li><b>Inconsistent numbers.</b> If your résumé's step time and tokens/step imply MFU above 100%, you're caught on the spot.</li>
+    <li><b>Not knowing where the gain came from.</b> Five optimizations at once, no idea what each contributed.</li>
+    <li><b>Preparing only training or only inference.</b> Both inference and training come up constantly; be ready for both.</li>
+    <li><b>Starting system design with boxes and arrows.</b> Ask scale, SLO and constraints first, do the math, then draw.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：你最有挑战的优化是什么？（项目深挖开场题）</span><span class="en">Interview: what was your hardest optimization? (the deep-dive opener)</span></summary><div>
+    <p class="zh">准备 2–3 个 STAR 案例（例如“把某个 attention kernel 的耗时降了多少”“把训练的通信占比降了多少”“把集群的有效训练时间提到多少”）。每个都能回答：基线多少、怎么测的、为什么是这个瓶颈、试过哪些失败的方案、最终收益和代价、换个规模还成立吗。</p>
+    <p class="en">Prepare 2–3 STAR stories (e.g. “how much I cut an attention kernel's time”, “how much I reduced the communication share of training”, “what effective training time I reached on a cluster”). For each, be able to answer: what was the baseline, how was it measured, why that bottleneck, which attempts failed, the final gain and its cost, and whether it holds at another scale.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">进厂考核考的是修机床的判断力：先定目标、再拿秒表、找到最慢的那道工序、讲清怎么修、报出快了多少、说明代价和边界。</p>
+  <p class="en">The entrance exam tests judgment at a broken machine: set the goal, use the stopwatch, find the slowest step, explain the fix, report how much faster, and state the cost and limits.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="projects,perf-loop,mfu,flash-attention,zero,nccl,kv-cache,pd-disaggregation"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/">CUDA C++ Programming Guide</a> — NVIDIA</li><li><a href="https://arxiv.org/abs/2307.08691">FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning</a> — Tri Dao, 2023</li><li><a href="https://arxiv.org/abs/1910.02054">ZeRO: Memory Optimizations Toward Training Trillion Parameter Models</a> — Rajbhandari et al., 2019</li><li><a href="https://arxiv.org/abs/2104.04473">Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM</a> — Narayanan et al., 2021</li><li><a href="https://arxiv.org/abs/2309.06180">Efficient Memory Management for Large Language Model Serving with PagedAttention</a> — Kwon et al., 2023</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const line = document.getElementById('line'), bar = document.getElementById('bar');
+  const st = [['目标口径', 'Goal'], ['测量', 'Measure'], ['定位', 'Locate'], ['方案', 'Fix'], ['量化', 'Quantify'], ['边界', 'Limits']];
+  const SX = k => 110 + k * 132;
+  S('line', { x1: 30, x2: 870, y1: 120, y2: 120, stroke: '#22313f', 'stroke-width': 5 }, line);
+  for (let k = 0; k < 15; k++) S('circle', { cx: 40 + k * 59, cy: 130, r: 5, fill: 'none', stroke: '#22313f', 'stroke-width': 2 }, line);
+  const stn = st.map((s, k) => {
+    const g = S('g', { class: 'stn' }, line);
+    const r = S('rect', { x: SX(k) - 54, y: 24, width: 108, height: 52, rx: 8, fill: 'none', stroke: '#9aa6b2', 'stroke-width': 2 }, g);
+    S('text', { x: SX(k), y: 44, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: String(k + 1) }, g);
+    const t = S('text', { x: SX(k), y: 64, 'text-anchor': 'middle', 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: '' }, g);
+    return { r, t };
+  });
+  const card = document.getElementById('card');
+  // time-breakdown bar
+  const BX = 40, BW = 820, BY = 262;
+  const cats = [['compute', '计算', '#1d5fd6'], ['comm (exposed)', '通信（未重叠）', '#0369a1'], ['data wait', '数据等待', '#a16207'], ['other / launch', '其他/启动', '#9aa6b2']];
+  const segs = cats.map(c => S('rect', { class: 'seg', x: BX, y: BY, width: 0, height: 34, fill: c[2], opacity: .85 }, bar));
+  const segT = cats.map(c => S('text', { x: BX, y: BY + 22, 'font-size': 12, 'font-weight': 700, fill: '#fff', text: '' }, bar));
+  const barT = S('text', { x: BX, y: BY - 10, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: '' }, bar);
+  const mfuT = S('text', { x: 860, y: BY + 70, 'text-anchor': 'end', 'font-size': 18, 'font-weight': 800, fill: '#57534e', text: '' }, bar);
+  const legT = S('text', { x: BX, y: BY + 70, 'font-size': 12, fill: 'currentColor', text: '' }, bar);
+  const before = [55, 25, 10, 10], after = [55, 6, 2, 9]; // seconds-share of baseline step (illustrative)
+  const txt = [
+    [['题目：“7B、8×A100，MFU 只有 30%，怎么提升？”', '先别急着报方案，答案要一件件装配。', ''], ['Q: “7B on 8×A100, MFU is only 30%. How do you raise it?”', 'Don\'t rush to fixes; assemble the answer piece by piece.', '']],
+    [['① 目标与口径：确认框架（ZeRO-3？）、序列长度、全局 batch；', 'MFU = 6·N·tokens/s ÷ (8 × 312 TFLOPS)，目标 45%。', '问清是否允许改 batch、精度，能否加卡。'], ['(1) Goal: confirm framework (ZeRO-3?), sequence length, global batch;', 'MFU = 6·N·tokens/s ÷ (8 × 312 TFLOPS); target 45%.', 'Ask whether batch, precision or GPU count may change.']],
+    [['② 测量：热身后 torch.profiler + nsys 采 100 步；', '把一步拆成 计算 / 未重叠通信 / 数据等待 / 其他。', '重复 3 次，记 P50/P95。'], ['(2) Measure: after warm-up, torch.profiler + nsys over 100 steps;', 'split a step into compute / exposed comm / data wait / other.', 'Repeat 3 times, record P50/P95.']],
+    [['③ 定位：未重叠通信占 25%，是最大的可优化块，', '数据等待 10%（GPU 利用率周期性掉坑），', '计算里 attention 是访存密集的小 kernel。'], ['(3) Locate: exposed comm is 25%, the biggest fixable slice,', 'data wait 10% (periodic dips in GPU activity),', 'and attention in compute is memory-bound small kernels.']],
+    [['④ 方案（按收益/成本排序）：overlap_comm + 调 bucket；', 'num_workers、pin_memory、预分词；FlashAttention；', '显存允许时关部分重计算换更大 micro-batch。'], ['(4) Fix (ranked by gain/cost): overlap_comm + bucket tuning;', 'num_workers, pin_memory, pre-tokenization; FlashAttention;', 'if memory allows, less recompute for a bigger micro-batch.']],
+    [['⑤ 量化：同 batch 同精度复测 3 次，步时 −28%，', 'MFU 30% → 42%；loss 曲线与基线在噪声范围内一致；', '说明每项单独贡献多少。'], ['(5) Quantify: same batch and precision, 3 runs: step −28%,', 'MFU 30% → 42%; loss curve matches baseline within noise;', 'state each change\'s own contribution.']],
+    [['⑥ 边界：重叠依赖带宽余量，换到跨节点会变；', '更大 micro-batch 多占显存；下一步看 GEMM 形状、', 'torch.compile 融合、通信拓扑。'], ['(6) Limits: overlap needs spare bandwidth and changes across nodes;', 'bigger micro-batches cost memory; next: GEMM shapes,', 'torch.compile fusion, comm topology.']]
+  ];
+  const steps = [
+    { zh: '题目到了。先别报方案：好答案像产品，要按工位依次装配。', en: 'The question arrives. Don\'t blurt out fixes: a good answer is assembled station by station like a product.' },
+    { zh: '工位 1 目标与口径：复述问题，确认指标定义和约束。很多人在这里就答偏了。', en: 'Station 1, goal and definitions: restate the question, confirm how the metric is defined and what is allowed. Many answers go wrong right here.' },
+    { zh: '工位 2 测量：说清用什么工具、怎么采基线，把一步时间拆成几块（下方条形图）。', en: 'Station 2, measure: name the tools and how the baseline is taken, then split one step\'s time into parts (bar below).' },
+    { zh: '工位 3 定位：哪一块最大、为什么。这里要用到 Roofline、Amdahl 和阈值经验。', en: 'Station 3, locate: which part is largest and why. Roofline, Amdahl and rules of thumb come in here.' },
+    { zh: '工位 4 方案：按“预期收益 ÷ 成本”排序，并讲清每个方案的机制。', en: 'Station 4, fix: rank by expected gain ÷ cost and explain each mechanism.' },
+    { zh: '工位 5 量化：同条件多次复测，报前后数字和正确性；条形图变短，MFU 上升。', en: 'Station 5, quantify: repeat under the same conditions, report before/after and correctness. The bar shrinks and MFU rises.' },
+    { zh: '工位 6 边界：说出代价、什么情况下不成立、下一步。这一步最能体现“工程判断力”。', en: 'Station 6, limits: name the costs, when it stops holding, and what\'s next. This step shows engineering judgment best.' }
+  ];
+  const render = i => {
+    const en = FA.lang() === 'en' ? 1 : 0;
+    stn.forEach((s, k) => {
+      const on = k === i - 1, done = k < i - 1;
+      s.r.setAttribute('fill', on ? '#ffc400' : done ? '#e6edf3' : 'none');
+      s.r.setAttribute('stroke', on ? '#57534e' : '#9aa6b2');
+      s.t.textContent = st[k][en]; s.t.setAttribute('fill', on ? '#1b2026' : 'currentColor');
+    });
+    const cx = i === 0 ? 40 : SX(i - 1);
+    card.style.transform = `translate(${cx}px,100px)`;
+    const T = txt[i][en];
+    ['l1', 'l2', 'l3'].forEach((id, k) => document.getElementById(id).textContent = T[k]);
+    const show = i >= 2;
+    const vals = i >= 5 ? after : before;
+    let x = BX;
+    segs.forEach((r, k) => {
+      const w = show ? BW * vals[k] / 100 : 0;
+      r.setAttribute('x', x); r.setAttribute('width', w);
+      segT[k].setAttribute('x', x + 6); segT[k].textContent = show && w > 110 ? (en ? cats[k][0] : cats[k][1]) + ' ' + vals[k] + '%' : '';
+      r.setAttribute('stroke', i === 3 && (k === 1 || k === 2) ? '#d93a1f' : 'none'); r.setAttribute('stroke-width', 3);
+      x += w;
+    });
+    barT.textContent = show ? (en ? (i >= 5 ? 'After: one step (share of the old step time)' : 'Baseline: one training step = 100%') : (i >= 5 ? '优化后：一步时间（占原步时的比例）' : '基线：一步训练时间 = 100%')) : '';
+    mfuT.textContent = show ? (i >= 5 ? 'MFU 30% → 42%' : 'MFU 30%') : '';
+    legT.textContent = show ? cats.map((c, k) => (en ? c[0] : c[1]) + ' ' + vals[k] + '%').join(' · ') + (en ? '  (illustrative)' : '（示意）') : '';
+  };
+  FA.player('#a1', { steps, render, interval: 3400 });
+}
+</script>
+</body>
+</html>

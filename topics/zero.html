@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ZeRO 零冗余优化 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .slot{transition:fill .5s,fill-opacity .5s,stroke .4s}
+#a1 .bar{transform-box:fill-box;transform-origin:left;transition:transform .8s cubic-bezier(.4,.1,.2,1)}
+#a1 .fade{transition:opacity .5s}
+#a1 .hide{opacity:0}
+#a1 .pill{transition:fill .4s}
+</style>
+</head>
+<body data-topic="zero">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">集团开了 4 个一模一样的分厂（数据并行），各自接一批订单。按老规矩（DDP），每个分厂的仓库里都放着<b>全套</b>图纸、全套返修单、全套工艺账本。集团审计一看：同样的东西复印了 4 份，账本又最厚，16 字节一个零件里有 12 字节是它，仓库全被复印件塞满了。</p>
+    <p class="zh">ZeRO 的办法是<b>分工保管</b>：账本切成 4 份，每个分厂只保管并负责更新自己那 1/4 的零件（ZeRO-1）；返修单也只留自己负责那 1/4（ZeRO-2）；最后连图纸也只存 1/4（ZeRO-3），轮到某道工序要用整套图纸时，临时向另外 3 家<b>借来拼齐</b>（All-Gather），用完马上还掉。</p>
+    <p class="zh">代价在物流上：ZeRO-1、2 的物流量和原来一样，几乎白省；ZeRO-3 每道工序都要借图纸，物流量变成原来的 1.5 倍。所以仓库够用时选低一级的 Stage，跑得更快。</p>
+    <p class="en">The group runs 4 identical branch plants (data parallelism), each taking its own batch of orders. Under the old rule (DDP) every plant's warehouse holds the <b>full</b> set of blueprints, correction notes and process ledgers. The auditor notices that the same stock is copied 4 times, and the ledgers are the thickest: 12 of the 16 bytes per part. The warehouses are full of photocopies.</p>
+    <p class="en">ZeRO's answer is <b>divided custody</b>. Split the ledgers into 4 and let each plant keep and update only its quarter of the parts (ZeRO-1). Keep only your quarter of the correction notes too (ZeRO-2). Finally keep only a quarter of the blueprints (ZeRO-3); when a station needs the full blueprint, <b>borrow the other three quarters</b> (All-Gather) and hand them back right after.</p>
+    <p class="en">The cost shows up in logistics. ZeRO-1 and 2 move the same amount of freight as before, so the savings are nearly free. ZeRO-3 borrows blueprints for every station, so freight grows to 1.5×. When the warehouse is big enough, pick the lower stage: it runs faster.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>ZeRO / DeepSpeed</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">4 个一样的分厂</span><span class="en">4 identical branch plants</span></td><td><span class="zh">数据并行 rank，N = 4</span><span class="en">Data-parallel ranks, N = 4</span></td><td><span class="zh">各处理不同数据</span><span class="en">Each handles different data</span></td></tr>
+      <tr><td><span class="zh">每家都存全套复印件</span><span class="en">Every plant stores full copies</span></td><td>DDP</td><td><span class="zh">单卡 16Φ，加卡不省</span><span class="en">16Φ per GPU; more GPUs don't help</span></td></tr>
+      <tr><td><span class="zh">账本分工保管</span><span class="en">Ledgers kept in shares</span></td><td>ZeRO-1 (P<sub>os</sub>)</td><td><span class="zh">优化器状态 ÷ N</span><span class="en">Optimizer states ÷ N</span></td></tr>
+      <tr><td><span class="zh">返修单也分工</span><span class="en">Correction notes in shares too</span></td><td>ZeRO-2 (P<sub>os+g</sub>)</td><td><span class="zh">梯度 ÷ N，用 Reduce-Scatter</span><span class="en">Gradients ÷ N via Reduce-Scatter</span></td></tr>
+      <tr><td><span class="zh">图纸也只存 1/4</span><span class="en">Only a quarter of blueprints</span></td><td>ZeRO-3 (P<sub>os+g+p</sub>)</td><td><span class="zh">全部 ÷ N，用时 All-Gather</span><span class="en">Everything ÷ N; All-Gather on use</span></td></tr>
+      <tr><td><span class="zh">临时借图纸、用完就还</span><span class="en">Borrow blueprints, return after use</span></td><td><span class="zh">前/反向 hook：All-Gather → 计算 → Partition</span><span class="en">Fwd/bwd hooks: All-Gather → compute → partition</span></td><td><span class="zh">参数“按需聚合、用完即还”</span><span class="en">Params gathered on demand, freed after</span></td></tr>
+      <tr><td><span class="zh">提前打电话借下一道工序的图纸</span><span class="en">Phone ahead for the next station's blueprints</span></td><td>Prefetch (<code>stage3_prefetch_bucket_size</code>)</td><td><span class="zh">通信与计算重叠</span><span class="en">Overlaps communication with compute</span></td></tr>
+      <tr><td><span class="zh">物流公司</span><span class="en">Logistics company</span></td><td>NCCL collectives</td><td><span class="zh">ZeRO-1/2 ≈ 2Φ，ZeRO-3 ≈ 3Φ</span><span class="en">ZeRO-1/2 ≈ 2Φ, ZeRO-3 ≈ 3Φ</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：4 个分厂分工保管</span><span class="en">Animation: 4 plants share custody</span></h2>
+  <p class="zh">每个分厂 3 排货架：图纸 P（2Φ）、返修单 G（2Φ）、工艺账本 OS（12Φ），每排 4 格代表 4 份。实心 = 自己保管；下方条形是单卡显存（7B 模型）。</p>
+  <p class="en">Each plant has 3 shelves: blueprints P (2Φ), correction notes G (2Φ), process ledgers OS (12Φ), each with 4 slots for the 4 shares. Solid = kept here. The bar below is per-GPU memory (7B model).</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 440" role="img" aria-label="ZeRO stages across 4 GPUs">
+      <defs>
+        <marker id="zah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#d93a1f"/></marker>
+      </defs>
+      <g id="plants"></g>
+      <g id="comm" class="fade">
+        <path id="ring" d="" fill="none" stroke="#d93a1f" stroke-width="2.5" stroke-dasharray="7 5" marker-end="url(#zah)"/>
+        <text id="commT" x="450" y="356" text-anchor="middle" font-size="15" font-weight="700" fill="#d93a1f"></text>
+      </g>
+      <g id="pills"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>ZeRO（Zero Redundancy Optimizer）</b>是 DeepSpeed 提出的数据并行显存优化：把模型状态（优化器状态、梯度、参数）<b>分区</b>到 N 个数据并行进程，而不是每个进程复制一份。每个 rank 只“拥有”1/N 的参数，并只负责更新这 1/N。</p>
+  <p class="en"><b>ZeRO (Zero Redundancy Optimizer)</b>, from DeepSpeed, is a memory optimization for data parallelism: model states (optimizer states, gradients, parameters) are <b>partitioned</b> across N data-parallel processes instead of replicated. Each rank “owns” 1/N of the parameters and updates only that 1/N.</p>
+  <h3><span class="zh">单卡显存与通信（Ψ 为参数量，Adam 混合精度 K = 12）</span><span class="en">Per-GPU memory and communication (Ψ params, Adam mixed precision K = 12)</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th>Stage</th><th><span class="zh">切分</span><span class="en">Sharded</span></th><th><span class="zh">单卡模型状态</span><span class="en">Model states / GPU</span></th><th class="num">N=8, 7B</th><th><span class="zh">每步通信</span><span class="en">Comm / step</span></th></tr></thead>
+    <tbody>
+      <tr><td>DDP</td><td>—</td><td>(2+2+K)Ψ = 16Ψ</td><td class="num">112 GB</td><td>2Ψ (All-Reduce)</td></tr>
+      <tr><td>ZeRO-1</td><td>OS</td><td>4Ψ + KΨ/N</td><td class="num">38.5 GB</td><td>2Ψ</td></tr>
+      <tr><td>ZeRO-2</td><td>OS + G</td><td>2Ψ + (2+K)Ψ/N</td><td class="num">26.3 GB</td><td>2Ψ (Reduce-Scatter + All-Gather)</td></tr>
+      <tr><td>ZeRO-3</td><td>OS + G + P</td><td>(4+K)Ψ/N = 16Ψ/N</td><td class="num">14 GB</td><td>3Ψ (<span class="zh">前、反向各 All-Gather 一次 + Reduce-Scatter</span><span class="en">All-Gather in fwd and bwd + Reduce-Scatter</span>)</td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">ZeRO 论文图 1 的例子：Ψ = 7.5B，N = 64，K = 12：DDP 120 GB → ZeRO-1 31.4 GB → ZeRO-2 16.6 GB → ZeRO-3 1.9 GB。可以用上表公式自己验算：例如 ZeRO-2 = 2×7.5 + 14×7.5/64 ≈ 15 + 1.64 = 16.6 GB。</p>
+  <p class="en">The example in Figure 1 of the ZeRO paper: Ψ = 7.5B, N = 64, K = 12: DDP 120 GB → ZeRO-1 31.4 GB → ZeRO-2 16.6 GB → ZeRO-3 1.9 GB. You can check it with the formulas above, e.g. ZeRO-2 = 2×7.5 + 14×7.5/64 ≈ 15 + 1.64 = 16.6 GB.</p>
+  <h3><span class="zh">为什么 ZeRO-1/2 通信不变</span><span class="en">Why ZeRO-1/2 don't add communication</span></h3>
+  <p class="zh">DDP 的 All-Reduce 本来就等于 Reduce-Scatter + All-Gather。ZeRO-2 只是把它拆开：先 Reduce-Scatter 梯度（每家只收到自己那 1/4 的求和结果），在本地用自己的账本更新那 1/4 参数，再 All-Gather 参数让大家拿到新图纸。总量仍是 2Ψ。ZeRO-3 多出来的是前向、反向各一次参数 All-Gather（参数不常驻），所以是 3Ψ。</p>
+  <p class="en">DDP's All-Reduce already equals Reduce-Scatter + All-Gather. ZeRO-2 just splits it: Reduce-Scatter the gradients (each plant receives only the summed quarter it owns), update that quarter locally with its own ledger, then All-Gather the parameters so everyone has the new blueprints. Still 2Ψ in total. ZeRO-3 adds a parameter All-Gather in forward and again in backward (params are not resident), so it costs 3Ψ.</p>
+  <h3><span class="zh">ZeRO-3 的 hook 机制</span><span class="en">ZeRO-3's hooks</span></h3>
+  <ul class="zh">
+    <li>模块前向入口：异步 All-Gather 本层完整参数；出口：Partition 释放，只留分片。反向对称再来一次。</li>
+    <li>参数级 hook：梯度算完立即 Reduce-Scatter 到所属 rank。</li>
+    <li>Prefetch：算第 n 层时提前拉第 n+1 层，并把多层的小 All-Gather 融合成大的。</li>
+    <li><code>stage3_param_persistence_threshold</code>：很小的参数（如 LayerNorm）干脆常驻，不值得来回借。</li>
+  </ul>
+  <ul class="en">
+    <li>Module forward entry: async All-Gather of the layer's full params; exit: partition, keep only the shard. Backward does the same again.</li>
+    <li>Parameter-level hook: as soon as a gradient is ready, Reduce-Scatter it to its owner rank.</li>
+    <li>Prefetch: while computing layer n, fetch layer n+1, and fuse small All-Gathers into bigger ones.</li>
+    <li><code>stage3_param_persistence_threshold</code>: tiny params (such as LayerNorm) stay resident; not worth borrowing back and forth.</li>
+  </ul>
+  <h3><span class="zh">选型：8 × 80 GB 能放下多大的模型（示意）</span><span class="en">Choosing a stage: what fits on 8 × 80 GB (illustrative)</span></h3>
+  <p class="zh">假设给激活和临时缓冲留 20 GB，模型状态最多用 60 GB/卡，N = 8，按上表公式反推 Ψ 的上限：</p>
+  <p class="en">Assume 20 GB per GPU is reserved for activations and buffers, so model states may use 60 GB per GPU, N = 8. Solve the formulas above for the largest Ψ:</p>
+  <div class="scroll"><table>
+    <thead><tr><th>Stage</th><th><span class="zh">单卡模型状态（N=8）</span><span class="en">Model states / GPU (N=8)</span></th><th class="num"><span class="zh">Ψ 上限</span><span class="en">Max Ψ</span></th><th><span class="zh">通信</span><span class="en">Comm</span></th></tr></thead>
+    <tbody>
+      <tr><td>DDP</td><td>16Ψ</td><td class="num">3.75B</td><td>2Ψ</td></tr>
+      <tr><td>ZeRO-1</td><td>4Ψ + 1.5Ψ = 5.5Ψ</td><td class="num">≈ 10.9B</td><td>2Ψ</td></tr>
+      <tr><td>ZeRO-2</td><td>2Ψ + 1.75Ψ = 3.75Ψ</td><td class="num">16B</td><td>2Ψ</td></tr>
+      <tr><td>ZeRO-3</td><td>16Ψ/8 = 2Ψ</td><td class="num">30B</td><td>3Ψ</td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">更大的模型就需要更多 GPU（ZeRO-3 的上限随 N 线性增长）、Offload，或者与张量/流水线并行组合。原则：选<b>能放下的最低 Stage</b>。</p>
+  <p class="en">Bigger models need more GPUs (ZeRO-3's limit grows linearly with N), offload, or a combination with tensor/pipeline parallelism. Rule: pick the <b>lowest stage that fits</b>.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：7B 模型、8 张 A100 80GB</span><span class="en">Example: a 7B model on 8 × A100 80GB</span></h2>
+  <p class="zh">Ψ = 7×10⁹，N = 8。ZeRO-1：4Ψ = 28 GB（FP16 参数+梯度）+ 12Ψ/8 = 10.5 GB → <b>38.5 GB</b>。ZeRO-2：2Ψ = 14 GB + 14Ψ/8 = 12.25 GB → <b>26.25 GB</b>。ZeRO-3：16Ψ/8 = <b>14 GB</b>。DDP 需要 112 GB，直接 OOM；ZeRO-2 已经能放下，还剩约 50 GB 给激活，这时 ZeRO-2 就够了，不必付 ZeRO-3 的额外通信。</p>
+  <p class="en">Ψ = 7×10⁹, N = 8. ZeRO-1: 4Ψ = 28 GB (FP16 params + grads) + 12Ψ/8 = 10.5 GB → <b>38.5 GB</b>. ZeRO-2: 2Ψ = 14 GB + 14Ψ/8 = 12.25 GB → <b>26.25 GB</b>. ZeRO-3: 16Ψ/8 = <b>14 GB</b>. DDP needs 112 GB and OOMs; ZeRO-2 already fits with about 50 GB left for activations, so ZeRO-2 is enough and you avoid ZeRO-3's extra communication.</p>
+  <p class="zh">下面是带注释的配置示意；真正的 JSON 文件里不能写 <code>//</code> 注释。</p>
+  <p class="en">Annotated config sketch below; real JSON files cannot contain <code>//</code> comments.</p>
+  <pre><code>{
+  "train_batch_size": 32,
+  "gradient_accumulation_steps": 4,
+  "bf16": { "enabled": true },
+  "zero_optimization": {
+    "stage": 2,
+    "overlap_comm": true,            // overlap reduce with backward
+    "reduce_scatter": true,          // instead of all-reduce
+    "reduce_bucket_size": 5e8,       // bigger = fewer calls, smaller = earlier overlap
+    "allgather_bucket_size": 5e8,
+    "contiguous_gradients": true     // copy grads into one buffer, less fragmentation
+  }
+}
+// stage 3 adds: "stage3_prefetch_bucket_size": 5e8,
+//               "stage3_param_persistence_threshold": 1e6,
+//               "stage3_gather_16bit_weights_on_model_save": true
+// launch: deepspeed --num_gpus=8 train.py --deepspeed ds_config.json</code></pre>
+  <p class="zh">调优原则：显存够就用低 Stage（通信少、更快）；不够再 1 → 2 → 3；Offload 是最后手段。</p>
+  <p class="en">Tuning rule: if memory allows, use the lower stage (less comm, faster); otherwise climb 1 → 2 → 3; offload is the last resort.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>以为 ZeRO 能减激活。</b>ZeRO 切的是模型状态；激活要靠重计算、减 batch、序列并行（DeepSpeed 的 <code>partition_activations</code> 是另一项功能）。</li>
+    <li><b>单卡测 ZeRO 看不到节省。</b>N = 1 时什么都不会被切分，节省只在多卡出现。</li>
+    <li><b>默认就开 ZeRO-3。</b>模型能放下时 ZeRO-3 多了 50% 通信，常比 ZeRO-2 慢。</li>
+    <li><b>以为 ZeRO 是模型并行。</b>它仍是数据并行：每卡算完整的层，只是存储被切分、用时拼回。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Expecting ZeRO to cut activations.</b> ZeRO shards model states; activations need recompute, smaller batches or sequence parallelism (DeepSpeed's <code>partition_activations</code> is a separate feature).</li>
+    <li><b>Testing ZeRO on one GPU.</b> With N = 1 nothing is sharded; savings only appear with many GPUs.</li>
+    <li><b>Turning on ZeRO-3 by default.</b> If the model fits, ZeRO-3's extra 50% communication often makes it slower than ZeRO-2.</li>
+    <li><b>Calling ZeRO model parallelism.</b> It is still data parallelism: each GPU computes full layers; only storage is split and reassembled on use.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：ZeRO 三个 Stage 分别切了什么？为什么 Stage 越高通信越大？</span><span class="en">Interview: what does each ZeRO stage shard, and why does a higher stage communicate more?</span></summary><div>
+    <p class="zh">ZeRO-1 切优化器状态，ZeRO-2 再切梯度，ZeRO-3 再切参数。1、2 的通信等于 DDP（2Ψ），因为 All-Reduce 本来就能拆成 Reduce-Scatter + All-Gather；ZeRO-3 的参数不常驻，前向和反向都要 All-Gather，变成约 3Ψ。</p>
+    <p class="en">ZeRO-1 shards optimizer states, ZeRO-2 adds gradients, ZeRO-3 adds parameters. Stages 1 and 2 communicate the same as DDP (2Ψ), since All-Reduce already splits into Reduce-Scatter + All-Gather. In ZeRO-3 params aren't resident, so both forward and backward need an All-Gather: about 3Ψ.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：offload_optimizer 和 offload_param 有什么区别？</span><span class="en">Interview: offload_optimizer vs offload_param?</span></summary><div>
+    <p class="zh">offload_optimizer 把优化器状态（和更新计算）放到 CPU（或 NVMe），Stage 1–3 都可配置，卸到 NVMe 需要 ZeRO-3；offload_param 把参数卸出去，只在 Stage 3 可用。两者都在每步引入 PCIe 传输（offload_optimizer 还把 Adam 计算放到 CPU），会明显变慢，慢多少取决于 PCIe 带宽和 CPU，需要实测。</p>
+    <p class="en">offload_optimizer moves optimizer states (and the update math) to the CPU (or NVMe), configurable in stages 1–3, with NVMe requiring ZeRO-3; offload_param offloads the parameters, stage 3 only. Both add PCIe traffic every step (and offload_optimizer also runs Adam on the CPU), so training slows down noticeably; how much depends on PCIe bandwidth and the CPU, so measure it.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">别让每个分厂都存全套复印件：账本、返修单、图纸依次分工保管（ZeRO-1/2/3），图纸要用时临时借齐，越往后越省仓库、越费物流。</p>
+  <p class="en">Don't let every plant keep full photocopies: share custody of ledgers, notes, then blueprints (ZeRO-1/2/3) and borrow blueprints when needed; each stage saves warehouse space and costs more logistics.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="memory-breakdown,fsdp,offload,data-parallel,collectives,comm-overlap"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/1910.02054">ZeRO: Memory Optimizations Toward Training Trillion Parameter Models</a> — Rajbhandari et al. (Microsoft), 2019</li><li><a href="https://www.deepspeed.ai/docs/config-json/">DeepSpeed Configuration JSON</a> — DeepSpeed docs</li><li><a href="https://arxiv.org/abs/2304.11277">PyTorch FSDP: Experiences on Scaling Fully Sharded Data Parallel</a> — Zhao et al. (Meta), 2023</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const L = (zh, en) => FA.lang() === 'en' ? en : zh;
+  const PX = k => 20 + k * 218;
+  const rows = [{ n: 'P 2Φ', c: '#1d5fd6', b: 2 }, { n: 'G 2Φ', c: '#15803d', b: 2 }, { n: 'OS 12Φ', c: '#b45309', b: 12 }];
+  const plants = document.getElementById('plants');
+  const P = [];
+  for (let k = 0; k < 4; k++) {
+    const x = PX(k), o = { slots: [] };
+    S('rect', { x, y: 20, width: 204, height: 280, rx: 12, fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-dasharray': '6 5', opacity: .5 }, plants);
+    S('text', { x: x + 10, y: 42, 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: 'GPU ' + k }, plants);
+    rows.forEach((r, ri) => {
+      const y = 60 + ri * 52;
+      S('text', { x: x + 8, y: y + 23, 'font-size': 12, 'font-weight': 700, fill: r.c, text: r.n }, plants);
+      const arr = [];
+      for (let q = 0; q < 4; q++) arr.push(S('rect', { class: 'slot', x: x + 62 + q * 34, y, width: 30, height: 34, rx: 4, fill: r.c, 'fill-opacity': 1, stroke: r.c, 'stroke-width': 1.5 }, plants));
+      o.slots.push(arr);
+    });
+    S('rect', { x: x + 10, y: 226, width: 184, height: 24, rx: 4, fill: 'currentColor', opacity: .08 }, plants);
+    o.bar = S('rect', { class: 'bar', x: x + 10, y: 226, width: 184, height: 24, rx: 4, fill: '#d93a1f' }, plants);
+    o.mt = S('text', { x: x + 102, y: 278, 'text-anchor': 'middle', 'font-size': 14, 'font-weight': 700, fill: 'currentColor' }, plants);
+    P.push(o);
+  }
+  // comm ring across plants
+  document.getElementById('ring').setAttribute('d', `M${PX(0) + 102} 304 C ${PX(0) + 102} 330, ${PX(3) + 102} 330, ${PX(3) + 102} 304`);
+  const pills = document.getElementById('pills'), names = ['DDP', 'ZeRO-1', 'ZeRO-2', 'ZeRO-3'], pr = [];
+  names.forEach((n, k) => {
+    const x = 150 + k * 160;
+    pr.push(S('rect', { class: 'pill', x, y: 384, width: 130, height: 34, rx: 17, fill: '#9aa6b2' }, pills));
+    S('text', { x: x + 65, y: 406, 'text-anchor': 'middle', 'font-size': 14, 'font-weight': 700, fill: '#fff', text: n }, pills);
+  });
+  const comm = document.getElementById('comm'), commT = document.getElementById('commT');
+  // per step: stage index, which rows are sharded, bytes per param, comm text, special
+  const ST = [
+    { s: 0, sh: [0, 0, 0], b: 16 },
+    { s: 1, sh: [0, 0, 1], b: 7 },
+    { s: 1, sh: [0, 0, 1], b: 7, flow: true },
+    { s: 2, sh: [0, 1, 1], b: 5.5 },
+    { s: 3, sh: [1, 1, 1], b: 4 },
+    { s: 3, sh: [1, 1, 1], b: 4, borrow: true },
+    { s: 3, sh: [1, 1, 1], b: 4, sum: true }
+  ];
+  const CT = [
+    ['All-Reduce 梯度 · 2Φ · 每家存 4 份一样的东西', 'All-Reduce grads · 2Φ · every plant stores the same 4 copies'],
+    ['账本切 4 份：每家只更新自己 1/4 的零件', 'Ledgers split in 4: each plant updates only its quarter'],
+    ['Reduce-Scatter 梯度 → 本地更新 1/4 → All-Gather 参数 · 仍是 2Φ', 'Reduce-Scatter grads → update own 1/4 → All-Gather params · still 2Φ'],
+    ['返修单也只留自己那 1/4 · 通信仍 2Φ', 'Keep only your quarter of notes too · comm still 2Φ'],
+    ['图纸也只存 1/4 · 单卡 16Φ/N', 'Blueprints only 1/4 too · 16Φ/N per GPU'],
+    ['用到某层：All-Gather 借齐图纸 → 计算 → 立即归还 · 3Φ', 'Layer needed: All-Gather to borrow → compute → return · 3Φ'],
+    ['N 越大越省：7.5B、N=64 时 120 → 31.4 → 16.6 → 1.9 GB', 'More GPUs, more savings: 7.5B, N=64: 120 → 31.4 → 16.6 → 1.9 GB']
+  ];
+  const steps = [
+    { zh: 'DDP：4 个分厂各存全套图纸、返修单、账本，每卡 16Φ = 112 GB（7B）。加多少分厂都不省仓库，冗余是 4 倍。', en: 'DDP: each of the 4 plants stores full blueprints, notes and ledgers, 16Φ = 112 GB per GPU (7B). Adding plants saves no space; the redundancy is 4×.' },
+    { zh: 'ZeRO-1：最厚的工艺账本（FP32 主权重 + m + v，12Φ）切成 4 份，每家只留 1 份。单卡 4Φ + 12Φ/4 = 7Φ = 49 GB。', en: 'ZeRO-1: the thickest ledgers (FP32 master + m + v, 12Φ) are split in 4; each plant keeps one share. Per GPU 4Φ + 12Φ/4 = 7Φ = 49 GB.' },
+    { zh: 'ZeRO-1 怎么更新：梯度 Reduce-Scatter，每家拿到自己那 1/4 的总和；用自己的账本更新这 1/4 图纸（黄框），再 All-Gather 让大家拿到新图纸。', en: 'How ZeRO-1 updates: Reduce-Scatter the gradients so each plant gets the summed quarter it owns; update that quarter of the blueprints with its own ledger (yellow frame); then All-Gather so everyone has the new blueprints.' },
+    { zh: 'ZeRO-2：返修单也只留自己负责的 1/4，其余算完立即交给主人。单卡 2Φ + 14Φ/4 = 5.5Φ = 38.5 GB，通信量仍和 DDP 一样。', en: 'ZeRO-2: keep only the quarter of correction notes you own; hand the rest to their owners as soon as they are computed. Per GPU 2Φ + 14Φ/4 = 5.5Φ = 38.5 GB, with the same traffic as DDP.' },
+    { zh: 'ZeRO-3：连图纸也只存 1/4。单卡 16Φ/4 = 4Φ = 28 GB，N 越大越省。', en: 'ZeRO-3: even the blueprints are stored as one quarter. Per GPU 16Φ/4 = 4Φ = 28 GB, shrinking further as N grows.' },
+    { zh: 'ZeRO-3 干活时：轮到某层，先 All-Gather 向另 3 家借齐这层图纸（虚框），算完立刻还掉。前向、反向各借一次，通信变成 3Φ。', en: 'ZeRO-3 at work: before a layer runs, All-Gather borrows its blueprints from the other 3 plants (dashed slots), and they are returned right after. Borrowing happens in forward and backward, so traffic becomes 3Φ.' },
+    { zh: '总结：Stage 越高越省显存、通信越多。显存够就选低 Stage；能放下就用低 Stage，放不下再升到 ZeRO-3，最后才 Offload。', en: 'Summary: a higher stage saves more memory and costs more traffic. Use the lowest stage that fits: climb to ZeRO-3 only if needed, and offload only as a last resort.' }
+  ];
+  const render = i => {
+    const st = ST[i];
+    P.forEach((o, k) => {
+      o.slots.forEach((arr, ri) => arr.forEach((r, q) => {
+        const own = !st.sh[ri] || q === k;
+        const borrowed = st.borrow && ri === 0 && q !== k;
+        r.setAttribute('fill-opacity', own ? 1 : (borrowed ? .25 : 0.06));
+        r.setAttribute('stroke', st.flow && ri === 0 && q === k ? '#ffc400' : rows[ri].c);
+        r.setAttribute('stroke-width', st.flow && ri === 0 && q === k ? 4 : 1.5);
+        r.setAttribute('stroke-dasharray', borrowed ? '4 3' : (own ? '' : '2 3'));
+      }));
+      o.bar.style.transform = `scaleX(${st.b / 16})`;
+      o.bar.setAttribute('fill', st.b > 80 / 7 ? '#d93a1f' : '#15803d');
+      o.mt.textContent = `${st.b}Φ = ${+(st.b * 7).toFixed(1)} GB`;
+    });
+    pr.forEach((r, k) => r.setAttribute('fill', k === st.s ? '#b45309' : '#9aa6b2'));
+    commT.textContent = L(CT[i][0], CT[i][1]);
+    document.getElementById('ring').classList.toggle('hide', !(i === 0 || i === 2 || i === 3 || i === 5));
+  };
+  FA.player('#a1', { steps, render, interval: 3200 });
+}
+</script>
+</body>
+</html>

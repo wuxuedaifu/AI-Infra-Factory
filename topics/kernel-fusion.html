@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>算子融合 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .mv{transform-origin:0 0;transition:transform .9s cubic-bezier(.4,.1,.2,1),opacity .5s}
+#a1 .fade{transition:opacity .5s}
+#a1 .bar{transform-box:fill-box;transform-origin:50% 100%;transition:transform .8s cubic-bezier(.4,.1,.2,1)}
+#a1 .hide{opacity:0}
+#a1 .dim{opacity:.3}
+</style>
+</head>
+<body data-topic="kernel-fusion">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">一个零件要经过三道工序：<b>相乘、加偏置、ReLU 修边</b>。老工艺是三张独立工单：第一个工位从大仓库领 x、y 两箱料，乘完把<b>半成品 tmp1</b> 装箱<b>送回大仓库</b>；第二个工位再去仓库把 tmp1 领出来，加完偏置，把 tmp2 又送回仓库；第三个工位再领 tmp2……每道工序本身只要一眨眼，大部分时间花在<b>叉车来回跑</b>和<b>老板一张张下工单</b>上。</p>
+    <p class="zh">新工艺把三道工序搬到<b>同一个工位</b>：工人领一次 x、y，<b>在手里（寄存器）</b>连做乘、加、修边，只把成品 out 送回仓库一次。半成品根本不进仓库，工单也从三张变成一张。但工位也不能无限加工具：工人手里攥的东西太多会掉（寄存器溢出 spill），掉下的东西又得送回仓库暂存，反而更慢。</p>
+    <p class="en">A part needs three operations: <b>multiply, add bias, ReLU trim</b>. The old process uses three separate work orders. Station 1 fetches crates x and y from the warehouse, multiplies, and ships the <b>half-finished tmp1 back to the warehouse</b>. Station 2 fetches tmp1, adds the bias, ships tmp2 back. Station 3 fetches tmp2… Each operation takes a blink; most of the time goes to <b>forklift trips</b> and the <b>boss writing order after order</b>.</p>
+    <p class="en">The new process puts all three operations at <b>one station</b>. The worker fetches x and y once, multiplies, adds and trims <b>in their hands (registers)</b>, and ships only the final out back. Half-finished parts never enter the warehouse, and three orders become one. But a station can't take unlimited tools: hold too much and things drop (register spill), and dropped parts get parked in the warehouse, which makes it slower again.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>GPU / CUDA</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">一道工序一张工单</span><span class="en">One order per operation</span></td><td><span class="zh">Eager 模式下每个算子一个 kernel</span><span class="en">One kernel per op in eager mode</span></td><td><span class="zh">launch 开销 × 算子数</span><span class="en">Launch cost × number of ops</span></td></tr>
+      <tr><td><span class="zh">半成品送回大仓库</span><span class="en">Half-finished parts back to the warehouse</span></td><td><span class="zh">中间 Tensor 写 HBM 再读回</span><span class="en">Intermediate tensor written to HBM and read back</span></td><td><span class="zh">纯浪费的带宽和显存</span><span class="en">Pure wasted bandwidth and memory</span></td></tr>
+      <tr><td><span class="zh">一个工位连做三道</span><span class="en">One station does all three</span></td><td>Vertical (producer–consumer) fusion</td><td><span class="zh">中间值留在寄存器 / Shared</span><span class="en">Intermediates stay in registers / shared memory</span></td></tr>
+      <tr><td><span class="zh">把许多小单合成一张</span><span class="en">Merge many small orders into one</span></td><td>Horizontal fusion / multi-tensor apply</td><td><span class="zh">主要省 launch，如融合 Adam</span><span class="en">Mainly saves launches, e.g. fused Adam</span></td></tr>
+      <tr><td><span class="zh">冲压完顺手打磨</span><span class="en">Polish right after stamping</span></td><td>Epilogue fusion (GEMM + bias + act)</td><td><span class="zh">累加器写回前就做完后处理</span><span class="en">Post-processing before the accumulator is stored</span></td></tr>
+      <tr><td><span class="zh">改工艺而不只是并工位</span><span class="en">Redesign the process, not just merge stations</span></td><td>Algorithmic fusion (FlashAttention)</td><td><span class="zh">改变 IO 复杂度</span><span class="en">Changes the IO complexity</span></td></tr>
+      <tr><td><span class="zh">手里攥太多掉地上</span><span class="en">Holding too much, dropping parts</span></td><td><span class="zh">寄存器压力 → Occupancy↓ / spill</span><span class="en">Register pressure → lower occupancy / spill</span></td><td><span class="zh">融合不是越多越好</span><span class="en">More fusion isn't always better</span></td></tr>
+      <tr><td><span class="zh">自动排产系统</span><span class="en">Automatic scheduling system</span></td><td><code>torch.compile</code> (Inductor→Triton) / TensorRT</td><td><span class="zh">先让编译器融，再手写</span><span class="en">Let the compiler fuse first, hand-write later</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：三趟仓库 vs 一趟仓库</span><span class="en">Animation: three warehouse trips vs one</span></h2>
+  <p class="zh">计算 out = relu(x·y + bias)，FP32。右侧柱子是每个元素的 HBM 有用流量（字节）。</p>
+  <p class="en">Computing out = relu(x·y + bias) in FP32. The bars on the right show useful HBM traffic per element (bytes).</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 430" role="img" aria-label="Kernel fusion animation">
+      <defs>
+        <marker id="kfah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="context-stroke"/></marker>
+        <marker id="kfr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#d93a1f"/></marker>
+        <marker id="kfg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#15803d"/></marker>
+      </defs>
+      <rect x="20" y="20" width="620" height="120" rx="12" fill="#22313f" opacity=".08"/>
+      <text x="32" y="40" font-size="14" font-weight="700" fill="currentColor">HBM</text>
+      <g id="kfshelf"></g>
+      <rect x="20" y="200" width="620" height="210" rx="12" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="6 5" opacity=".5"/>
+      <text x="32" y="222" font-size="14" font-weight="700" fill="currentColor">SM</text>
+      <g id="kfsep" class="fade"></g>
+      <g id="kffus" class="fade hide">
+        <rect x="60" y="310" width="550" height="86" rx="10" fill="#7a3fd1" opacity=".14" stroke="#7a3fd1"/>
+        <text x="335" y="384" text-anchor="middle" font-size="13" font-weight="700" fill="#7a3fd1">fused_kernel: relu(x*y + bias)</text>
+        <circle cx="250" cy="340" r="15" fill="#ffc400" stroke="#22313f" stroke-width="2"/>
+        <text id="kfchain" x="280" y="345" font-size="13" fill="currentColor"></text>
+      </g>
+      <g id="kfarr"></g>
+      <g id="kfcrates"></g>
+      <g id="kfspill" class="mv hide"><rect x="0" y="0" width="44" height="30" rx="4" fill="#d93a1f" opacity=".85"/><text x="22" y="20" text-anchor="middle" font-size="12" fill="#ffffff">spill</text></g>
+      <!-- right panel -->
+      <text id="kfpt" x="670" y="40" font-size="13" font-weight="700" fill="currentColor"></text>
+      <line x1="670" x2="880" y1="380" y2="380" stroke="currentColor"/>
+      <rect id="kfb1" class="bar" x="690" y="184" width="70" height="196" rx="4" fill="#d93a1f" opacity=".8"/>
+      <rect id="kfb2" class="bar" x="790" y="184" width="70" height="196" rx="4" fill="#15803d" opacity=".85"/>
+      <text id="kfv1" x="725" y="172" text-anchor="middle" font-size="15" font-weight="700" fill="#d93a1f"></text>
+      <text id="kfv2" x="825" y="172" text-anchor="middle" font-size="15" font-weight="700" fill="#15803d"></text>
+      <text id="kfl1" x="725" y="400" text-anchor="middle" font-size="12" fill="currentColor"></text>
+      <text id="kfl2" x="825" y="400" text-anchor="middle" font-size="12" fill="currentColor"></text>
+      <text id="kfn1" x="725" y="418" text-anchor="middle" font-size="12" fill="currentColor"></text>
+      <text id="kfn2" x="825" y="418" text-anchor="middle" font-size="12" fill="currentColor"></text>
+      <text id="kfratio" x="775" y="80" text-anchor="middle" font-size="15" font-weight="700" fill="#7a3fd1"></text>
+      <text id="kfratio2" x="775" y="100" text-anchor="middle" font-size="12" fill="currentColor"></text>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>Kernel Fusion（算子融合）</b>的核心不是“把代码写进同一个函数”，而是让 Producer 产生的数据尽量<b>停留在寄存器或 Shared Memory</b>，直接交给 Consumer，不落到显存中的中间 Tensor。它带来两类收益：<b>少 launch</b>（每次 kernel 启动都有微秒级开销，几百个小 kernel 时可能成为主瓶颈）和<b>少 HBM 往返</b>（通常是更主要的收益，因为逐元素算子是 Memory-Bound）。</p>
+  <p class="en">The point of <b>kernel fusion</b> isn't “put the code in one function”. It's keeping what the producer makes <b>in registers or shared memory</b> and handing it straight to the consumer, so no intermediate tensor lands in device memory. Two wins: <b>fewer launches</b> (each launch costs microseconds; with hundreds of tiny kernels this can dominate) and <b>fewer HBM round trips</b> (usually the bigger win, since elementwise ops are memory-bound).</p>
+  <div class="formula">T ≈ N_launch·t_launch + max(Bytes / BW_eff, FLOPs / P_eff) + T_sync + T_other</div>
+  <p class="zh">融合会减少 N_launch 和 Bytes；但 P_eff 可能因寄存器压力、Occupancy 下降、指令依赖而<b>下降</b>。所以真正的问题是：省下的 launch 与访存，是否大于新增的资源压力和维护成本？</p>
+  <p class="en">Fusion lowers N_launch and Bytes, but P_eff may <b>drop</b> because of register pressure, lower occupancy or instruction dependencies. The real question: do the saved launches and memory traffic outweigh the extra resource pressure and maintenance cost?</p>
+
+  <h3><span class="zh">五种融合</span><span class="en">Five kinds of fusion</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">类型</span><span class="en">Type</span></th><th><span class="zh">例子</span><span class="en">Example</span></th><th><span class="zh">主要收益</span><span class="en">Main win</span></th></tr></thead>
+    <tbody>
+      <tr><td>Vertical</td><td>Bias → GELU → Dropout；Residual Add → LayerNorm</td><td><span class="zh">消除中间 Tensor</span><span class="en">Removes intermediate tensors</span></td></tr>
+      <tr><td>Horizontal</td><td><span class="zh">QKV 三个投影合成一个大 GEMM；多参数 Adam 合成 multi-tensor apply</span><span class="en">Q, K, V projections as one big GEMM; per-parameter Adam as one multi-tensor apply</span></td><td><span class="zh">少 launch，提高小 Tensor 并行度</span><span class="en">Fewer launches, better parallelism for small tensors</span></td></tr>
+      <tr><td>Epilogue</td><td>D = act(α·A·B + β·C + bias)（cuBLASLt / CUTLASS）</td><td><span class="zh">累加器直接被后处理消费</span><span class="en">Accumulator consumed directly by post-processing</span></td></tr>
+      <tr><td>Reduction</td><td><span class="zh">统计量 + 归一化；Softmax 各阶段</span><span class="en">Statistics + normalization; softmax stages</span></td><td><span class="zh">需要 Warp/Block 归约和稳定算法，更难</span><span class="en">Needs warp/block reductions and stable math; harder</span></td></tr>
+      <tr><td>Algorithmic</td><td>FlashAttention</td><td><span class="zh">不物化 N×N 矩阵，改变 IO 复杂度</span><span class="en">Never materializes the N×N matrix; changes IO complexity</span></td></tr>
+    </tbody>
+  </table></div>
+
+  <h3><span class="zh">适合 vs 谨慎</span><span class="en">Good candidates vs be careful</span></h3>
+  <ul class="zh">
+    <li><b>适合：</b>连续 Elementwise；中间 Tensor 只被下游消费一次；Shape 相同或易广播；每步算术强度很低；kernel 很短 launch 明显；GEMM/Conv 后的 Bias/激活/Scale。</li>
+    <li><b>谨慎：</b>中间结果被多个 Consumer 复用；上下游最优 Grid/Tile 完全不同（Pointwise 要大量独立线程，GEMM 要 Tile + Tensor Core 流水）；有全局 Reduction；融合后寄存器激增；动态 Shape 让编译缓存不停失效；变体爆炸（Shapes × Dtypes × Layouts × Archs × Features）。</li>
+    <li>片上资源是融合的硬边界：寄存器（每 SM 64K 个 32 位寄存器）和 Shared Memory（A100 每 SM 最多 164 KB，H100 最多 228 KB）。<b>示意账：</b>假设一个 Block 里有 24 个小逐元素/归一化 kernel，每个 launch + 调度间隙按 5 μs 算，就是 120 μs；融成 4 个 kernel 后剩 20 μs。省下的 100 μs 是否重要，要看整个 step 有多长。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Good:</b> chains of elementwise ops; an intermediate used by exactly one consumer; same or easily broadcast shapes; very low arithmetic intensity per step; short kernels where launch cost shows; bias/activation/scale after a GEMM or conv.</li>
+    <li><b>Careful:</b> intermediates reused by several consumers; producer and consumer want very different grids/tiles (pointwise wants many independent threads, GEMM wants tiles and Tensor Core pipelines); global reductions; register use explodes after fusion; dynamic shapes keep invalidating the compile cache; variant explosion (shapes × dtypes × layouts × archs × features).</li>
+    <li>On-chip resources set the hard limit: registers (64K 32-bit registers per SM) and shared memory (up to 164 KB per SM on A100, 228 KB on H100). <b>Illustrative math:</b> say a block has 24 small elementwise/normalization kernels at 5 μs each for launch plus scheduling gap: 120 μs. Fused into 4 kernels, that is 20 μs. Whether the 100 μs saved matters depends on how long the whole step is.</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：数字节</span><span class="en">Example: count the bytes</span></h2>
+  <pre><code>// Baseline: 3 kernels, 2 intermediate tensors in HBM
+multiply_kernel&lt;&lt;&lt;g, 256&gt;&gt;&gt;(x, y, tmp1, n);      // read x,y (8B)  write tmp1 (4B)
+bias_kernel    &lt;&lt;&lt;g, 256&gt;&gt;&gt;(tmp1, bias, tmp2, n); // read tmp1 (4B) write tmp2 (4B)
+relu_kernel    &lt;&lt;&lt;g, 256&gt;&gt;&gt;(tmp2, out, n);       // read tmp2 (4B) write out  (4B)
+
+// Fused: 1 kernel, intermediates live in a register
+__global__ void fused_kernel(const float* x, const float* y, float bias, float* out, int64_t n) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i &lt; n) {
+        float v = x[i] * y[i] + bias;   // never leaves the worker's hands
+        out[i] = v &gt; 0.f ? v : 0.f;     // read 8B, write 4B
+    }
+}</code></pre>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">阶段</span><span class="en">Stage</span></th><th><span class="zh">读</span><span class="en">Read</span></th><th><span class="zh">写</span><span class="en">Write</span></th><th><span class="zh">每元素</span><span class="en">Per element</span></th></tr></thead>
+    <tbody>
+      <tr><td>Multiply</td><td>x, y: 8 B</td><td>tmp1: 4 B</td><td class="num">12 B</td></tr>
+      <tr><td>Bias add</td><td>tmp1: 4 B</td><td>tmp2: 4 B</td><td class="num">8 B</td></tr>
+      <tr><td>ReLU</td><td>tmp2: 4 B</td><td>out: 4 B</td><td class="num">8 B</td></tr>
+      <tr><td><b><span class="zh">未融合合计</span><span class="en">Unfused total</span></b></td><td></td><td></td><td class="num"><b>28 B</b></td></tr>
+      <tr><td><b><span class="zh">融合</span><span class="en">Fused</span></b></td><td>x, y: 8 B</td><td>out: 4 B</td><td class="num"><b>12 B</b></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh"><b>算一算：</b>N = 2²⁴ = 16,777,216 个元素。未融合 28 B × N ≈ <b>470 MB</b>，融合 12 B × N ≈ <b>201 MB</b>，理想流量缩减 28/12 ≈ <b>2.33 倍</b>。在 A100 40GB（HBM 约 1.56 TB/s）上，按理想带宽：470 MB ÷ 1.56 TB/s ≈ 0.30 ms，201 MB ÷ 1.56 TB/s ≈ 0.13 ms。两个中间 Tensor 共 2 × N × 4 B = <b>128 MiB</b> 显存也不用分配了。算术强度：约 2 FLOP / 12 B ≈ 0.17 FLOP/B，融合后依然 Memory-Bound —— 融合的价值是逼近“必要读写”的下限。</p>
+  <p class="en"><b>Do the math:</b> N = 2²⁴ = 16,777,216 elements. Unfused moves 28 B × N ≈ <b>470 MB</b>; fused moves 12 B × N ≈ <b>201 MB</b>, an ideal <b>2.33×</b> traffic cut. On an A100 40GB (HBM about 1.56 TB/s), at ideal bandwidth: 470 MB ÷ 1.56 TB/s ≈ 0.30 ms vs 201 MB ÷ 1.56 TB/s ≈ 0.13 ms. The two intermediate tensors, 2 × N × 4 B = <b>128 MiB</b>, are never allocated. Arithmetic intensity is about 2 FLOP / 12 B ≈ 0.17 FLOP/B, so the fused kernel is still memory-bound; fusion's value is getting close to the minimum necessary traffic.</p>
+  <p class="zh">实测加速不会正好 2.33 倍：L2 可能吸收部分中间流量，launch、频率、Occupancy 都会影响。证明方法：Nsight Systems 看 kernel 数从 3 变 1，Nsight Compute 看 DRAM 读写字节，最后用不带 profiler 的 CUDA Event 确认。</p>
+  <p class="en">The measured speedup won't be exactly 2.33×: L2 may absorb some intermediate traffic, and launch cost, clocks and occupancy all matter. To prove it: Nsight Systems shows 3 kernels become 1, Nsight Compute shows DRAM bytes, and a CUDA-event benchmark without the profiler confirms the final speedup.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>融合越多越快。</b>Live value 增多会让寄存器超额、Occupancy 下降甚至 spill 到 Local Memory（物理上在 HBM），省下的流量又被吃回去。</li>
+    <li><b>理论 2.33 倍 = 实际 2.33 倍。</b>那只是访存模型的上限，Cache、launch、Compute 都会改变结果。</li>
+    <li><b>为了加个 Bias/ReLU 重写 GEMM 主循环。</b>先用 cuBLASLt / CUTLASS 的 Epilogue。</li>
+    <li><b>只看 nvidia-smi 的显存。</b>PyTorch caching allocator 会保留显存，要看 <code>max_memory_allocated()</code>。</li>
+    <li><b>忽略数值变化。</b>融合可能把乘加变成 FMA，舍入不同；<code>--use_fast_math</code> 也会改变精度，测试要用合理 rtol/atol。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>More fusion is always faster.</b> More live values overflow registers, lower occupancy and may spill to local memory (which physically lives in HBM), eating back the saved traffic.</li>
+    <li><b>Theoretical 2.33× = real 2.33×.</b> That's only the memory-model upper bound; caches, launch cost and compute change it.</li>
+    <li><b>Rewriting a GEMM main loop just to add bias/ReLU.</b> Use a cuBLASLt / CUTLASS epilogue first.</li>
+    <li><b>Watching only nvidia-smi memory.</b> The PyTorch caching allocator holds memory; check <code>max_memory_allocated()</code>.</li>
+    <li><b>Ignoring numerics.</b> Fusion may turn multiply + add into an FMA with different rounding; <code>--use_fast_math</code> also changes precision. Test with sensible rtol/atol.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：Kernel Fusion 为什么能加速？什么时候收益最大？</span><span class="en">Interview: why does kernel fusion speed things up, and when most?</span></summary><div>
+    <p class="zh">它减少 kernel launch，并让中间值留在寄存器 / Shared Memory，避免中间 Tensor 写回 HBM 再读出。对 Launch-Bound 或 Memory-Bound 的算子链（逐元素、归一化）收益最大；中间 Tensor 越大越明显（如大激活上的 Bias + GELU + Dropout）；两个很小的逐元素算子融合收益有限，甚至可能因寄存器压力变慢。</p>
+    <p class="en">It cuts kernel launches and keeps intermediates in registers / shared memory instead of writing them to HBM and reading them back. It helps most for launch-bound or memory-bound chains (elementwise, normalization), especially when intermediates are large (e.g. bias + GELU + dropout on a big activation). Fusing two tiny elementwise ops gains little and can even slow down from register pressure.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：Vertical 和 Horizontal Fusion 有什么区别？</span><span class="en">Interview: vertical vs horizontal fusion?</span></summary><div>
+    <p class="zh">Vertical 合并有数据依赖的上下游（Producer/Consumer），消除中间 Tensor，例如 MatMul + GELU。Horizontal 合并互相独立的同类小任务，主要摊薄 launch、提高并行度，例如 QKV 三个投影合成一个 GEMM、融合优化器的 multi-tensor apply。</p>
+    <p class="en">Vertical fusion merges dependent producer/consumer ops and removes the intermediate tensor, e.g. MatMul + GELU. Horizontal fusion merges independent ops of the same kind, mainly to amortize launches and add parallelism, e.g. Q/K/V projections as one GEMM, or a fused optimizer's multi-tensor apply.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：怎么证明收益来自减少访存？</span><span class="en">Interview: how do you prove the gain comes from less memory traffic?</span></summary><div>
+    <p class="zh">先建字节模型（28 B vs 12 B）；Nsight Systems 证明 kernel 数和 launch gap 减少；Nsight Compute 比较 DRAM/L2 读写字节、寄存器、Occupancy；最后用无 profiler 的 benchmark 确认端到端提升，并用 Amdahl 定律检查这段链在整个 step 中的占比。</p>
+    <p class="en">Build the byte model first (28 B vs 12 B). Use Nsight Systems to show fewer kernels and launch gaps, Nsight Compute to compare DRAM/L2 bytes, registers and occupancy, and a profiler-free benchmark to confirm the end-to-end gain. Then apply Amdahl's law to check how much of the whole step this chain is.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">算子融合就是一站式加工：半成品留在工人手里（寄存器），不回大仓库（HBM），三张工单并成一张 —— 但手里别攥太多。</p>
+  <p class="en">Kernel fusion is one-stop processing: half-finished parts stay in the worker's hands (registers), never go back to the warehouse (HBM), and three orders become one; just don't hold so much that you drop things.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="flash-attention,triton,gemm,torch-compile,roofline,eager-overhead"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/">CUDA C++ Programming Guide</a> — NVIDIA</li><li><a href="https://docs.pytorch.org/docs/stable/torch.compiler.html">torch.compiler (TorchDynamo / TorchInductor)</a> — PyTorch docs</li><li><a href="https://arxiv.org/abs/2205.14135">FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness</a> — Dao et al., 2022</li><li><a href="https://github.com/NVIDIA/cutlass">CUTLASS</a> (epilogue fusion) — NVIDIA</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const $ = id => document.getElementById(id);
+  const zh = () => FA.lang() !== 'en';
+  const L = (a, b) => zh() ? a : b;
+  const shelf = $('kfshelf'), sep = $('kfsep'), crates = $('kfcrates'), arr = $('kfarr');
+  const names = ['x', 'y', 'tmp1', 'tmp2', 'out'];
+  const colors = { x: '#1d5fd6', y: '#1d5fd6', tmp1: '#d93a1f', tmp2: '#d93a1f', out: '#15803d' };
+  const homeX = n => 50 + names.indexOf(n) * 118;
+  const HY = 64;
+  names.forEach(n => {
+    S('rect', { x: homeX(n) - 4, y: HY - 4, width: 72, height: 52, rx: 6, fill: 'none', stroke: '#9aa6b2', 'stroke-dasharray': '4 3' }, shelf);
+    S('text', { x: homeX(n) + 32, y: 130, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', opacity: .7, text: n }, shelf);
+  });
+  // three separate stations
+  const st = [[60, 'K1: x*y'], [255, 'K2: +bias'], [450, 'K3: ReLU']];
+  st.forEach(([x, t]) => {
+    S('rect', { x, y: 310, width: 160, height: 86, rx: 10, fill: '#22313f', opacity: .1, stroke: '#9aa6b2' }, sep);
+    S('text', { x: x + 80, y: 384, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: t }, sep);
+  });
+  const C = {};
+  names.forEach(n => {
+    const g = S('g', { class: 'mv' }, crates);
+    S('rect', { x: 0, y: 0, width: 64, height: 44, rx: 5, fill: colors[n], opacity: .85 }, g);
+    S('path', { d: 'M0 14 H64', stroke: '#ffffff', opacity: .5 }, g);
+    S('text', { x: 32, y: 34, 'text-anchor': 'middle', 'font-size': 14, 'font-weight': 700, fill: '#ffffff', text: n }, g);
+    C[n] = g;
+  });
+  const put = (n, x, y, show = true, dim = false) => {
+    C[n].style.transform = `translate(${x}px,${y}px)`;
+    C[n].classList.toggle('hide', !show); C[n].classList.toggle('dim', show && dim);
+  };
+  const home = (n, show = true, dim = false) => put(n, homeX(n), HY, show, dim);
+  const arrow = (x1, y1, x2, y2, red) => S('path', { d: `M${x1} ${y1} C ${x1} ${(y1 + y2) / 2}, ${x2} ${(y1 + y2) / 2}, ${x2} ${y2}`, stroke: red ? '#d93a1f' : '#15803d', 'stroke-width': 2.5, fill: 'none', 'marker-end': red ? 'url(#kfr)' : 'url(#kfg)' }, arr);
+  const spill = $('kfspill');
+  const bar = (id, bytes) => { $(id).style.transform = `scaleY(${bytes / 28})`; };
+
+  const steps = [
+    { zh: '任务：out = relu(x·y + bias)，FP32。大仓库（HBM）里放着 x、y 两箱料，右边两个货架位留给中间品和成品。', en: 'Task: out = relu(x·y + bias) in FP32. The warehouse (HBM) holds crates x and y; the empty slots are for intermediates and the result.' },
+    { zh: '工单 K1（乘法）：领 x、y（读 8 B），乘完把半成品 tmp1 送回仓库（写 4 B）。累计 12 B/元素，1 次 launch。', en: 'Order K1 (multiply): fetch x and y (read 8 B), ship half-finished tmp1 back to the warehouse (write 4 B). Running total 12 B/element, 1 launch.' },
+    { zh: '工单 K2（加偏置）：再从仓库领 tmp1（读 4 B），tmp2 又送回仓库（写 4 B）。累计 20 B，2 次 launch。', en: 'Order K2 (add bias): fetch tmp1 again (read 4 B), ship tmp2 back (write 4 B). Total 20 B, 2 launches.' },
+    { zh: '工单 K3（ReLU）：领 tmp2（读 4 B），写 out（4 B）。合计 28 B/元素、3 次 launch，其中 16 B 是搬半成品的纯浪费。', en: 'Order K3 (ReLU): fetch tmp2 (read 4 B), write out (4 B). Total 28 B/element and 3 launches; 16 B of that is just shuttling half-finished parts.' },
+    { zh: '换新工艺：三道工序合进一个工位、一张工单（fused_kernel）。tmp1、tmp2 的货架位不再需要。', en: 'New process: all three operations at one station, one order (fused_kernel). The tmp1 and tmp2 slots are no longer needed.' },
+    { zh: '工人只领一次 x、y（8 B），在手里（寄存器）连做：v = x·y → v + bias → max(v, 0)。半成品从不离手。', en: 'The worker fetches x and y once (8 B) and, in their hands (registers), does v = x·y → v + bias → max(v, 0). The half-finished part never leaves their hands.' },
+    { zh: '只把成品 out 送回仓库（4 B）。合计 12 B/元素、1 次 launch，理想流量缩减 28/12 ≈ 2.33 倍；N = 2²⁴ 时还省掉 128 MiB 中间显存。', en: 'Only out goes back (4 B). Total 12 B/element and 1 launch: an ideal 28/12 ≈ 2.33× traffic cut, and for N = 2²⁴ 128 MiB of intermediate memory is never allocated.' },
+    { zh: '但别贪：融合太多，工人手里攥不下（寄存器超额），东西掉下来 spill 到 Local Memory —— 它物理上就在大仓库，又多了往返，Occupancy 也降了。', en: 'Don\'t get greedy: fuse too much and the worker can\'t hold it all (register overflow). Values spill to local memory, which physically lives in the warehouse, adding trips back and lowering occupancy.' }
+  ];
+  const render = i => {
+    arr.innerHTML = '';
+    const fused = i >= 4;
+    sep.classList.toggle('hide', fused);
+    $('kffus').classList.toggle('hide', !fused);
+    $('kfchain').textContent = i >= 5 ? 'v = x·y → v+bias → max(v,0)' : '';
+    // crate positions
+    const at = (k, slot) => [st[k][0] + (slot === 0 ? 8 : 88), 250];
+    if (!fused) {
+      if (i === 0) { home('x'); home('y'); home('tmp1', false); home('tmp2', false); home('out', false); }
+      if (i === 1) { put('x', ...at(0, 0)); put('y', ...at(0, 1)); home('tmp1'); home('tmp2', false); home('out', false);
+        arrow(homeX('x') + 32, 138, 100, 248, true); arrow(homeX('y') + 32, 138, 180, 248, true); arrow(140, 306, homeX('tmp1') + 32, 140, true); }
+      if (i === 2) { home('x', true, true); home('y', true, true); put('tmp1', ...at(1, 0)); home('tmp2'); home('out', false);
+        arrow(homeX('tmp1') + 32, 138, 295, 248, true); arrow(335, 306, homeX('tmp2') + 32, 140, true); }
+      if (i === 3) { home('x', true, true); home('y', true, true); home('tmp1', true, true); put('tmp2', ...at(2, 0)); home('out');
+        arrow(homeX('tmp2') + 32, 138, 490, 248, true); arrow(530, 306, homeX('out') + 32, 140, false); }
+    } else {
+      home('tmp1', false); home('tmp2', false);
+      if (i === 4) { home('x'); home('y'); home('out', false); }
+      if (i === 5) { put('x', 80, 250); put('y', 156, 250); home('out', false);
+        arrow(homeX('x') + 32, 138, 112, 248, false); arrow(homeX('y') + 32, 138, 188, 248, false); }
+      if (i >= 6) { put('x', 80, 250, true, true); put('y', 156, 250, true, true); home('out');
+        arrow(430, 306, homeX('out') + 32, 140, false); }
+    }
+    // spill
+    if (i === 7) { spill.style.transform = 'translate(343px,76px)'; spill.classList.remove('hide'); arrow(270, 330, 318, 140, true); }
+    else { spill.style.transform = 'translate(260px,326px)'; spill.classList.add('hide'); }
+    // bars
+    const ub = [0, 12, 20, 28, 28, 28, 28, 28][i], fb = [0, 0, 0, 0, 0, 8, 12, 12][i];
+    bar('kfb1', ub); bar('kfb2', fb);
+    $('kfv1').textContent = ub ? ub + ' B' : '';
+    $('kfv2').textContent = fb ? fb + ' B' : '';
+    $('kfv1').setAttribute('y', 372 - ub * 7); $('kfv2').setAttribute('y', 372 - fb * 7);
+    $('kfpt').textContent = L('HBM 字节 / 元素', 'HBM bytes / element');
+    $('kfl1').textContent = L('未融合', 'unfused'); $('kfl2').textContent = L('融合', 'fused');
+    const nl = [0, 1, 2, 3, 3, 3, 3, 3][i];
+    $('kfn1').textContent = nl ? nl + ' launch' + (nl > 1 ? 'es' : '') : '';
+    $('kfn2').textContent = i >= 5 ? '1 launch' : '';
+    $('kfratio').textContent = i === 6 ? '28 / 12 ≈ 2.33×' : (i === 7 ? 'spill!' : '');
+    $('kfratio2').textContent = i === 6 ? L('理想流量缩减', 'ideal traffic cut') : (i === 7 ? L('寄存器超额 → 回仓库', 'registers overflow → HBM') : '');
+    $('kfratio').setAttribute('fill', i === 7 ? '#d93a1f' : '#7a3fd1');
+  };
+  FA.player('#a1', { steps, render, interval: 3200 });
+}
+</script>
+</body>
+</html>

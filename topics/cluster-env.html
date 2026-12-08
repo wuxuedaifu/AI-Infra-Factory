@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Linux、Docker、K8s 与 GPU · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .fade,#a2 .fade{transition:opacity .5s}
+#a1 .hide,#a2 .hide{opacity:0}
+#a2 .sl{transition:fill .5s}
+</style>
+</head>
+<body data-topic="cluster-env">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">分厂（GPU）再快，也是流水线的<b>最后一站</b>：原料要先从仓库运出、拆包、分拣（CPU 读数据、解码、Tokenize），再装上车间门口的装卸区（Pinned Memory）。厂房物业管的就是这些“水电、隔间、排班”的事，物业没管好，分厂就站着等料。</p>
+    <p class="zh">一台双路服务器像一个有<b>东西两个厂区</b>的园区（两个 NUMA 节点）：每个厂区有自己的调度员（CPU 插槽）、自己的小仓库（本地内存），门口挂着几个分厂（GPU）和物流站（网卡）。如果东区的分厂由西区的调度员供料、原料还放在西区仓库，每车货都要过一次厂区之间的桥（UPI），又慢又抖。</p>
+    <p class="zh">容器（Docker）是园区里的<b>隔间</b>：隔板（cgroup）限定你能用几个调度员的工时、多大仓库；GPU 本身还是那块真硬件，不会被“虚拟化”变慢。真正的坑在隔间规矩上：工时配额（CPU quota）用完就被强制停工到下个周期；隔间里共享的小货架（/dev/shm）默认很小。Kubernetes 是<b>排班中心</b>，GPU 按整卡发；想把一块大卡切给几个小组，可以轮班（Time-Slicing）、拼工位（MPS），或者在 A100/H100 上砌真墙（MIG）。</p>
+    <p class="en">However fast a plant (GPU) is, it's the <b>last stop</b> on the line: material must first leave storage, be unpacked and sorted (the CPU reads, decodes, tokenizes), then be staged at the loading dock (pinned memory). Facility management runs this “power, cubicles and shift” work. When it's done badly, the plant stands idle waiting for parts.</p>
+    <p class="en">A dual-socket server is a park with <b>an east and a west yard</b> (two NUMA nodes). Each yard has its own dispatcher (CPU socket) and local storeroom (local memory), with some plants (GPUs) and a depot (NIC) at its gate. If an east-yard plant is fed by the west dispatcher from the west storeroom, every load crosses the bridge between yards (UPI): slower and jittery.</p>
+    <p class="en">A container (Docker) is a <b>cubicle</b> in the park: walls (cgroups) cap how much dispatcher time and storage you get. The GPU is still real hardware and isn't slowed by “virtualisation”. The traps are cubicle rules: once your time quota (CPU quota) is spent you are forced to stop until the next period, and the shared shelf (/dev/shm) is tiny by default. Kubernetes is the <b>shift office</b> that hands out GPUs as whole cards. To split a big card among teams you can take turns (time-slicing), share workbenches (MPS), or on A100/H100 build real walls (MIG).</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">系统概念</span><span class="en">System concept</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">东西两个厂区</span><span class="en">East and west yards</span></td><td>NUMA node (CPU socket + local DRAM)</td><td><span class="zh">跨区访问更慢、更抖</span><span class="en">Cross-yard access is slower and jittery</span></td></tr>
+      <tr><td><span class="zh">厂区之间的桥</span><span class="en">Bridge between yards</span></td><td>UPI / inter-socket link (<code>SYS</code>)</td><td><span class="zh">H2D 多一跳</span><span class="en">An extra hop for H2D</span></td></tr>
+      <tr><td><span class="zh">指定调度员和仓库</span><span class="en">Assign the dispatcher and storeroom</span></td><td><code>numactl</code> / CPU affinity</td><td><span class="zh">按真实拓扑绑定</span><span class="en">Bind by real topology</span></td></tr>
+      <tr><td><span class="zh">隔间</span><span class="en">Cubicle</span></td><td>Container (namespaces + cgroups)</td><td><span class="zh">共享主机内核，GPU 不被模拟</span><span class="en">Shares the host kernel; GPU not emulated</span></td></tr>
+      <tr><td><span class="zh">工时配额，用完停工</span><span class="en">Time quota, stop when spent</span></td><td>CFS quota (<code>cpu.max</code>), throttling</td><td><span class="zh">平均 CPU 不高也会被卡</span><span class="en">Bites even at low average CPU</span></td></tr>
+      <tr><td><span class="zh">隔间共享小货架</span><span class="en">Shared shelf in the cubicle</span></td><td><code>/dev/shm</code></td><td><span class="zh">太小 → DataLoader Bus error</span><span class="en">Too small → DataLoader bus error</span></td></tr>
+      <tr><td><span class="zh">园区电工（装在主机）</span><span class="en">Park electrician (on the host)</span></td><td>NVIDIA kernel driver + Container Toolkit</td><td><span class="zh">驱动在主机，容器带用户态库</span><span class="en">Driver on host, user libs in image</span></td></tr>
+      <tr><td><span class="zh">排班中心</span><span class="en">Shift office</span></td><td>Kubernetes + device plugin (<code>nvidia.com/gpu</code>)</td><td><span class="zh">GPU 只能按整数申请</span><span class="en">GPUs requested as integers only</span></td></tr>
+      <tr><td><span class="zh">轮班 / 拼工位 / 砌墙</span><span class="en">Take turns / share benches / build walls</span></td><td>Time-Slicing / MPS / MIG</td><td><span class="zh">只有 MIG 有显存与故障隔离</span><span class="en">Only MIG isolates memory and faults</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 1：NUMA、隔间与工时配额</span><span class="en">Animation 1: NUMA, cubicles and time quotas</span></h2>
+  <p class="zh">一台双路 8 卡服务器（每个厂区画 2 块 GPU）。</p>
+  <p class="en">A dual-socket 8-GPU server (2 GPUs drawn per yard).</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 440" role="img" aria-label="NUMA and container animation">
+      <defs><marker id="ce" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="context-stroke"/></marker></defs>
+      <g id="srv"></g>
+      <g id="paths"></g>
+      <g id="box"></g>
+      <g id="tline"></g>
+      <g id="msg"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 2：一块 GPU 怎么分给几个小组</span><span class="en">Animation 2: sharing one GPU among teams</span></h2>
+  <p class="zh">上面 7 列是计算资源，下面一排是显存。颜色代表不同租户。</p>
+  <p class="en">The 7 columns are compute; the row below is memory. Colours are tenants.</p>
+  <div class="anim" id="a2"><div class="stage">
+    <svg viewBox="0 0 900 320" role="img" aria-label="GPU sharing modes animation">
+      <g id="gpu2"></g>
+      <g id="walls"></g>
+      <g id="side"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh">GPU 利用率低，不一定是 Kernel 慢。数据可能卡在磁盘、CPU 解码、NUMA 远端内存、Pinned Memory、容器共享内存、CPU 配额或错误调度上。整条流水线的吞吐受最慢阶段限制：</p>
+  <p class="en">Low GPU utilisation doesn't necessarily mean slow kernels. Data may be stuck on disk, CPU decoding, remote NUMA memory, pinned memory, container shared memory, CPU quota or bad scheduling. Pipeline throughput is capped by its slowest stage:</p>
+  <div class="formula">R_pipeline ≤ min(R_storage, R_decode, R_collate, R_H2D, R_GPU)</div>
+  <div class="formula">T_step = T_GPU + T_input,exposed + T_comm,exposed + T_runtime + T_sync</div>
+  <h3><span class="zh">从主机到容器的软件栈</span><span class="en">The stack from host to container</span></h3>
+  <pre><code>App:        PyTorch / JAX / vLLM
+User libs:  CUDA Runtime, cuBLAS, cuDNN, NCCL        &lt;- inside the image
+Bridge:     NVIDIA Container Toolkit / CDI            &lt;- injects devices + driver libs
+Kernel:     NVIDIA kernel driver                      &lt;- installed on the HOST only
+Hardware:   GPU, PCIe/NVLink, NUMA, NIC, storage</code></pre>
+  <ul class="zh">
+    <li><code>nvidia-smi</code> 显示的 CUDA Version 是<b>驱动支持的最高版本</b>；<code>torch.version.cuda</code> 是 PyTorch 编译用的 Runtime；<code>nvcc --version</code> 只说明本地编译器。三者不必相同，但要兼容。</li>
+    <li>不要把驱动装进镜像；容器内 Toolkit 版本不能超过主机驱动支持范围。验证：<code>docker run --rm --gpus all ubuntu:24.04 nvidia-smi</code>。</li>
+  </ul>
+  <ul class="en">
+    <li>The CUDA Version shown by <code>nvidia-smi</code> is the <b>highest version the driver supports</b>; <code>torch.version.cuda</code> is the runtime PyTorch was built with; <code>nvcc --version</code> only describes the local compiler. They needn't match, but must be compatible.</li>
+    <li>Never install the driver inside the image; the image's CUDA must be within what the host driver supports. Check with <code>docker run --rm --gpus all ubuntu:24.04 nvidia-smi</code>.</li>
+  </ul>
+  <h3><span class="zh">Linux 层</span><span class="en">The Linux layer</span></h3>
+  <ul class="zh">
+    <li><b>NUMA</b>：用 <code>nvidia-smi topo -m</code>、<code>numactl -H</code>、<code>/sys/bus/pci/devices/…/numa_node</code> 确认 GPU 属于哪个节点，再 <code>numactl --cpunodebind=N --membind=N</code> 做 A/B。不要假设 NUMA 0 就连着 GPU 0。</li>
+    <li><b>线程过订阅</b>：16 个 DataLoader Worker × 16 个 OpenMP 线程会互相抢核。先 <code>OMP_NUM_THREADS=1</code>，再扫 Worker 数。</li>
+    <li><b>Swap / THP / CPU 频率</b>：<code>vm.swappiness=0</code>、关 THP、锁最高频都不是万能脚本，每次只改一个变量并记录回滚。</li>
+    <li><b>Persistence Mode</b> 只减少冷启动初始化时间，不提高稳态 FLOPS。</li>
+  </ul>
+  <ul class="en">
+    <li><b>NUMA</b>: find each GPU's node with <code>nvidia-smi topo -m</code>, <code>numactl -H</code> and <code>/sys/bus/pci/devices/…/numa_node</code>, then A/B with <code>numactl --cpunodebind=N --membind=N</code>. Don't assume NUMA 0 hosts GPU 0.</li>
+    <li><b>Thread oversubscription</b>: 16 DataLoader workers × 16 OpenMP threads fight for cores. Start with <code>OMP_NUM_THREADS=1</code>, then sweep the worker count.</li>
+    <li><b>Swap / THP / CPU frequency</b>: <code>vm.swappiness=0</code>, disabling THP or pinning max clocks are not universal scripts. Change one variable at a time and keep a rollback.</li>
+    <li><b>Persistence mode</b> only cuts cold-start initialisation; it doesn't raise steady-state FLOPS.</li>
+  </ul>
+  <h3><span class="zh">容器层：CPU 配额</span><span class="en">The container layer: CPU quota</span></h3>
+  <div class="formula">CPU_quota = Q / P   (cpu.max, e.g. "400000 100000" = 4 CPUs)</div>
+  <div class="formula">R_throttle = Δthrottled_usec / (Δwall_time × CPU_allocated)</div>
+  <p class="zh">配额在每个周期（默认 100 ms）内用完，即使主机空闲也要等下个周期。看 <code>cpu.stat</code> 里 <code>nr_throttled</code>、<code>throttled_usec</code> 的<b>增量</b>，累计值本身不说明问题。<code>/dev/shm</code> 用 <code>--shm-size=8g</code> 或 K8s 内存型 <code>emptyDir</code> 解决，<code>--ipc=host</code> 会扩大隔离边界，不宜作为默认。</p>
+  <p class="en">Once the quota for a period (100 ms by default) is spent, the container waits for the next one even if the host is idle. Look at the <b>deltas</b> of <code>nr_throttled</code> and <code>throttled_usec</code> in <code>cpu.stat</code>; cumulative values alone mean little. Fix <code>/dev/shm</code> with <code>--shm-size=8g</code> or a memory-backed <code>emptyDir</code> in K8s; <code>--ipc=host</code> widens the isolation boundary and shouldn't be the default.</p>
+  <h3><span class="zh">Kubernetes 层</span><span class="en">The Kubernetes layer</span></h3>
+  <ul class="zh">
+    <li>GPU 是扩展资源，只能整数申请；可只写 limits（requests 自动等于 limits），同时写则必须相等。</li>
+    <li>CPU/内存 request = limit → Guaranteed QoS；配合 kubelet <code>cpuManagerPolicy: static</code>，整数 CPU 的容器可独占核。</li>
+    <li>Topology Manager（<code>none / best-effort / restricted / single-numa-node</code>）只在<b>单节点内</b>对齐 CPU、内存和设备的 NUMA；它不管跨机架，也不保证 4 块卡在同一个 NVLink 域。</li>
+  </ul>
+  <ul class="en">
+    <li>GPUs are extended resources requested as integers; you may write only limits (requests default to them); if both are set they must be equal.</li>
+    <li>CPU/memory request = limit → Guaranteed QoS; with kubelet <code>cpuManagerPolicy: static</code>, integer-CPU containers get exclusive cores.</li>
+    <li>Topology Manager (<code>none / best-effort / restricted / single-numa-node</code>) aligns CPU, memory and devices <b>within one node</b>. It knows nothing about racks and doesn't guarantee 4 GPUs share an NVLink domain.</li>
+  </ul>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">共享方式</span><span class="en">Sharing mode</span></th><th><span class="zh">怎么分</span><span class="en">How it splits</span></th><th><span class="zh">显存隔离</span><span class="en">Memory isolation</span></th><th><span class="zh">故障隔离</span><span class="en">Fault isolation</span></th><th><span class="zh">适合</span><span class="en">Good for</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">整卡</span><span class="en">Whole GPU</span></td><td><span class="zh">独占</span><span class="en">Exclusive</span></td><td><span class="zh">强</span><span class="en">Strong</span></td><td><span class="zh">较强</span><span class="en">Strong</span></td><td><span class="zh">训练、稳定推理</span><span class="en">Training, steady inference</span></td></tr>
+      <tr><td>Time-Slicing</td><td><span class="zh">时间轮转</span><span class="en">Take turns in time</span></td><td><span class="zh">无</span><span class="en">None</span></td><td><span class="zh">无</span><span class="en">None</span></td><td><span class="zh">开发、轻推理</span><span class="en">Dev, light inference</span></td></tr>
+      <tr><td>MPS</td><td><span class="zh">多进程并发共享 SM</span><span class="en">Concurrent processes share SMs</span></td><td><span class="zh">有限</span><span class="en">Limited</span></td><td><span class="zh">弱于 MIG</span><span class="en">Weaker than MIG</span></td><td><span class="zh">小 Kernel 多进程吞吐</span><span class="en">Many small-kernel processes</span></td></tr>
+      <tr><td>MIG</td><td><span class="zh">硬件切分 SM、L2、显存（A100/H100 最多 7 份）</span><span class="en">Hardware split of SMs, L2, memory (up to 7 on A100/H100)</span></td><td><span class="zh">有</span><span class="en">Yes</span></td><td><span class="zh">有</span><span class="en">Yes</span></td><td><span class="zh">多租户</span><span class="en">Multi-tenant</span></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">RTX 3080/3090/4090/5090 等消费卡不支持 MIG；在 NVIDIA device plugin 里，MPS 与 Time-Slicing 两种共享策略只能选其一。</p>
+  <p class="en">Consumer cards (RTX 3080/3090/4090/5090) don't support MIG; in the NVIDIA device plugin, MPS and time-slicing are alternative sharing strategies: pick one.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：GPU 为什么只忙了六成</span><span class="en">Example: why is the GPU only ~60% busy?</span></h2>
+  <p class="zh">示意：假设每个 Batch GPU 计算 30 ms，数据准备却要 48 ms。不重叠时一步 78 ms；即使用预取完美重叠，一步也要 max(30, 48) = 48 ms，GPU 忙碌比例 30 / 48 ≈ <b>62.5%</b>。这时把 GPU 换快 50%，吞吐提升为 0。该优化的是那 48 ms：加 Worker、解除 CPU 配额、修 NUMA 绑定。</p>
+  <p class="en">Illustrative: suppose each batch takes 30 ms of GPU compute but 48 ms of data preparation. Without overlap a step is 78 ms; even with perfect prefetch it's max(30, 48) = 48 ms, so the GPU is busy 30 / 48 ≈ <b>62.5%</b>. Making the GPU 50% faster gains nothing. Fix the 48 ms: more workers, lift the CPU quota, fix NUMA binding.</p>
+  <p class="zh">再看配额（示意）：容器 4 个 CPU，60 秒实验里 <code>throttled_usec</code> 增加了 48,000,000 µs（48 s）。R<sub>throttle</sub> = 48 / (60 × 4) = <b>20%</b>，同时 Data Time 和 P99 变差，这才算证据确凿。</p>
+  <p class="en">Now the quota (illustrative): the container has 4 CPUs, and over a 60 s run <code>throttled_usec</code> grows by 48,000,000 µs (48 s). R<sub>throttle</sub> = 48 / (60 × 4) = <b>20%</b>. Together with worse data time and P99, that's real evidence.</p>
+  <pre><code>apiVersion: v1
+kind: Pod
+metadata: { name: trainer }
+spec:
+  containers:
+  - name: train
+    image: my-registry/train@sha256:...        # pinned digest
+    resources:
+      limits:   { nvidia.com/gpu: 2, cpu: "16", memory: 128Gi }
+      requests: { cpu: "16", memory: 128Gi }   # request == limit -&gt; Guaranteed QoS
+    volumeMounts: [{ name: shm, mountPath: /dev/shm }]
+  volumes:
+  - name: shm
+    emptyDir: { medium: Memory, sizeLimit: 16Gi }   # big /dev/shm for DataLoader</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>容器里 nvidia-smi 正常，就以为 PyTorch 能用 CUDA。</b>还要查 CUDA 版 wheel、版本兼容、LD_LIBRARY_PATH 污染。</li>
+    <li><b>DataLoader 报 Bus error 就猛加 Worker。</b>先看 <code>df -h /dev/shm</code>。</li>
+    <li><b>CPU 使用率不高，所以不是 CPU 限制。</b>CFS 周期性 Throttle 被平均值掩盖。</li>
+    <li><b>请求 4 块 GPU 就认为它们在同一 NVLink 域。</b>标准资源只表达数量，要标签、亲和或拓扑感知调度，并在 Pod 内 <code>topo -m</code> 验证。</li>
+    <li><b>把 Time-Slicing 副本当成显存切片。</b>它没有显存和故障隔离，一个 Pod OOM 会影响邻居。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>nvidia-smi works in the container, so PyTorch must see CUDA.</b> Also check for a CUDA wheel, version compatibility and LD_LIBRARY_PATH pollution.</li>
+    <li><b>Adding workers when DataLoader hits a bus error.</b> Check <code>df -h /dev/shm</code> first.</li>
+    <li><b>CPU usage is low, so CPU isn't the limit.</b> Periodic CFS throttling hides behind averages.</li>
+    <li><b>Asking for 4 GPUs and assuming one NVLink domain.</b> Standard resources only count; you need labels, affinity or topology-aware scheduling, and verify with <code>topo -m</code> in the pod.</li>
+    <li><b>Treating time-slicing replicas as memory slices.</b> No memory or fault isolation; one pod's OOM hits its neighbours.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：Docker 会让 CUDA Kernel 变慢吗？</span><span class="en">Interview: does Docker slow down CUDA kernels?</span></summary><div>
+    <p class="zh">不会。容器共享主机内核，Kernel 跑在真实 GPU 上，没有虚拟机式的指令模拟。容器里的性能差异主要来自 cgroup CPU/内存限制、NUMA、/dev/shm、OverlayFS 存储、网络和依赖版本。</p>
+    <p class="en">No. Containers share the host kernel and kernels run on the real GPU with no VM-style emulation. Performance differences come from cgroup CPU/memory limits, NUMA, /dev/shm, OverlayFS storage, networking and dependency versions.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：Time-Slicing、MPS 和 MIG 的区别？</span><span class="en">Interview: time-slicing vs MPS vs MIG?</span></summary><div>
+    <p class="zh">Time-Slicing 是时间轮转，没有显存和故障隔离；MPS 让多进程的 Kernel 并发共享 SM，可设部分配额，隔离弱；MIG 在支持的数据中心卡上把 SM、L2 和显存硬件切分，有显存与故障隔离。需要强隔离选整卡或 MIG。</p>
+    <p class="en">Time-slicing rotates in time with no memory or fault isolation. MPS lets several processes' kernels share SMs concurrently, with some quotas but weak isolation. MIG, on supported datacenter GPUs, partitions SMs, L2 and memory in hardware, isolating memory and faults. For strong isolation use whole GPUs or MIG.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：如何判断 CPU 配额是瓶颈？</span><span class="en">Interview: how do you prove the CPU quota is the bottleneck?</span></summary><div>
+    <p class="zh">在负载期间采样 <code>cpu.stat</code> 的 <code>nr_throttled</code>、<code>throttled_usec</code> 增量，算 Throttle Ratio，并与 Data Time、GPU Bubble 和吞吐一起做 A/B（例如 <code>--cpus=4</code> vs 更大配额）。只看到 Limit 小不足以下结论。</p>
+    <p class="en">Sample the deltas of <code>nr_throttled</code> and <code>throttled_usec</code> in <code>cpu.stat</code> during the workload, compute the throttle ratio, and A/B it against data time, GPU bubbles and throughput (e.g. <code>--cpus=4</code> vs a larger quota). A small limit alone proves nothing.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">GPU 是流水线末端：调度员和仓库要在同一个厂区（NUMA），隔间的工时配额和货架要够（cgroup、/dev/shm），分卡要看有没有真墙（MIG）。</p>
+  <p class="en">The GPU is the end of the line: keep the dispatcher and storeroom in the same yard (NUMA), give the cubicle enough time and shelf space (cgroups, /dev/shm), and only real walls (MIG) truly split a card.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="dataloader,interconnect,memory-hierarchy,observability,high-availability,gpu-arch"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/index.html">NVIDIA Container Toolkit</a> — NVIDIA docs</li><li><a href="https://docs.nvidia.com/datacenter/tesla/mig-user-guide/">Multi-Instance GPU (MIG) User Guide</a> — NVIDIA docs</li><li><a href="https://kubernetes.io/docs/tasks/manage-gpus/scheduling-gpus/">Schedule GPUs</a> — Kubernetes docs</li><li><a href="https://kubernetes.io/docs/tasks/administer-cluster/topology-manager/">Control Topology Management Policies on a node</a> — Kubernetes docs</li><li><a href="https://docs.kernel.org/admin-guide/cgroup-v2.html">Control Group v2</a> — Linux kernel docs</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const $ = id => document.getElementById(id);
+  const L = (zh, en) => FA.lang() === 'en' ? en : zh;
+  const BLUE = '#1d5fd6', RED = '#d93a1f', YEL = '#ffc400', STEEL = '#22313f', GREEN = '#15803d', GREY = '#9aa6b2', ORG = '#c2410c';
+  const srv = $('srv'), paths = $('paths'), box = $('box'), tl = $('tline'), msg = $('msg');
+  S('rect', { x: 14, y: 12, width: 872, height: 236, rx: 12, fill: 'none', stroke: 'currentColor', 'stroke-width': 2, opacity: .5 }, srv);
+  const yardT = [];
+  const yard = (x0, n) => {
+    S('rect', { x: x0, y: 34, width: 400, height: 200, rx: 10, fill: n ? '#7a3fd1' : BLUE, 'fill-opacity': .06, stroke: n ? '#7a3fd1' : BLUE, 'stroke-dasharray': '6 5' }, srv);
+    yardT.push(S('text', { x: x0 + 390, y: 54, 'text-anchor': 'end', 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: '' }, srv));
+    S('rect', { x: x0 + 20, y: 70, width: 110, height: 56, rx: 6, fill: STEEL }, srv);
+    S('text', { x: x0 + 75, y: 95, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#fff', text: 'CPU ' + n }, srv);
+    for (let k = 0; k < 4; k++) S('circle', { cx: x0 + 39 + k * 24, cy: 112, r: 6, fill: YEL }, srv);
+    S('rect', { x: x0 + 20, y: 150, width: 110, height: 60, rx: 6, fill: GREY, 'fill-opacity': .5 }, srv);
+    S('text', { x: x0 + 75, y: 185, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'DRAM ' + n }, srv);
+    [0, 1].forEach(k => {
+      S('rect', { x: x0 + 180 + k * 104, y: 70, width: 90, height: 56, rx: 6, fill: BLUE, 'fill-opacity': .15, stroke: BLUE, 'stroke-width': 2 }, srv);
+      S('text', { x: x0 + 225 + k * 104, y: 103, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: BLUE, text: 'GPU ' + (n * 4 + k) }, srv);
+    });
+    S('rect', { x: x0 + 180, y: 160, width: 90, height: 44, rx: 6, fill: ORG, 'fill-opacity': .2, stroke: ORG }, srv);
+    S('text', { x: x0 + 225, y: 187, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: ORG, text: 'NIC ' + n }, srv);
+  };
+  yard(24, 0); yard(476, 1);
+  S('path', { d: 'M99 70 L 99 24 L 551 24 L 551 70', stroke: STEEL, 'stroke-width': 5, fill: 'none' }, srv);
+  S('text', { x: 450, y: 64, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: 'currentColor', text: 'UPI' }, srv);
+  S('text', { x: 450, y: 80, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: '(SYS)' }, srv);
+  // paths: bad (DRAM1 -> CPU1 -> UPI -> GPU0) and good (DRAM0 -> CPU0 -> GPU0)
+  const bad = S('path', { class: 'fade', d: 'M551 150 L 551 128 M 551 70 L 551 24 L 250 24 L 250 70', stroke: RED, 'stroke-width': 4, fill: 'none', 'stroke-dasharray': '9 5', 'marker-end': 'url(#ce)' }, paths);
+  const good = S('path', { class: 'fade', d: 'M99 150 L 99 128 M 154 98 L 202 98', stroke: GREEN, 'stroke-width': 4, fill: 'none', 'marker-end': 'url(#ce)' }, paths);
+  // container cubicle
+  const cub = S('g', { class: 'fade' }, box);
+  S('rect', { x: 36, y: 62, width: 260, height: 154, rx: 8, fill: 'none', stroke: RED, 'stroke-width': 3, 'stroke-dasharray': '4 3' }, cub);
+  const cubT = S('text', { x: 300, y: 228, 'text-anchor': 'end', 'font-size': 12, 'font-weight': 700, fill: RED, text: '' }, cub);
+  // timeline
+  const tg = S('g', { class: 'fade' }, tl);
+  const X = ms => 120 + ms * 2.2;
+  const tT = S('text', { x: 20, y: 276, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: '' }, tg);
+  S('text', { x: 20, y: 306, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'CPU' }, tg);
+  S('text', { x: 20, y: 346, 'font-size': 13, 'font-weight': 700, fill: BLUE, text: 'GPU' }, tg);
+  for (let p = 0; p <= 3; p++) { S('line', { x1: X(p * 100), y1: 284, x2: X(p * 100), y2: 360, stroke: GREY, 'stroke-dasharray': '3 3' }, tg); S('text', { x: X(p * 100), y: 376, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: p * 100 + ' ms' }, tg); }
+  const segBad = S('g', {}, tg), segGood = S('g', {}, tg);
+  for (let p = 0; p < 3; p++) {
+    S('rect', { x: X(p * 100), y: 292, width: X(60) - X(0) - 1, height: 20, fill: GREEN }, segBad);
+    S('rect', { x: X(p * 100 + 60), y: 292, width: X(40) - X(0) - 1, height: 20, fill: RED, 'fill-opacity': .7 }, segBad);
+    S('rect', { x: X(p * 100 + 10), y: 332, width: X(55) - X(0), height: 20, fill: BLUE }, segBad);
+    S('rect', { x: X(p * 100), y: 292, width: X(100) - X(0) - 1, height: 20, fill: GREEN }, segGood);
+    S('rect', { x: X(p * 100), y: 332, width: X(100) - X(0) - 1, height: 20, fill: BLUE }, segGood);
+  }
+  const bubT = S('text', { x: X(300) + 8, y: 347, 'font-size': 12, 'font-weight': 700, fill: RED, text: '' }, tg);
+  const thT = S('text', { x: X(300) + 8, y: 307, 'font-size': 12, 'font-weight': 700, fill: RED, text: '' }, tg);
+  const m1 = S('text', { x: 20, y: 290, 'font-size': 15, 'font-weight': 700, fill: 'currentColor', text: '' }, msg);
+  const m2 = S('text', { x: 20, y: 320, 'font-size': 13, fill: 'currentColor', text: '' }, msg);
+  const m3 = S('text', { x: 20, y: 348, 'font-size': 13, fill: 'currentColor', text: '' }, msg);
+  const steps = [
+    { zh: '双路服务器 = 东西两个厂区（NUMA 0 / 1）：各有调度员（CPU 插槽）、本地仓库（DRAM）、4 块 GPU 和网卡，中间一座桥（UPI）。', en: 'A dual-socket server = two yards (NUMA 0 / 1), each with a dispatcher (CPU socket), a local storeroom (DRAM), 4 GPUs and a NIC, joined by a bridge (UPI).' },
+    { zh: '坏情况：给 GPU 0 供料的 DataLoader 跑在 CPU 1 上，Pinned 内存也在 DRAM 1。每批数据都要过桥（topo 里的 SYS），带宽低、尾延迟抖。', en: 'Bad: the DataLoader feeding GPU 0 runs on CPU 1 with pinned memory in DRAM 1. Every batch crosses the bridge (SYS in topo): less bandwidth, jittery tail latency.' },
+    { zh: '好情况：先查拓扑，再 numactl --cpunodebind=0 --membind=0。数据从本地仓库到本地 GPU，不过桥。', en: 'Good: check the topology, then numactl --cpunodebind=0 --membind=0. Data goes from the local storeroom to the local GPU without crossing.' },
+    { zh: '容器 = 隔间：cgroup 限定 CPU 配额、内存和 /dev/shm；GPU 由 Container Toolkit 透传，驱动留在主机，Kernel 跑在真硬件上。', en: 'A container = a cubicle: cgroups cap CPU quota, memory and /dev/shm; the Container Toolkit passes the GPU through, the driver stays on the host, kernels run on real hardware.' },
+    { zh: '配额陷阱：每 100 ms 周期里配额 60 ms 就用完，剩下 40 ms 被强制停工（throttled）。数据供不上，GPU 时间线出现空洞，而平均 CPU 使用率看起来并不高。', en: 'The quota trap: the quota runs out 60 ms into each 100 ms period and the last 40 ms are throttled. Data stops flowing, the GPU timeline gets holes, yet average CPU usage looks modest.' },
+    { zh: '修复：配额 ≥ 实际需要（或用 cpuset 独占核、K8s Guaranteed + CPU Manager static），线程池固定为 1 再扫 Worker。CPU 不再停工，GPU 连续满载。', en: 'Fix: give a quota ≥ real need (or exclusive cores via cpuset, K8s Guaranteed + CPU Manager static), pin thread pools to 1 and sweep workers. No more throttling; the GPU runs continuously.' }
+  ];
+  const render = i => {
+    yardT[0].textContent = L('NUMA 0（东厂区）', 'NUMA 0 (east yard)'); yardT[1].textContent = L('NUMA 1（西厂区）', 'NUMA 1 (west yard)');
+    bad.classList.toggle('hide', i !== 1); good.classList.toggle('hide', !(i === 2 || i >= 3));
+    cub.classList.toggle('hide', i < 3);
+    cubT.textContent = L('容器：--gpus 1 --cpus 4 --shm-size 8g', 'container: --gpus 1 --cpus 4 --shm-size 8g');
+    tg.classList.toggle('hide', i < 4); segBad.style.opacity = i === 4 ? 1 : 0; segGood.style.opacity = i === 5 ? 1 : 0;
+    tT.textContent = L('CFS 周期 100 ms：绿 = 运行，红 = 被 throttle', 'CFS period 100 ms: green = running, red = throttled');
+    bubT.textContent = i === 4 ? L('GPU 空洞', 'GPU bubbles') : ''; thT.textContent = i === 4 ? 'nr_throttled ↑' : '';
+    const t = [
+      [L('先画出真实拓扑：nvidia-smi topo -m / numactl -H', 'Draw the real topology first: nvidia-smi topo -m / numactl -H'), L('NUMA 0 不一定连着 GPU 0，看 PCI Bus ID', 'NUMA 0 is not necessarily GPU 0; check the PCI bus ID'), ''],
+      [L('跨 NUMA：DRAM 1 → CPU 1 → UPI → GPU 0', 'Cross-NUMA: DRAM 1 → CPU 1 → UPI → GPU 0'), L('症状：H2D GB/s 低、Step P99 抖动、numastat 显示远端分配', 'Symptoms: low H2D GB/s, jittery step P99, remote allocations in numastat'), ''],
+      ['numactl --cpunodebind=0 --membind=0 python train.py', L('仅作 A/B：确认收益再固化到启动脚本或 K8s Topology Manager', 'A/B first; then bake it into launch scripts or the K8s Topology Manager'), ''],
+      [L('主机：内核驱动；镜像：CUDA Runtime / cuBLAS / NCCL', 'Host: kernel driver; image: CUDA runtime / cuBLAS / NCCL'), L('检查：cat /sys/fs/cgroup/cpu.max · df -h /dev/shm', 'Check: cat /sys/fs/cgroup/cpu.max · df -h /dev/shm'), L('nvidia-smi 正常 ≠ PyTorch 能用 CUDA', 'nvidia-smi working ≠ PyTorch can use CUDA')]
+    ][i] || ['', '', ''];
+    m1.textContent = t[0]; m2.textContent = t[1]; m3.textContent = t[2];
+  };
+  FA.player('#a1', { steps, render, interval: 3200 });
+}
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const $ = id => document.getElementById(id);
+  const L = (zh, en) => FA.lang() === 'en' ? en : zh;
+  const TEN = ['#1d5fd6', '#15803d', '#c2410c', '#7a3fd1', '#0f8a8a', '#b45309', '#be185d'];
+  const RED = '#d93a1f', GREY = '#9aa6b2';
+  const g = $('gpu2'), walls = $('walls'), side = $('side');
+  S('rect', { x: 20, y: 20, width: 560, height: 280, rx: 12, fill: 'none', stroke: 'currentColor', 'stroke-width': 2, opacity: .6 }, g);
+  S('text', { x: 34, y: 44, 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: 'A100 / H100' }, g);
+  const cols = [];
+  for (let c = 0; c < 7; c++) {
+    const bands = [];
+    for (let b = 0; b < 3; b++) bands.push(S('rect', { class: 'sl', x: 40 + c * 76, y: 60 + b * 50, width: 68, height: 48, fill: GREY }, g));
+    cols.push(bands);
+  }
+  const mem = [];
+  for (let c = 0; c < 7; c++) mem.push(S('rect', { class: 'sl', x: 40 + c * 76, y: 228, width: 68, height: 30, fill: GREY }, g));
+  const memT = S('text', { x: 40, y: 280, 'font-size': 12, fill: 'currentColor', text: '' }, g);
+  const tArrow = S('text', { class: 'fade', x: 610, y: 240, 'text-anchor': 'start', 'font-size': 12, 'font-weight': 700, fill: 'currentColor', text: '' }, g);
+  const wl = [];
+  for (let c = 1; c < 7; c++) wl.push(S('rect', { class: 'fade', x: 40 + c * 76 - 6, y: 54, width: 4, height: 210, fill: '#1b2026' }, walls));
+  const crash = S('g', { class: 'fade' }, walls);
+  S('path', { d: 'M136 70 L 176 120 M176 70 L136 120', stroke: RED, 'stroke-width': 6 }, crash);
+  const crashAll = S('rect', { class: 'fade', x: 34, y: 54, width: 540, height: 210, fill: RED, 'fill-opacity': .18, stroke: RED, 'stroke-width': 2 }, walls);
+  const title = S('text', { x: 610, y: 50, 'font-size': 17, 'font-weight': 700, fill: 'currentColor', text: '' }, side);
+  const lines = [0, 1, 2, 3].map(k => S('text', { x: 610, y: 90 + k * 30, 'font-size': 13, fill: 'currentColor', text: '' }, side));
+  const steps = [
+    { zh: '整卡：一个租户独占所有 SM 和全部显存。隔离最好，但小任务会浪费大卡。', en: 'Whole GPU: one tenant owns every SM and all memory. Best isolation, but small jobs waste a big card.' },
+    { zh: 'Time-Slicing：三个租户轮流用整卡（纵向表示时间片）。显存大家混着用，没有显存隔离，也没有故障隔离。', en: 'Time-slicing: three tenants take turns on the whole card (vertical = time slices). Memory is mixed together: no memory or fault isolation.' },
+    { zh: 'MPS：多个进程的 Kernel 同时跑，分到不同 SM，适合很多小 Kernel 的推理。能设部分配额，但隔离弱于 MIG。', en: 'MPS: kernels from several processes run at the same time on different SMs, good for many small-kernel inference jobs. Some quotas, but weaker isolation than MIG.' },
+    { zh: 'MIG：硬件砌墙，切成最多 7 个实例（如 A100 80GB 的 1g.10gb），每份有自己的 SM、L2 和显存。', en: 'MIG: hardware walls split the card into up to 7 instances (e.g. 1g.10gb on A100 80GB), each with its own SMs, L2 and memory.' },
+    { zh: '故障对比：在 MIG 里一个实例崩了只影响自己；同样的错误在 Time-Slicing 下会波及所有共享者。消费卡不支持 MIG。', en: 'Fault comparison: in MIG a crashed instance only hurts itself; the same fault under time-slicing hits everyone sharing. Consumer cards have no MIG.' }
+  ];
+  const render = i => {
+    cols.forEach((bands, c) => bands.forEach((r, b) => {
+      let col = TEN[0];
+      if (i === 1) col = TEN[b];
+      else if (i === 2) col = TEN[c % 3];
+      else if (i >= 3) col = TEN[c];
+      r.setAttribute('fill', col); r.setAttribute('fill-opacity', i === 4 && c === 1 ? .25 : .75);
+    }));
+    mem.forEach((r, c) => { r.setAttribute('fill', i === 0 ? TEN[0] : (i >= 3 ? TEN[c] : GREY)); r.setAttribute('fill-opacity', .75); });
+    memT.textContent = i === 1 || i === 2 ? L('显存：共享，无隔离', 'Memory: shared, not isolated') : (i >= 3 ? L('显存：每实例独立（约 10 GB）', 'Memory: separate per instance (~10 GB)') : L('显存：一个租户独占', 'Memory: one tenant'));
+    tArrow.textContent = L('纵向三段 = 三个时间片', 'three bands = three time slices'); tArrow.classList.toggle('hide', i !== 1);
+    wl.forEach(w => w.classList.toggle('hide', i < 3));
+    crash.classList.toggle('hide', i !== 4); crashAll.classList.toggle('hide', true);
+    const info = [
+      [L('整卡', 'Whole GPU'), L('显存隔离：强', 'Memory isolation: strong'), L('故障隔离：较强', 'Fault isolation: strong'), L('用途：训练、稳定推理', 'Use: training, steady inference'), 'nvidia.com/gpu: 1'],
+      ['Time-Slicing', L('显存隔离：无', 'Memory isolation: none'), L('故障隔离：无', 'Fault isolation: none'), L('用途：开发、轻推理', 'Use: dev, light inference'), L('副本 ≠ 虚拟小 GPU', 'replica ≠ small virtual GPU')],
+      ['MPS', L('显存隔离：有限', 'Memory isolation: limited'), L('故障隔离：弱于 MIG', 'Fault isolation: weaker'), L('用途：小 Kernel 多进程', 'Use: many small kernels'), L('与 Time-Slicing 二选一', 'alternative to time-slicing')],
+      ['MIG', L('显存隔离：有', 'Memory isolation: yes'), L('故障隔离：有', 'Fault isolation: yes'), L('用途：多租户', 'Use: multi-tenant'), 'nvidia.com/mig-1g.10gb: 1'],
+      [L('MIG：故障被墙挡住', 'MIG: walls contain faults'), L('实例 1 崩溃', 'instance 1 crashed'), L('其余 6 个实例照常', 'other 6 keep running'), L('Time-Slicing：全部受影响', 'Time-slicing: everyone hit'), '']
+    ][i];
+    title.textContent = info[0];
+    lines.forEach((l, k) => { l.textContent = info[k + 1]; l.setAttribute('fill', /无|none|崩溃|crashed|全部|everyone/.test(info[k + 1]) ? RED : 'currentColor'); });
+  };
+  FA.player('#a2', { steps, render, interval: 3000 });
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>性能工程闭环 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .tok{transform-origin:0 0;transition:transform .9s cubic-bezier(.4,.1,.2,1)}
+#a1 .node{transition:fill .5s,stroke .5s}
+#a1 .row,#a1 .rd,#a1 .ok{transition:opacity .5s}
+#a1 .seg{transition:stroke .4s,stroke-width .4s}
+#a1 .hide{opacity:0}
+</style>
+</head>
+<body data-topic="perf-loop">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">老板冲进厂长办公室：“产量太低，给我把机器全换成新的！”厂长没有动。他先问三个问题：<b>比什么慢？</b>（上个月同样的订单做多快）<b>慢在哪？</b>（调监控录像看每个工位）<b>改了以后产品还合格吗？</b></p>
+    <p class="zh">他掐着秒表连续测了几天，拿到<b>基线</b>：每件 10 分钟。录像显示，冲压机只忙了 4 分钟，其余 6 分钟都在<b>等原料</b>。换新冲压机？就算无限快，也只省 4 分钟。于是他提出一个<b>能被证伪</b>的改善提案：让备料组提前把下一件的料备好。<b>一次只改这一处</b>，让质检员确认产品没变，再连测几天：6.5 分钟一件。</p>
+    <p class="zh">最后，他把“6.5 分钟”写进墙上的<b>标准作业书</b>，以后谁的改动让它变慢，立刻报警（回归门禁）。录像里又能看到：现在最慢的是备料组自己——下一圈改善从这里开始。</p>
+    <p class="en">The boss storms into the plant manager's office: “Output is too low, replace every machine!” The manager doesn't move. First he asks three questions: <b>slow compared with what?</b> (how fast were the same orders last month), <b>slow where?</b> (pull the camera footage for every station), and <b>will the product still pass inspection after the change?</b></p>
+    <p class="en">He times the line with a stopwatch for several days and gets a <b>baseline</b>: 10 minutes per item. The footage shows the press is busy for only 4 minutes; the other 6 minutes are spent <b>waiting for material</b>. A new press? Even an infinitely fast one saves only 4 minutes. So he writes a <b>falsifiable</b> proposal: have the prep crew stage the next item's material in advance. He <b>changes only that one thing</b>, has the inspector confirm the product is unchanged, and times it again for several days: 6.5 minutes per item.</p>
+    <p class="en">Finally he writes “6.5 minutes” into the <b>standard work sheet</b> on the wall; any later change that makes it slower raises an alarm (a regression gate). And the footage shows something new: the slowest station is now the prep crew itself — the next round of improvement starts there.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">性能工程</span><span class="en">Performance engineering</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">“比上个月同样的订单”</span><span class="en">“Same orders as last month”</span></td><td><span class="zh">基线 + 固定工作负载</span><span class="en">Baseline + fixed workload</span></td><td><span class="zh">没有基线，“快了”无从谈起</span><span class="en">Without a baseline “faster” means nothing</span></td></tr>
+      <tr><td><span class="zh">秒表（开工前先热机）</span><span class="en">Stopwatch (after warm-up)</span></td><td><span class="zh">Warmup + synchronize / CUDA Event 计时</span><span class="en">Warmup + synchronize / CUDA Event timing</span></td><td><span class="zh">CUDA 异步，不同步只测到“下单时间”</span><span class="en">CUDA is async; without sync you time only the launch</span></td></tr>
+      <tr><td><span class="zh">监控录像</span><span class="en">Camera footage</span></td><td>Nsight Systems / PyTorch Profiler</td><td><span class="zh">先看全局时间线，再钻单个 Kernel</span><span class="en">Global timeline first, single kernel later</span></td></tr>
+      <tr><td><span class="zh">改善提案</span><span class="en">Improvement proposal</span></td><td><span class="zh">单一、可证伪的假设</span><span class="en">A single, falsifiable hypothesis</span></td><td><span class="zh">写清证据、动作、预期、失效条件</span><span class="en">States evidence, action, expectation, failure condition</span></td></tr>
+      <tr><td><span class="zh">一次只改一处</span><span class="en">Change one thing at a time</span></td><td><span class="zh">控制变量</span><span class="en">Controlled variables</span></td><td><span class="zh">同时改三处，不知道是谁的功劳</span><span class="en">Change three things and you can't tell which helped</span></td></tr>
+      <tr><td><span class="zh">质检员复检</span><span class="en">Inspector re-check</span></td><td><span class="zh">正确性 / loss / 精度验证</span><span class="en">Correctness / loss / accuracy checks</span></td><td><span class="zh">变快但变错 = badput</span><span class="en">Faster but wrong = badput</span></td></tr>
+      <tr><td><span class="zh">连续几天的产量统计</span><span class="en">Several days of output stats</span></td><td><span class="zh">重复测量，报告 P50/P95</span><span class="en">Repeated runs, report P50/P95</span></td><td><span class="zh">不挑最快的一次</span><span class="en">Never cherry-pick the best run</span></td></tr>
+      <tr><td><span class="zh">墙上的标准作业书</span><span class="en">Standard work sheet on the wall</span></td><td><span class="zh">回归阈值 + 实验元数据</span><span class="en">Regression threshold + experiment metadata</span></td><td><span class="zh">防止以后悄悄变慢</span><span class="en">Stops silent slow-downs later</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：转一圈改善闭环</span><span class="en">Animation: one lap of the improvement loop</span></h2>
+  <p class="zh">示意场景（数字为假设）：一个小训练循环，batch = 256，每步同步读数据 6 ms、GPU 计算 4 ms；对比同步读取和后台预取。</p>
+  <p class="en">Illustrative scenario (assumed numbers): a small training loop with batch = 256, 6 ms of synchronous data loading and 4 ms of GPU compute per step; synchronous loading vs background prefetch.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 450" role="img" aria-label="performance engineering loop animation">
+      <defs>
+        <marker id="ahl" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="#9aa6b2"/></marker>
+      </defs>
+      <circle cx="240" cy="225" r="135" fill="none" stroke="#9aa6b2" stroke-width="3" stroke-dasharray="4 7"/>
+      <g id="loop"></g>
+      <text id="ctitle" x="240" y="222" text-anchor="middle" font-size="20" font-weight="800" fill="#e5482d"></text>
+      <text id="cround" x="240" y="248" text-anchor="middle" font-size="13" fill="currentColor"></text>
+      <g id="tok" class="tok">
+        <circle cx="0" cy="0" r="13" fill="#ffc400" stroke="#1b2026"/>
+        <rect x="-5" y="-6" width="10" height="12" rx="1.5" fill="#fff" stroke="#1b2026" stroke-width=".8"/>
+      </g>
+      <!-- lab bench panel -->
+      <rect x="462" y="14" width="426" height="424" rx="10" fill="#22313f" opacity=".06"/>
+      <text x="476" y="38" font-size="13" font-weight="700" fill="currentColor">toy training loop · batch 256</text>
+      <text x="876" y="38" text-anchor="end" font-size="12" fill="currentColor">1 ms = 30 px</text>
+      <g id="bars"></g>
+      <g id="reads"></g>
+      <text id="c1" x="476" y="400" font-size="13" font-weight="700" fill="currentColor"></text>
+      <text id="c2" x="476" y="422" font-size="13" fill="currentColor"></text>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>AI 系统性能工程</b>研究的不是某个算子能跑多快，而是让模型、编译器、Runtime、GPU、CPU、网络、存储协同，<b>以更低成本稳定完成更多有效工作</b>。这套方法可以概括为 <b>profile-first、goodput-driven</b>：先测量，再定位；先证明瓶颈，再改动；最后用相同工作负载验证收益，而不是凭感觉“调几个参数”。</p>
+  <p class="en"><b>AI systems performance engineering</b> is not about how fast one operator runs. It is about making model, compiler, runtime, GPU, CPU, network and storage work together to <b>finish more useful work, reliably, at lower cost</b>. The method can be summed up as <b>profile-first, goodput-driven</b>: measure, then locate; prove the bottleneck, then change it; finally verify the gain on the same workload — instead of “tweaking a few knobs” by feel.</p>
+  <h3><span class="zh">标准优化闭环（可审计的实验）</span><span class="en">The standard loop (an auditable experiment)</span></h3>
+  <ol class="zh">
+    <li><b>定义目标与约束</b>：训练 step？TTFT？吞吐？Goodput？质量和显存约束是什么？</li>
+    <li><b>固定环境和输入，建立基线</b>：同模型、同精度、同 batch、同数据顺序、同种子；warmup 后再计时。</li>
+    <li><b>用时间线 / 计数器定位最大瓶颈</b>：Nsight Systems 看空洞，PyTorch Profiler 看算子，Nsight Compute 钻 Kernel。</li>
+    <li><b>提出单一、可证伪的假设</b>。</li>
+    <li><b>一次只改变一个主要变量</b>。</li>
+    <li><b>验证正确性、模型质量和稳定性</b>。</li>
+    <li><b>重复测量，报告分布而非单次最好值</b>（P50 / P95 / P99）。</li>
+    <li><b>固化性能回归阈值与实验元数据</b>，然后检查瓶颈是否转移，开始下一圈。</li>
+  </ol>
+  <ol class="en">
+    <li><b>Define the goal and constraints</b>: training step? TTFT? throughput? goodput? What are the quality and memory limits?</li>
+    <li><b>Fix environment and inputs; build a baseline</b>: same model, precision, batch, data order and seed; time only after warmup.</li>
+    <li><b>Locate the biggest bottleneck with timelines and counters</b>: Nsight Systems for gaps, PyTorch Profiler for operators, Nsight Compute for one kernel.</li>
+    <li><b>State one falsifiable hypothesis.</b></li>
+    <li><b>Change only one main variable.</b></li>
+    <li><b>Verify correctness, model quality and stability.</b></li>
+    <li><b>Measure repeatedly; report the distribution, not the best run</b> (P50 / P95 / P99).</li>
+    <li><b>Lock in a regression threshold and the experiment metadata</b>, check whether the bottleneck moved, and start the next lap.</li>
+  </ol>
+  <h3><span class="zh">好假设长什么样</span><span class="en">What a good hypothesis looks like</span></h3>
+  <p class="zh">例如：“GPU 空洞发生在 DataLoader 队列为空时；把预取从 0 改为 2，若 CPU 和存储有余量，空洞总时长应下降，step P50 改善且结果一致。”它写清了<b>证据、动作、预期和失效条件</b>，比“把 num_workers 调大试试”强得多。</p>
+  <p class="en">For example: “GPU gaps appear when the DataLoader queue is empty; raising prefetch from 0 to 2 should, if CPU and storage have headroom, shrink total gap time and improve step P50 with identical results.” It names the <b>evidence, action, expectation and failure condition</b> — far better than “try a bigger num_workers”.</p>
+  <h3><span class="zh">一份合格的 Benchmark 至少记录</span><span class="en">A valid benchmark records at least</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">类别</span><span class="en">Category</span></th><th><span class="zh">内容</span><span class="en">Contents</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">硬件</span><span class="en">Hardware</span></td><td><span class="zh">GPU/CPU 型号、Compute Capability、显存、互联；功耗、温度、时钟、是否共享机器</span><span class="en">GPU/CPU model, compute capability, memory, interconnect; power, temperature, clocks, shared machine or not</span></td></tr>
+      <tr><td><span class="zh">软件</span><span class="en">Software</span></td><td><span class="zh">驱动、CUDA Runtime、PyTorch、Python 和关键依赖版本；是否开 compile / AMP / TF32 / CUDA Graph / FlashAttention</span><span class="en">Driver, CUDA runtime, PyTorch, Python and key library versions; compile / AMP / TF32 / CUDA Graph / FlashAttention on or off</span></td></tr>
+      <tr><td><span class="zh">工作负载</span><span class="en">Workload</span></td><td><span class="zh">模型、精度、batch、序列长度、输入分布、随机种子</span><span class="en">Model, precision, batch, sequence length, input distribution, random seed</span></td></tr>
+      <tr><td><span class="zh">方法</span><span class="en">Method</span></td><td><span class="zh">warmup 次数、正式迭代数、同步方式</span><span class="en">Warmup count, measured iterations, how timing is synchronized</span></td></tr>
+      <tr><td><span class="zh">结果</span><span class="en">Results</span></td><td><span class="zh">均值、中位数、P95/P99、吞吐、峰值显存、正确性容差与质量指标、原始日志与命令</span><span class="en">Mean, median, P95/P99, throughput, peak memory, correctness tolerance and quality metrics, raw logs and commands</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">成熟工程师会追问</span><span class="en">Questions a mature engineer asks</span></h3>
+  <ul class="zh">
+    <li>慢是相对于什么基线？工作负载是否一致？结果是否仍然正确？</li>
+    <li>改善的是平均值还是 P95/P99？是不是只把开销挪到了另一个阶段？</li>
+    <li>换一张卡、换一个版本、换一种输入分布，结论还成立吗？</li>
+  </ul>
+  <ul class="en">
+    <li>Slow compared with what baseline? Is the workload identical? Are results still correct?</li>
+    <li>Did the mean improve, or P95/P99? Did we just move the cost to another stage?</li>
+    <li>Does the conclusion hold on another GPU, another version, another input distribution?</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：用数字审一次优化</span><span class="en">Example: auditing one optimization with numbers</span></h2>
+  <p class="zh"><b>第 1 圈（示意）</b>：基线 10.0 ms/step，其中同步读数据 6.0 ms，占 p = 6 / 10 = 60%。Amdahl 上限：就算等待完全消失，也只能到 1 / (1 − 0.6) = <b>2.5×</b>。但预取只是把“相加”变成“取最大”：稳态 ≈ max(6.0, 4.0) = 6.0 ms，所以预取的现实上限是 10 / 6 ≈ <b>1.67×</b>。假设线程和队列开销 0.5 ms，得到 6.5 ms → <b>1.54×</b>；batch = 256 时吞吐从 256 / 0.010 = 25,600 升到 256 / 0.0065 ≈ 39,400 samples/s；Goodput（计算时间 / 总时间）从 4 / 10 = 40% 升到 4 / 6.5 ≈ 61.5%。6.0 ms 的生产者现在就是新瓶颈。</p>
+  <p class="en"><b>Lap 1 (illustrative)</b>: baseline 10.0 ms/step, of which 6.0 ms is synchronous data loading, so p = 6 / 10 = 60%. Amdahl ceiling: even if the wait vanished, at most 1 / (1 − 0.6) = <b>2.5×</b>. But prefetch only turns "sum" into "max": steady state ≈ max(6.0, 4.0) = 6.0 ms, so the realistic ceiling for prefetch is 10 / 6 ≈ <b>1.67×</b>. Assuming 0.5 ms of thread and queue overhead gives 6.5 ms → <b>1.54×</b>; with batch = 256, throughput goes from 256 / 0.010 = 25,600 to 256 / 0.0065 ≈ 39,400 samples/s; goodput (compute time / wall time) goes from 4 / 10 = 40% to 4 / 6.5 ≈ 61.5%. The 6.0 ms producer is now the new bottleneck.</p>
+  <p class="zh"><b>继续转圈（同一组假设）</b>：每圈只改一处，瓶颈会依次转移：</p>
+  <p class="en"><b>More laps (same assumptions)</b>: one change per lap, and the bottleneck keeps moving:</p>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">圈</span><span class="en">Lap</span></th><th><span class="zh">这一圈改了什么</span><span class="en">What this lap changed</span></th><th><span class="zh">稳态 step</span><span class="en">Steady step</span></th><th>samples/s</th><th><span class="zh">本圈 / 累计加速</span><span class="en">Lap / total speedup</span></th></tr></thead>
+    <tbody>
+      <tr><td>0</td><td><span class="zh">基线：读数据和计算串行</span><span class="en">Baseline: loading and compute in series</span></td><td>6.0 + 4.0 = 10.0 ms</td><td>25,600</td><td>—</td></tr>
+      <tr><td>1</td><td><span class="zh">后台预取</span><span class="en">Background prefetch</span></td><td>max(6.0, 4.0) + 0.5 = 6.5 ms</td><td>≈ 39,400</td><td>1.54× / 1.54×</td></tr>
+      <tr><td>2</td><td><span class="zh">2 个数据 worker：每批读数据摊到 3.0 ms</span><span class="en">2 data workers: loading amortizes to 3.0 ms/batch</span></td><td>max(3.0, 4.0) + 0.5 = 4.5 ms</td><td>≈ 56,900</td><td>1.44× / 2.22×</td></tr>
+      <tr><td>3</td><td><span class="zh">现在计算最慢：BF16 + 融合，假设计算 4.0 → 3.0 ms</span><span class="en">Compute is now slowest: BF16 + fusion, assume 4.0 → 3.0 ms</span></td><td>max(3.0, 3.0) + 0.5 = 3.5 ms</td><td>≈ 73,100</td><td>1.29× / 2.86×</td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">注意收益递减（1.54× → 1.44× → 1.29×）：容易的大损失先被拿掉，固定开销的占比越来越大。这些都是假设数字，真实收益必须实测。</p>
+  <p class="en">Notice the diminishing returns (1.54× → 1.44× → 1.29×): the big, easy losses go first, and the fixed overhead becomes a bigger share. These are assumed numbers; real gains must be measured.</p>
+  <pre><code># WRONG: measures only the time to enqueue the kernel
+start = time.perf_counter(); y = a @ b; elapsed = time.perf_counter() - start
+
+# RIGHT: warm up, then time with CUDA events and repeat
+for _ in range(10): a @ b                      # warmup: context, allocator, kernel selection
+torch.cuda.synchronize()
+times = []
+for _ in range(50):
+    s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    s.record(); y = a @ b; e.record()
+    torch.cuda.synchronize()
+    times.append(s.elapsed_time(e))            # milliseconds
+times.sort()
+print(f"p50={times[len(times)//2]:.3f} ms  p95={times[int(len(times)*0.95)]:.3f} ms")</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>不同步就计时、不做 warmup。</b>测到的是下单时间或初始化时间，不是稳态性能。</li>
+    <li><b>优化前后工作负载不同。</b>基线 batch 32、优化后 batch 128，或偷偷少训一半步数 / 少输出 token，“加速”毫无意义。</li>
+    <li><b>只看 nvidia-smi 的 GPU-Util。</b>它只说明采样窗口里有 Kernel 在跑，不说明有效产出。</li>
+    <li><b>只报最好的一次。</b>要多次重复、报中位数和尾部；删离群值要有依据。</li>
+    <li><b>把低精度当免费午餐。</b>FP16/BF16/FP8/INT4 都要同时验证 loss、准确率或困惑度。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Timing without sync or warmup.</b> You measure launch or initialization time, not steady-state performance.</li>
+    <li><b>Different workloads before and after.</b> Batch 32 vs batch 128, or quietly training half the steps / generating fewer tokens, makes any “speedup” meaningless.</li>
+    <li><b>Watching only nvidia-smi GPU-Util.</b> It says a kernel ran during the sample window, not that useful work was done.</li>
+    <li><b>Reporting only the best run.</b> Repeat, report median and tail; dropping outliers needs a stated reason.</li>
+    <li><b>Treating low precision as a free lunch.</b> FP16/BF16/FP8/INT4 all require checking loss, accuracy or perplexity too.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：为什么优化必须先建立基线？</span><span class="en">Interview: why must optimization start with a baseline?</span></summary><div>
+    <p class="zh">没有固定的环境、输入、正确性条件和统计方法，就无法判断变化来自代码、输入、温度、版本还是噪声。基线定义了可比较的起点，也是将来发现性能回退的依据。</p>
+    <p class="en">Without a fixed environment, inputs, correctness conditions and statistics, you can't tell whether a change came from the code, the input, temperature, a version bump or noise. The baseline defines a comparable starting point and is how you catch future regressions.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：如何证明优化没有破坏正确性？</span><span class="en">Interview: how do you prove an optimization didn't break correctness?</span></summary><div>
+    <p class="zh">优化前后用相同输入和随机种子，比较输出误差、loss、梯度、模型质量和异常情况；低精度路径设合理容差；训练优化还要看收敛曲线，推理优化要看任务准确率和输出分布。</p>
+    <p class="en">Use the same inputs and seeds before and after; compare output error, loss, gradients, model quality and anomalies; set sensible tolerances for low-precision paths; for training also compare convergence curves, for inference task accuracy and output distributions.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：Nsight Systems、Nsight Compute、PyTorch Profiler 各用在哪一步？</span><span class="en">Interview: where do Nsight Systems, Nsight Compute and PyTorch Profiler fit?</span></summary><div>
+    <p class="zh">先用 Nsight Systems 看端到端时间线、CPU/GPU 交互、Kernel 间空洞和通信重叠；PyTorch Profiler 从算子、Module、shape 和显存角度看框架开销；确认某个 Kernel 在关键路径上后，再用 Nsight Compute 看它的硬件计数器、访存和占用率。</p>
+    <p class="en">Start with Nsight Systems for the end-to-end timeline, CPU/GPU interaction, gaps between kernels and communication overlap; use PyTorch Profiler for operator, module, shape and memory views of framework overhead; once a kernel is proven to be on the critical path, use Nsight Compute for its hardware counters, memory traffic and occupancy.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">先掐秒表、再看录像、只改一处、质检过关、多测几天、贴上墙——然后去找新的最慢工位。</p>
+  <p class="en">Stopwatch first, then the footage; change one thing, pass inspection, measure for days, post it on the wall — then go find the new slowest station.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="metrics,bottleneck,mfu,nsight-systems,pytorch-profiler,nsight-compute,optimization-method,observability"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li>Validity of the Single Processor Approach to Achieving Large Scale Computing Capabilities — G. M. Amdahl, AFIPS 1967</li><li><a href="https://docs.nvidia.com/nsight-systems/">Nsight Systems Documentation</a> — NVIDIA</li><li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/">CUDA C++ Programming Guide (asynchronous execution, events)</a> — NVIDIA</li><li><a href="https://docs.pytorch.org/docs/stable/profiler.html">torch.profiler</a> — PyTorch documentation</li><li><a href="https://docs.pytorch.org/docs/stable/benchmark_utils.html">torch.utils.benchmark</a> — PyTorch documentation</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const CX = 240, CY = 225, R = 135;
+  const names = [
+    ['定目标', 'Goal'], ['基线', 'Baseline'], ['定位', 'Profile'], ['假设', 'Hypothesis'],
+    ['改一处', 'One change'], ['验正确', 'Verify'], ['复测', 'Measure'], ['门禁', 'Gate']
+  ];
+  const loop = document.getElementById('loop');
+  const at = (k, r) => { const a = (-90 + k * 45) * Math.PI / 180; return [CX + r * Math.cos(a), CY + r * Math.sin(a)]; };
+  const nodes = [], labs = [];
+  names.forEach((n, k) => {
+    // small arrow along the ring between nodes
+    const [ax, ay] = at(k + 0.55, R), [bx, by] = at(k + 0.75, R);
+    S('path', { d: `M${ax} ${ay} L${bx} ${by}`, stroke: '#9aa6b2', 'stroke-width': 3, fill: 'none', 'marker-end': 'url(#ahl)' }, loop);
+    const [x, y] = at(k, R);
+    nodes.push(S('circle', { class: 'node', cx: x, cy: y, r: 22, fill: '#fff', stroke: '#e5482d', 'stroke-width': 2.5 }, loop));
+    S('text', { x: x, y: y + 5, 'text-anchor': 'middle', 'font-size': 15, 'font-weight': 800, fill: '#1b2026', text: k + 1 }, loop);
+    const [lx, ly] = at(k, R + 36), c = Math.cos((-90 + k * 45) * Math.PI / 180);
+    labs.push(S('text', { x: lx, y: ly + 5, 'text-anchor': Math.abs(c) < .2 ? 'middle' : (c > 0 ? 'start' : 'end'), 'font-size': 13, 'font-weight': 700, fill: 'currentColor' }, loop));
+  });
+  // bench: timeline bars, 1 ms = 30 px
+  const bars = document.getElementById('bars'), reads = document.getElementById('reads');
+  const X0 = 560, PX = 30;
+  const seg = (g, t0, t1, y, h, fill, txt, cls) => {
+    const r = S('rect', { class: 'seg ' + (cls || ''), x: X0 + t0 * PX, y: y, width: (t1 - t0) * PX, height: h, rx: 3, fill: fill, stroke: 'none' }, g);
+    if (txt) S('text', { x: X0 + (t0 + t1) / 2 * PX, y: y + h / 2 + 5, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: '#1b2026', text: txt }, g);
+    return r;
+  };
+  const rowA = S('g', { class: 'row' }, bars), rowB = S('g', { class: 'row' }, bars);
+  const labA = S('text', { x: 476, y: 86, 'font-size': 13, 'font-weight': 700, fill: 'currentColor' }, rowA);
+  const waitSeg = seg(rowA, 0, 6.0, 66, 30, '#cfd6dd', 'data wait 6.0');
+  seg(rowA, 6.0, 10.0, 66, 30, '#9fbcf0', 'compute 4.0');
+  S('text', { x: X0 + 10.0 * PX - 2, y: 60, 'text-anchor': 'end', 'font-size': 12, 'font-weight': 700, fill: 'currentColor', text: '10.0 ms' }, rowA);
+  const labB = S('text', { x: 476, y: 140, 'font-size': 13, 'font-weight': 700, fill: 'currentColor' }, rowB);
+  const labB2 = S('text', { x: 476, y: 170, 'font-size': 12, fill: 'currentColor' }, rowB);
+  seg(rowB, 0, 6.0, 122, 26, '#cfd6dd', 'prep next batch 6.0');
+  seg(rowB, 0, 4.0, 154, 26, '#9fbcf0', 'compute 4.0');
+  seg(rowB, 4.0, 6.5, 154, 26, '#ffd9cf', 'wait');
+  S('line', { x1: X0 + 6.5 * PX, y1: 116, x2: X0 + 6.5 * PX, y2: 186, stroke: '#d93a1f', 'stroke-width': 2, 'stroke-dasharray': '4 3' }, rowB);
+  S('text', { x: X0 + 6.5 * PX + 6, y: 196, 'font-size': 12, 'font-weight': 700, fill: '#d93a1f', text: '6.5 ms' }, rowB);
+  // readout table
+  const rows = [['step P50', '10.0 ms', '6.5 ms'], ['samples/s', '25,600', '39,400'], ['goodput', '40.0%', '61.5%'], ['final loss', 'L', 'L (Δ≈0)']];
+  const head = S('g', { class: 'rd' }, reads);
+  S('text', { x: 690, y: 236, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: 'currentColor', text: 'baseline' }, head);
+  S('text', { x: 810, y: 236, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: 'currentColor', text: 'prefetch' }, head);
+  const colA = [], colB = [];
+  rows.forEach((r, k) => {
+    const y = 262 + k * 28;
+    S('line', { x1: 476, y1: y + 9, x2: 876, y2: y + 9, stroke: '#9aa6b2', 'stroke-width': .6 }, head);
+    S('text', { x: 476, y: y, 'font-size': 13, fill: 'currentColor', text: r[0] }, head);
+    colA.push(S('text', { class: 'rd', x: 690, y: y, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#1d5fd6', text: r[1] }, reads));
+    colB.push(S('text', { class: 'rd', x: 810, y: y, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#15803d', text: r[2] }, reads));
+  });
+  const speed = S('text', { class: 'rd', x: 876, y: 380, 'text-anchor': 'end', 'font-size': 15, 'font-weight': 800, fill: '#15803d', text: 'speedup 1.54×' }, reads);
+  const tok = document.getElementById('tok'), ct = document.getElementById('ctitle'), cr = document.getElementById('cround');
+  const c1 = document.getElementById('c1'), c2 = document.getElementById('c2');
+  const cards = [
+    ['目标：samples/s ↑（同模型、同数据、同步数）', '约束：loss 不变；报告 P50/P95，不挑最快一次', 'Goal: more samples/s (same model, data, steps)', 'Limits: same loss; report P50/P95, not the best run'],
+    ['固定环境与输入；warmup 10 步；计时前后同步', '基线：10.0 ms/step，25,600 samples/s', 'Fix env and inputs; 10 warmup steps; sync around timers', 'Baseline: 10.0 ms/step, 25,600 samples/s'],
+    ['时间线：等数据 6.0 ms = 60%，计算 4.0 ms', 'Amdahl 上限：1 / (1 − 0.6) = 2.5×', 'Timeline: data wait 6.0 ms = 60%, compute 4.0 ms', 'Amdahl ceiling: 1 / (1 − 0.6) = 2.5×'],
+    ['假设：后台预取让“等数据”与计算重叠', '预期 ≈ max(6.0, 4.0) + 开销；生产者太慢则失效', 'Hypothesis: background prefetch overlaps waiting and compute', 'Expect ≈ max(6.0, 4.0) + overhead; fails if producer too slow'],
+    ['只改一个变量：prefetch_depth = 4（线程 + 队列）', '模型、batch、数据顺序、种子全部不动', 'Change one variable: prefetch_depth = 4 (thread + queue)', 'Model, batch, data order and seed stay fixed'],
+    ['验正确：两条路径最终 loss 差 ≈ 0', '先过正确性门，再谈快不快', 'Verify: final-loss delta between the paths ≈ 0', 'Pass the correctness gate before talking speed'],
+    ['复测多次：P50 6.5 ms/step，约 39,400 samples/s', '加速 10 / 6.5 ≈ 1.54×，Goodput 40% → 61.5%（示意）', 'Repeat runs: P50 6.5 ms/step, about 39,400 samples/s', '10 / 6.5 ≈ 1.54× faster, goodput 40% → 61.5% (illustrative)'],
+    ['固化：6.5 ms 写进回归阈值 + 记录实验元数据', '新瓶颈：备料 6.0 ms 仍是最慢工位 → 下一圈', 'Lock in: 6.5 ms becomes a regression threshold + metadata', 'New bottleneck: 6.0 ms prep is still the slowest → next lap']
+  ];
+  const steps = [
+    { zh: '定目标：老板只说“太慢”。厂长先写清要提升什么（训练 samples/s）、约束是什么（结果不变、看分布）。', en: 'Set the goal: the boss only says “too slow”. The manager first writes down what to improve (training samples/s) and the constraints (same results, look at distributions).' },
+    { zh: '建基线：同一张工单、热机后用秒表计时（warmup + synchronize）。每步 10 ms，这是以后所有比较的起点。', en: 'Build a baseline: same work order, timed after warm-up (warmup + synchronize). 10 ms per step — the starting point for every later comparison.' },
+    { zh: '看录像定位：时间线显示 60% 时间在等原料（数据）。换更快的冲压机最多省 4 ms，先抓最大的损失。', en: 'Locate with the footage: the timeline shows 60% of the time waiting for material (data). A faster press saves at most 4 ms — attack the biggest loss first.' },
+    { zh: '写改善提案：一个能被证伪的假设——提前备料，让等待藏到加工后面；写清预期和失效条件。', en: 'Write the proposal: one falsifiable hypothesis — stage material ahead so waiting hides behind processing; state the expected result and when it would fail.' },
+    { zh: '只改一处：加一个后台备料线程和 4 格缓冲队列，其他一律不动。时间线上，备料和加工开始并排进行。', en: 'Change one thing: add a background prep thread with a 4-slot queue; nothing else moves. On the timeline, prep and processing now run side by side.' },
+    { zh: '质检复检：两条路径的最终 loss 一致。变快但做错的产品不算产量（badput）。', en: 'Inspection: both paths end with the same loss. A faster line that makes wrong products adds no output (badput).' },
+    { zh: '多测几次：6.5 ms/step，加速 1.54×，Goodput 从 40% 到 61.5%。报告中位数和 P95，而不是最快的一次。', en: 'Measure repeatedly: 6.5 ms/step, 1.54× faster, goodput from 40% to 61.5%. Report the median and P95, not the fastest run.' },
+    { zh: '贴上墙：新数字成为回归门禁。录像里最慢的工位已经换成备料组自己（6.0 ms）——闭环转向下一圈。', en: 'Post it on the wall: the new number becomes a regression gate. The slowest station is now the prep crew itself (6.0 ms) — the loop turns to the next lap.' }
+  ];
+  const render = i => {
+    const zh = FA.lang() !== 'en';
+    labs.forEach((t, k) => t.textContent = names[k][zh ? 0 : 1]);
+    nodes.forEach((n, k) => { n.setAttribute('fill', k === i ? '#ffc400' : (k < i ? '#ffe1db' : '#fff')); });
+    const [x, y] = at(i, R - 46);
+    tok.style.transform = `translate(${x}px,${y}px)`;
+    ct.textContent = names[i][zh ? 0 : 1];
+    cr.textContent = i === 7 ? (zh ? '第 1 圈完成 → 第 2 圈' : 'lap 1 done → lap 2') : (zh ? '第 1 圈' : 'lap 1');
+    labA.textContent = zh ? '基线' : 'baseline';
+    labB.textContent = zh ? '预取' : 'prefetch';
+    labB2.textContent = zh ? '（两条并行）' : '(2 lanes)';
+    rowA.classList.toggle('hide', i < 1);
+    rowB.classList.toggle('hide', i < 4);
+    waitSeg.setAttribute('stroke', (i === 2 || i === 3) ? '#d93a1f' : 'none');
+    waitSeg.setAttribute('stroke-width', 3);
+    head.classList.toggle('hide', i < 1);
+    colA.forEach(t => t.classList.toggle('hide', i < 1));
+    colB.forEach((t, k) => t.classList.toggle('hide', !(i >= 6 || (k === 3 && i >= 5))));
+    speed.classList.toggle('hide', i < 6);
+    const c = cards[i];
+    c1.textContent = zh ? c[0] : c[2];
+    c2.textContent = zh ? c[1] : c[3];
+  };
+  FA.player('#a1', { steps, render, interval: 3200 });
+}
+</script>
+</body>
+</html>

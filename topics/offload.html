@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CPU/NVMe Offload · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .truck{transform-origin:0 0;transition:transform 1.1s cubic-bezier(.4,.1,.2,1),opacity .4s}
+#a1 .fade{transition:opacity .5s}
+#a1 .hide{opacity:0}
+#a1 .box{transition:fill .4s,stroke .4s,opacity .4s}
+</style>
+</head>
+<body data-topic="offload">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">一个小厂只有一个车间（一张 80 GB 的 GPU），却接了 130 亿零件的大单（13B 模型）。图纸 26 GB、返修单 26 GB、工艺账本 156 GB，加起来 208 GB，车间仓库怎么也塞不下；再开分厂（加 GPU）又没钱。</p>
+    <p class="zh">厂长在马路对面<b>租了个大仓库</b>（CPU 内存，几百 GB 到 1 TB）。车间里只留天天要用的 FP16 图纸和半成品；最厚的账本搬去对面，还雇了一位手脚很快的<b>账房先生</b>（DeepSpeed CPU Adam）在那边直接改账。每轮试做完，<b>卡车</b>把返修单拉过去，账房改完账，再把新图纸拉回来。</p>
+    <p class="zh">问题出在马路上：车间里的传送带每秒能搬 3 TB（HBM），这条马路（PCIe）每个方向只有约 64 GB/s，慢几十倍。车间经常停工等卡车。更远的<b>郊区仓库</b>（NVMe）便宜又大，但路更窄，每秒只有几 GB。所以租仓库是“放不下”时的救命办法，不是提速办法。</p>
+    <p class="en">A small factory with one workshop (one 80 GB GPU) wins a giant order with 13 billion parts (a 13B model). Blueprints 26 GB, correction notes 26 GB, process ledgers 156 GB: 208 GB that will never fit in the workshop's warehouse, and there's no budget for more branch plants (GPUs).</p>
+    <p class="en">The manager <b>rents a big warehouse across the street</b> (CPU memory, hundreds of GB to 1 TB). The workshop keeps only the FP16 blueprints and WIP it uses every day. The thick ledgers move across the road, along with a very fast <b>bookkeeper</b> (DeepSpeed CPU Adam) who updates them on site. After every trial run a <b>truck</b> carries the correction notes over; the bookkeeper updates the books, and the truck brings fresh blueprints back.</p>
+    <p class="en">The trouble is the road. Conveyors inside the workshop move 3 TB/s (HBM); the road (PCIe) carries only about 64 GB/s each way, dozens of times slower. The workshop often idles waiting for the truck. The <b>suburban warehouse</b> (NVMe) is cheaper and bigger, but its road is narrower still, a few GB/s. Renting storage saves you when the job doesn't fit; it never makes you faster.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>Offload</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">车间里的仓库</span><span class="en">The workshop's warehouse</span></td><td>GPU HBM (80 GB, ~3.35 TB/s on H100)</td><td><span class="zh">快但小</span><span class="en">Fast but small</span></td></tr>
+      <tr><td><span class="zh">马路对面租的仓库</span><span class="en">Rented warehouse across the street</span></td><td><span class="zh">CPU 内存（host DRAM）</span><span class="en">CPU memory (host DRAM)</span></td><td><span class="zh">大，但隔着马路</span><span class="en">Big, but across the road</span></td></tr>
+      <tr><td><span class="zh">郊区仓库</span><span class="en">Suburban warehouse</span></td><td>NVMe SSD (3–7 GB/s)</td><td><span class="zh">几乎无限，路最窄</span><span class="en">Nearly unlimited, narrowest road</span></td></tr>
+      <tr><td><span class="zh">马路</span><span class="en">The road</span></td><td>PCIe Gen5 x16 (<span class="zh">每方向</span><span class="en">per direction</span> ~64 GB/s)</td><td><span class="zh">比 HBM 慢约 26–50 倍</span><span class="en">About 26–50× slower than HBM</span></td></tr>
+      <tr><td><span class="zh">卡车往返</span><span class="en">Truck trips</span></td><td>D2H <span class="zh">梯度</span><span class="en">grads</span> / H2D <span class="zh">参数</span><span class="en">params</span></td><td><span class="zh">每步都要跑</span><span class="en">Every single step</span></td></tr>
+      <tr><td><span class="zh">对面的账房先生</span><span class="en">Bookkeeper across the road</span></td><td>DeepSpeedCPUAdam</td><td><span class="zh">向量化的 CPU Adam，比 PyTorch 原生 CPU 实现快数倍（论文数据）</span><span class="en">Vectorized CPU Adam, several times faster than PyTorch’s native CPU version (per the paper)</span></td></tr>
+      <tr><td><span class="zh">不等改完账就开下一轮</span><span class="en">Start the next run before books are done</span></td><td><span class="zh">一步延迟参数更新（DPU）</span><span class="en">One-step delayed parameter update</span></td><td><span class="zh">把 CPU 时间藏起来</span><span class="en">Hides CPU time</span></td></tr>
+      <tr><td><span class="zh">装卸码头随时开门</span><span class="en">Loading dock always open</span></td><td><code>pin_memory: true</code></td><td><span class="zh">锁页内存，拷贝更快、可异步</span><span class="en">Pinned memory: faster, async copies</span></td></tr>
+      <tr><td><span class="zh">把马路换成高架快速路</span><span class="en">Replace the road with an expressway</span></td><td>NVLink-C2C (GH200/GB200, 900 GB/s)</td><td><span class="zh">硬件层面缓解瓶颈</span><span class="en">Hardware fix for the bottleneck</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：卡车在 PCIe 上来回跑</span><span class="en">Animation: trucks shuttling over PCIe</span></h2>
+  <p class="zh">13B 模型、单张 80 GB GPU（PCIe Gen5）、ZeRO-Offload。下方时间线是示意：PCIe 段按 64 GB/s 计算，GPU 计算按 1 秒假设，CPU Adam 的长度只是示意。</p>
+  <p class="en">13B model, one 80 GB GPU (PCIe Gen5), ZeRO-Offload. The timeline below is schematic: PCIe segments use 64 GB/s, GPU compute is assumed to be 1 s, and the CPU Adam length is only illustrative.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 430" role="img" aria-label="ZeRO-Offload data movement over PCIe">
+      <!-- GPU factory -->
+      <rect id="gpuBox" class="box" x="20" y="30" width="240" height="220" rx="10" fill="#b45309" fill-opacity=".08" stroke="#b45309" stroke-width="2.5"/>
+      <text x="32" y="52" font-size="14" font-weight="800" fill="currentColor">GPU HBM 80 GB</text>
+      <g id="gpuItems"></g>
+      <!-- road -->
+      <rect x="260" y="128" width="210" height="64" fill="#22313f" opacity=".85"/>
+      <line x1="262" y1="160" x2="468" y2="160" stroke="#ffc400" stroke-width="2" stroke-dasharray="10 8"/>
+      <text x="365" y="120" text-anchor="middle" font-size="13" font-weight="700" fill="currentColor">PCIe Gen5 x16</text>
+      <text x="365" y="210" text-anchor="middle" font-size="12" fill="currentColor">~64 GB/s ⇄ ~64 GB/s</text>
+      <!-- CPU warehouse -->
+      <rect id="cpuBox" class="box" x="470" y="30" width="210" height="220" rx="10" fill="#1d5fd6" fill-opacity=".06" stroke="#1d5fd6" stroke-width="2.5"/>
+      <text x="482" y="52" font-size="14" font-weight="800" fill="currentColor">CPU DRAM</text>
+      <g id="cpuItems"></g>
+      <!-- NVMe -->
+      <g id="nvme" class="fade">
+        <rect x="680" y="146" width="90" height="28" fill="#22313f" opacity=".6"/>
+        <text x="725" y="200" text-anchor="middle" font-size="12" fill="currentColor">3–7 GB/s</text>
+        <rect x="770" y="30" width="115" height="220" rx="10" fill="#9aa6b2" fill-opacity=".12" stroke="#9aa6b2" stroke-width="2.5" stroke-dasharray="6 4"/>
+        <text x="828" y="52" text-anchor="middle" font-size="14" font-weight="800" fill="currentColor">NVMe</text>
+        <rect x="782" y="70" width="91" height="60" rx="4" fill="#b45309" opacity=".8"/>
+        <text x="828" y="98" text-anchor="middle" font-size="12" font-weight="700" fill="#fff">OS 156 GB</text>
+        <text x="828" y="116" text-anchor="middle" font-size="11" fill="#fff">+ params</text>
+      </g>
+      <!-- trucks -->
+      <g id="t1" class="truck"><rect x="0" y="0" width="64" height="26" rx="3" fill="#ffc400" stroke="#1b2026"/><rect x="64" y="7" width="16" height="19" rx="3" fill="#1b2026"/><circle cx="14" cy="28" r="5" fill="#1b2026"/><circle cx="66" cy="28" r="5" fill="#1b2026"/><text id="t1T" x="32" y="18" text-anchor="middle" font-size="11" font-weight="700" fill="#1b2026"></text></g>
+      <g id="t2" class="truck"><rect x="0" y="0" width="44" height="18" rx="3" fill="#9aa6b2" stroke="#1b2026"/><rect x="44" y="4" width="10" height="14" rx="2" fill="#1b2026"/><circle cx="10" cy="20" r="4" fill="#1b2026"/><circle cx="44" cy="20" r="4" fill="#1b2026"/></g>
+      <!-- timeline -->
+      <g id="tl"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>Offload（卸载）</b>把一部分模型状态（以及优化器计算）从 GPU 显存移到 CPU 内存或 NVMe，用速度换容量。DeepSpeed 有两代：</p>
+  <p class="en"><b>Offload</b> moves part of the model states (and the optimizer math) from GPU memory to CPU memory or NVMe, trading speed for capacity. DeepSpeed has two generations:</p>
+  <div class="scroll"><table>
+    <thead><tr><th></th><th><span class="zh">GPU 上</span><span class="en">On GPU</span></th><th><span class="zh">卸到哪</span><span class="en">Offloaded to</span></th><th><span class="zh">论文报告的规模</span><span class="en">Scale reported in the paper</span></th></tr></thead>
+    <tbody>
+      <tr><td>ZeRO-Offload</td><td><span class="zh">FP16 参数、激活、临时缓冲</span><span class="en">FP16 params, activations, temp buffers</span></td><td><span class="zh">CPU：FP32 参数、FP16 梯度、Adam m/v，更新也在 CPU 上算</span><span class="en">CPU: FP32 params, FP16 grads, Adam m/v; the update runs on the CPU</span></td><td><span class="zh">单张 V100 上训练 13B 以上的模型</span><span class="en">Models of 13B+ on a single V100</span></td></tr>
+      <tr><td>ZeRO-Infinity</td><td><span class="zh">当前层的参数缓冲</span><span class="en">Buffers for the current layer</span></td><td><span class="zh">CPU + NVMe：参数、梯度、优化器状态全部可卸（基于 ZeRO-3 分区 + 异步 I/O）</span><span class="en">CPU + NVMe: params, grads and optimizer states (built on ZeRO-3 partitioning + async I/O)</span></td><td><span class="zh">单个 DGX-2 节点微调万亿参数级模型；512 张 V100 上可容纳数十万亿参数</span><span class="en">Fine-tune trillion-parameter-scale models on one DGX-2 node; tens of trillions of parameters on 512 V100s</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">三个瓶颈</span><span class="en">Three bottlenecks</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">链路</span><span class="en">Link</span></th><th class="num"><span class="zh">带宽（约）</span><span class="en">Bandwidth (approx.)</span></th><th><span class="zh">相对 HBM</span><span class="en">vs HBM</span></th></tr></thead>
+    <tbody>
+      <tr><td>H100 HBM3</td><td class="num">3.35 TB/s</td><td>1×</td></tr>
+      <tr><td>NVLink-C2C (GH200/GB200, <span class="zh">双向</span><span class="en">bidirectional</span>)</td><td class="num">900 GB/s</td><td>~1/4</td></tr>
+      <tr><td>PCIe Gen5 x16 (<span class="zh">双向合计 / 单向</span><span class="en">both ways / one way</span>)</td><td class="num">128 / 64 GB/s</td><td>~1/26 – 1/52</td></tr>
+      <tr><td>NVMe SSD</td><td class="num">3–7 GB/s</td><td>~1/500+</td></tr>
+      <tr><td>SATA SSD</td><td class="num">~0.5 GB/s</td><td><span class="zh">别用</span><span class="en">don't</span></td></tr>
+    </tbody>
+  </table></div>
+  <ul class="zh">
+    <li><b>PCIe 带宽</b>：每步都要把梯度拉出去、把参数拉回来，数据量 ≈ 2Φ + 2Φ 字节。</li>
+    <li><b>CPU 算力与内存带宽</b>：Adam 每步对每个参数读写 FP32 参数、m、v 和梯度，13B 模型就是一百多 GB 数据在 CPU 内存里过一遍；CPU 侧一慢，GPU 就空等。</li>
+    <li><b>NVMe I/O</b>：单盘 3–7 GB/s，实际有效带宽受文件系统、I/O 大小影响，小块读写更低；必须用异步 I/O 和预取把它藏起来。</li>
+  </ul>
+  <ul class="en">
+    <li><b>PCIe bandwidth</b>: every step ships gradients out and parameters back, about 2Φ + 2Φ bytes.</li>
+    <li><b>CPU compute and memory bandwidth</b>: each step Adam reads and writes FP32 params, m, v and the gradient for every parameter; for 13B that is well over 100 GB of data through CPU memory. When the CPU side is slow, the GPU sits idle.</li>
+    <li><b>NVMe I/O</b>: 3–7 GB/s per drive; the effective rate depends on the file system and I/O size and is lower for small transfers. Async I/O and prefetching are needed to hide it.</li>
+  </ul>
+  <h3><span class="zh">怎么决定要不要 Offload</span><span class="en">Deciding whether to offload</span></h3>
+  <pre><code>1. Fits without offload?            yes -> don't offload (speed first)
+2. Can you add GPUs (ZeRO shards)?  yes -> add GPUs instead
+3. Can recompute free enough?       yes -> enable recompute first
+4. Offload:
+   optimizer states are the problem -> ZeRO-Offload (CPU)
+   params too / still short         -> ZeRO-Infinity (CPU + NVMe)</code></pre>
+  <p class="zh">优化手段：ZeRO-Offload 论文里的“一步延迟参数更新”（DPU）让 CPU 更新与 GPU 下一步重叠，代价是用的参数晚一步（论文在训练初期先不开启）；锁页内存 + 异步拷贝让 PCIe 传输和计算重叠；有 NVLink-C2C 的 CPU-GPU 超级芯片能从硬件上把这条路加宽。</p>
+  <p class="en">Mitigations: the “one-step delayed parameter update” (DPU) from the ZeRO-Offload paper overlaps the CPU update with the GPU’s next step, at the cost of using parameters one step stale (the paper skips it in the first steps of training); pinned memory and async copies overlap PCIe transfers with compute; CPU-GPU superchips with NVLink-C2C widen the road in hardware.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：13B 模型每步要跑多少卡车（示意）</span><span class="en">Example: how much trucking per step for 13B (illustrative)</span></h2>
+  <p class="zh">假设：单张 80 GB GPU，PCIe Gen5 x16（每方向理论约 64 GB/s），FP16 参数与梯度，Adam。</p>
+  <p class="en">Assumptions: one 80 GB GPU, PCIe Gen5 x16 (about 64 GB/s per direction in theory), FP16 params and grads, Adam.</p>
+  <ul class="zh">
+    <li>模型状态：FP16 参数 26 + FP16 梯度 26 + FP32 参数/m/v 156 = 208 GB，单卡放不下；Offload 后 GPU 上只留 26 GB 参数 + 激活。</li>
+    <li>FP16 梯度 D2H：13×10⁹ × 2 B = 26 GB；FP16 参数 H2D：26 GB；合计 52 GB。</li>
+    <li>按单方向 64 GB/s：26/64 + 26/64 ≈ <b>0.81 s</b>；按 60–70% 的有效带宽约 <b>1.2–1.4 s</b>。若两个方向能完全并行（梯度分桶流出的同时参数流回），理论下限约 0.41 s。</li>
+    <li>如果前向+反向本身约 1 s，搬运就和计算一样长；不做重叠时每步接近翻倍，还没算 CPU Adam。</li>
+    <li>主机内存：FP32 参数/m/v 156 + 梯度 26 ≈ <b>182 GB 锁页内存</b>。多卡数据并行时 ZeRO 先按 rank 分区，整机合计仍约 182 GB（每个进程约 182/N），另加各进程的缓冲。</li>
+    <li>换成 NVMe（假设 5 GB/s）：26 GB ÷ 5 GB/s ≈ 5.2 s，单程就比一整步 GPU 计算还长，必须深度预取、与计算重叠。</li>
+  </ul>
+  <ul class="en">
+    <li>Model states: FP16 params 26 + FP16 grads 26 + FP32 params/m/v 156 = 208 GB, too much for one GPU; after offload the GPU keeps only 26 GB of params + activations.</li>
+    <li>FP16 grads D2H: 13×10⁹ × 2 B = 26 GB; FP16 params H2D: 26 GB; 52 GB in total.</li>
+    <li>At 64 GB/s per direction: 26/64 + 26/64 ≈ <b>0.81 s</b>; at 60–70% effective bandwidth about <b>1.2–1.4 s</b>. If both directions ran fully in parallel (grad buckets flowing out while params flow back), the theoretical floor is about 0.41 s.</li>
+    <li>If forward + backward takes about 1 s, moving data takes as long as computing; without overlap each step nearly doubles, before counting CPU Adam.</li>
+    <li>Host memory: FP32 params/m/v 156 + grads 26 ≈ <b>182 GB of pinned memory</b>. With multi-GPU data parallelism ZeRO partitions it by rank first, so the whole box still needs about 182 GB (about 182/N per process) plus per-process buffers.</li>
+    <li>On NVMe (assume 5 GB/s): 26 GB ÷ 5 GB/s ≈ 5.2 s one way, longer than a whole GPU step, so deep prefetching and overlap are mandatory.</li>
+  </ul>
+  <p class="zh">下面是带注释的配置示意；真正的 JSON 文件里不能写 <code>//</code> 注释。</p>
+  <p class="en">Annotated config sketch below; real JSON files cannot contain <code>//</code> comments.</p>
+  <pre><code>{
+  "zero_optimization": {
+    "stage": 3,
+    "offload_optimizer": { "device": "cpu", "pin_memory": true },   // or "nvme"
+    "offload_param":     { "device": "cpu", "pin_memory": true },   // stage 3 only
+    "overlap_comm": true,
+    "stage3_prefetch_bucket_size": 5e8
+  },
+  "bf16": { "enabled": true },
+  "activation_checkpointing": { "partition_activations": true, "cpu_checkpointing": true }
+}
+// NVMe: "offload_param": {"device": "nvme", "nvme_path": "/local_nvme"}
+// PyTorch FSDP: fully_shard(..., offload_policy=CPUOffloadPolicy())  (FSDP1: CPUOffload(offload_params=True))</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>把 Offload 当免费显存。</b>上面的算术说明，每步的搬运和 CPU 更新可能和 GPU 计算一样长甚至更长。能加卡就先加卡。</li>
+    <li><b>忘了主机内存。</b>多进程各自锁页上百 GB，主机先 OOM；只有 64 GB 内存的机器别开。</li>
+    <li><b>忽略 NUMA。</b>GPU 访问挂在另一颗 CPU 上的内存要多跨一跳，带宽更低；要做 NUMA 绑定。</li>
+    <li><b>用普通 SATA SSD 跑 ZeRO-Infinity。</b>0.5 GB/s 会让训练慢到不可用。</li>
+    <li><b>大集群也开 Offload。</b>几百张卡时 ZeRO-3 已足够省显存，额外的 PCIe 流量反而拖慢通信。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Treating offload as free memory.</b> As the arithmetic above shows, moving data and the CPU update can take as long as the GPU compute, or longer. Add GPUs first if you can.</li>
+    <li><b>Forgetting host memory.</b> Several processes each pinning 100+ GB and the host OOMs first; skip it on a 64 GB machine.</li>
+    <li><b>Ignoring NUMA.</b> A GPU reaching memory attached to the other CPU socket takes an extra hop at lower bandwidth; bind NUMA properly.</li>
+    <li><b>ZeRO-Infinity on a SATA SSD.</b> 0.5 GB/s makes training unusably slow.</li>
+    <li><b>Offloading on a big cluster.</b> With hundreds of GPUs ZeRO-3 already saves enough; the extra PCIe traffic just slows communication.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：ZeRO-Offload 为什么把优化器放 CPU、而把前向/反向留在 GPU？</span><span class="en">Interview: why does ZeRO-Offload put the optimizer on the CPU but keep forward/backward on the GPU?</span></summary><div>
+    <p class="zh">前向/反向是 O(模型 × batch × 序列) 的大量 GEMM，必须在 GPU；Adam 更新是 O(参数量) 的逐元素运算，计算量小但状态大（12Φ），放 CPU 内存最省显存，且只需每步传 2Φ 梯度和 2Φ 参数。这样既最大化省显存，又把 PCIe 流量压到最小。</p>
+    <p class="en">Forward/backward is heavy GEMM work, O(model × batch × sequence), and must stay on the GPU. The Adam update is element-wise, O(parameters): little compute but huge state (12Φ). Putting it in CPU memory saves the most GPU memory while moving only 2Φ of grads and 2Φ of params per step, which keeps PCIe traffic minimal.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：显存不够时，Offload 应该排在第几个考虑？</span><span class="en">Interview: when memory runs short, where does offload rank?</span></summary><div>
+    <p class="zh">最后：先确认能否直接放下；再考虑加卡用 ZeRO/FSDP 分片；再开激活重计算、混合精度；仍不够才 Offload，优先 CPU 再 NVMe。适用场景：单卡/少卡微调大模型、只差 10–20 GB、长序列激活、云上成本敏感。</p>
+    <p class="en">Last. First check whether it fits; then add GPUs and shard with ZeRO/FSDP; then turn on recompute and mixed precision; only then offload, CPU before NVMe. Good fits: fine-tuning big models on one or few GPUs, being 10–20 GB short, long-sequence activations, cost-sensitive cloud jobs.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">车间放不下就租对面的仓库，但每步都要靠 PCIe 这条窄马路跑卡车：Offload 换来的是容量，付出的是时间。</p>
+  <p class="en">When the workshop is full, rent the warehouse across the street, but every step trucks over the narrow PCIe road: offload buys capacity and pays in time.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="zero,memory-breakdown,fsdp,recompute,interconnect,streams-async,memory-hierarchy"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/2101.06840">ZeRO-Offload: Democratizing Billion-Scale Model Training</a> — Ren et al. (Microsoft), 2021</li><li><a href="https://arxiv.org/abs/2104.07857">ZeRO-Infinity: Breaking the GPU Memory Wall for Extreme Scale Deep Learning</a> — Rajbhandari et al. (Microsoft), 2021</li><li><a href="https://arxiv.org/abs/1910.02054">ZeRO: Memory Optimizations Toward Training Trillion Parameter Models</a> — Rajbhandari et al. (Microsoft), 2019</li><li><a href="https://www.deepspeed.ai/docs/config-json/">DeepSpeed Configuration JSON</a> — DeepSpeed docs</li><li>NVIDIA H100 Tensor Core GPU datasheet; PCI-SIG PCI Express 5.0 specification</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const L = (zh, en) => FA.lang() === 'en' ? en : zh;
+  const $ = id => document.getElementById(id);
+  const gi = $('gpuItems'), ci = $('cpuItems');
+  // item boxes: [parent, x, y, w, h, color, label]
+  const mk = (p, x, y, w, h, c, lab) => { const g = S('g', { class: 'fade' }, p); S('rect', { x, y, width: w, height: h, rx: 4, fill: c }, g); g.t = S('text', { x: x + w / 2, y: y + h / 2 + 5, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: '#fff', text: lab }, g); return g; };
+  const I = {
+    gP: mk(gi, 32, 66, 104, 40, '#1d5fd6', 'P16 26 GB'),
+    gA: mk(gi, 144, 66, 104, 40, '#7a3fd1', 'act'),
+    gG: mk(gi, 32, 114, 104, 40, '#15803d', 'G16 26 GB'),
+    gO: mk(gi, 32, 162, 216, 76, '#b45309', 'FP32 + m + v 156 GB'),
+    cG: mk(ci, 482, 66, 186, 36, '#15803d', 'G16 26 GB'),
+    cO: mk(ci, 482, 110, 186, 76, '#b45309', 'FP32 + m + v 156 GB'),
+    cW: mk(ci, 482, 194, 186, 44, '#22313f', 'CPU Adam')
+  };
+  const t1 = $('t1'), t2 = $('t2'), t1T = $('t1T');
+  // timeline
+  const tl = $('tl'), X0 = 210, PS = 190;    // 190 px per second
+  const lab = S('text', { x: 20, y: 286, 'font-size': 13, 'font-weight': 700, fill: 'currentColor' }, tl);
+  const rowsDef = [['GPU', 300], ['PCIe', 334], ['CPU', 368]];
+  rowsDef.forEach(([n, y]) => { S('text', { x: 200, y: y + 17, 'text-anchor': 'end', 'font-size': 12, 'font-weight': 700, fill: 'currentColor', text: n }, tl); S('line', { x1: X0, y1: y + 26, x2: 880, y2: y + 26, stroke: 'currentColor', opacity: .2 }, tl); });
+  const seg = (row, col, text) => { const g = S('g', { class: 'fade' }, tl); g.r = S('rect', { y: rowsDef[row][1], height: 24, rx: 3, fill: col }, g); g.t = S('text', { y: rowsDef[row][1] + 16, 'text-anchor': 'middle', 'font-size': 11, 'font-weight': 700, fill: '#fff', text }, g); return g; };
+  const place = (g, a, b) => { g.r.setAttribute('x', X0 + a * PS); g.r.setAttribute('width', Math.max(1, (b - a) * PS - 1)); g.t.setAttribute('x', X0 + (a + b) / 2 * PS); };
+  const T = { fb: seg(0, '#1d5fd6', 'fwd+bwd 1 s'), d2h: seg(1, '#15803d', 'D2H .41'), adam: seg(2, '#b45309', 'Adam ?'), h2d: seg(1, '#1d5fd6', 'H2D .41'), nx: seg(0, '#1d5fd6', 'next step') };
+  const sum = S('text', { x: 880, y: 420, 'text-anchor': 'end', 'font-size': 13, 'font-weight': 700, fill: '#d93a1f' }, tl);
+  const steps = [
+    { zh: '问题：13B 模型、一张 80 GB GPU。图纸 26 + 返修单 26 + 账本 156 = 208 GB，车间仓库装不下（红框）。', en: 'The problem: a 13B model on one 80 GB GPU. Blueprints 26 + notes 26 + ledgers 156 = 208 GB; the workshop warehouse overflows (red frame).' },
+    { zh: 'ZeRO-Offload 的分工：车间只留 FP16 图纸和半成品；FP16 返修单、FP32 主权重和 Adam m/v 都放到马路对面的 CPU 内存，账房先生 CPU Adam 也在那边。', en: 'ZeRO-Offload split: the workshop keeps only FP16 blueprints and WIP. FP16 notes, FP32 master weights and Adam m/v live in CPU memory across the street, where the CPU Adam bookkeeper works.' },
+    { zh: 'GPU 做完前向和反向，卡车把 26 GB FP16 梯度拉过马路（D2H）。单向约 64 GB/s：26 ÷ 64 ≈ 0.41 s。', en: 'The GPU finishes forward and backward, and a truck hauls 26 GB of FP16 gradients across (D2H). About 64 GB/s one way: 26 ÷ 64 ≈ 0.41 s.' },
+    { zh: '账房先生 DeepSpeedCPUAdam 在 CPU 上更新 FP32 主权重和 m、v。它是向量化实现，比 PyTorch 原生 CPU Adam 快数倍，但仍比 GPU 慢得多。', en: 'DeepSpeedCPUAdam updates the FP32 master weights and m, v on the CPU. It is vectorized and several times faster than PyTorch’s native CPU Adam, but still far slower than a GPU.' },
+    { zh: '卡车把更新后的 26 GB FP16 参数拉回车间（H2D），又是约 0.41 s。之后才能开始下一步。', en: 'The truck brings the updated 26 GB of FP16 params back (H2D), another ~0.41 s. Only then can the next step start.' },
+    { zh: '算账：每步搬 52 GB，理论带宽下约 0.81 s，按 60–70% 效率约 1.2–1.4 s；H100 的 HBM 每秒 3.35 TB，这条马路慢约 26–50 倍。GPU 大量时间在等卡车。', en: 'The bill: 52 GB per step, about 0.81 s at theoretical bandwidth and about 1.2–1.4 s at a realistic 60–70%. H100 HBM moves 3.35 TB/s; this road is about 26–50× slower. The GPU spends a lot of time waiting for trucks.' },
+    { zh: '一步延迟参数更新：GPU 不等账房改完，立刻用上一版图纸开始下一步；CPU 更新和 H2D 与 GPU 计算重叠，藏起一部分时间。', en: 'One-step delayed update: the GPU does not wait for the bookkeeper and starts the next step with the previous blueprints; the CPU update and H2D overlap with GPU compute, hiding part of the time.' },
+    { zh: 'ZeRO-Infinity：再把账本甚至参数放到郊区 NVMe 仓库，几乎无限大；但路只有 3–7 GB/s，按 5 GB/s 算 26 GB 单程约 5 s，必须深度预取。', en: 'ZeRO-Infinity: push ledgers and even params out to the suburban NVMe warehouse, nearly unlimited in size. But its road is only 3–7 GB/s; at 5 GB/s, 26 GB takes about 5 s one way, so deep prefetching is a must.' }
+  ];
+  const tpos = (el, x, y, s) => { el.style.transform = `translate(${x}px,${y}px) scale(${s})`; };
+  const render = i => {
+    const off = i >= 1;
+    I.gP.classList.remove('hide'); I.gA.classList.remove('hide');
+    I.gG.classList.toggle('hide', off); I.gO.classList.toggle('hide', off);
+    I.cG.classList.toggle('hide', !off); I.cO.classList.toggle('hide', !off || i === 7); I.cW.classList.toggle('hide', !off);
+    $('gpuBox').setAttribute('stroke', off ? '#15803d' : '#d93a1f');
+    $('gpuBox').setAttribute('fill', off ? '#15803d' : '#d93a1f');
+    $('nvme').classList.toggle('hide', i !== 7);
+    I.gO.t.textContent = L('账本 FP32+m+v 156 GB', 'Ledgers FP32+m+v 156 GB');
+    // truck 1
+    const tr = { 2: [380, 'G16 26GB'], 4: [270, 'P16 26GB'], 6: [270, 'P16 26GB'] }[i];
+    t1.classList.toggle('hide', !tr);
+    if (tr) { tpos(t1, tr[0], 132, 1); t1T.textContent = tr[1]; } else tpos(t1, 300, 132, 1);
+    t2.classList.toggle('hide', i !== 7);
+    tpos(t2, i === 7 ? 712 : 684, 150, 1);
+    // timeline
+    lab.textContent = L('时间线（示意）', 'Timeline (schematic)');
+    const show = { fb: i >= 2, d2h: i >= 2, adam: i >= 3, h2d: i >= 4, nx: i >= 4 };
+    Object.keys(T).forEach(k => T[k].classList.toggle('hide', !show[k] || i === 7));
+    place(T.fb, 0, 1); place(T.d2h, 1, 1.41); place(T.adam, 1.41, 2.01); place(T.h2d, 2.01, 2.42);
+    if (i === 6) place(T.nx, 1.41, 2.41); else place(T.nx, 2.42, 3.42);
+    T.nx.t.textContent = i === 6 ? L('下一步（用旧参数）', 'next step (stale params)') : L('下一步', 'next step');
+    sum.textContent = i === 0 ? L('需要 208 GB > 80 GB → OOM', 'needs 208 GB > 80 GB → OOM') : i === 5 ? L('每步额外 ≈ 0.81 s PCIe + CPU Adam', 'per step: ≈ 0.81 s PCIe + CPU Adam extra') : i === 6 ? L('重叠后，下一步提前约 1 s 开始', 'with overlap the next step starts ~1 s earlier') : i === 7 ? L('NVMe：26 GB ÷ 5 GB/s ≈ 5.2 s 单程', 'NVMe: 26 GB ÷ 5 GB/s ≈ 5.2 s one way') : '';
+  };
+  FA.player('#a1', { steps, render, interval: 3200 });
+}
+</script>
+</body>
+</html>

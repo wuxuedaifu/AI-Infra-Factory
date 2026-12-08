@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stream 与异步并发 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .job{transform-origin:0 0;transition:transform .8s cubic-bezier(.4,.1,.2,1),opacity .5s}
+#a1 .flag{transition:opacity .4s}
+#a1 .hide{opacity:0}
+#a1 .mono{font-family:var(--mono)}
+</style>
+</head>
+<body data-topic="streams-async">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">工厂有三处设施：<b>进货码头</b>（把料从厂外仓库运进来，H2D）、<b>车间</b>（加工，kernel）、<b>出货码头</b>（把成品运回厂外，D2H）。两个码头各有自己的卡车（copy engine），和车间互不占用。</p>
+    <p class="zh">老派做法是<b>一整批</b>串行：先把全部原料运进来，车间才开工；车间全做完，出货码头才发车。卸货时车间闲着，加工时两个码头闲着，每处设施 2/3 的时间在发呆。</p>
+    <p class="zh">更好的做法是把订单<b>切成几小批</b>，每批走自己的一条<b>流水线（Stream）</b>：第 1 批一卸完就进车间，同时第 2 批开始卸货；第 1 批出货时，第 2 批在加工、第 3 批在卸货。三处设施同时忙起来，总工期接近“最慢那处设施的总时间”。前提是：原料要放在<b>固定货位</b>（pinned memory，卡车可以直接来拉），而且不能有人走“老总专线”（默认流），因为老总专线一出现，所有流水线都得停下来等。</p>
+    <p class="en">The factory has three facilities: the <b>inbound dock</b> (bringing material in from the outside warehouse, H2D), the <b>workshop</b> (machining, the kernel) and the <b>outbound dock</b> (shipping products back out, D2H). Each dock has its own trucks (copy engines), independent of the workshop.</p>
+    <p class="en">The old way runs <b>one big batch</b> serially: unload everything, then machine, then ship. While unloading, the workshop idles; while machining, both docks idle. Every facility is idle 2/3 of the time.</p>
+    <p class="en">The better way <b>cuts the order into small batches</b>, each on its own <b>line (stream)</b>: as soon as batch 1 is unloaded it goes into the workshop while batch 2 starts unloading; while batch 1 ships, batch 2 is machined and batch 3 unloaded. All three facilities are busy together, and the total time approaches that of the slowest facility. The conditions: material must sit in <b>fixed bays</b> (pinned memory, so trucks can pick it up directly), and nobody may use the “boss's private line” (the default stream) — when it runs, every other line has to stop and wait.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>GPU / CUDA</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">一条流水线（按顺序干）</span><span class="en">One line (works in order)</span></td><td><code>cudaStream_t</code></td><td><span class="zh">同一 Stream 内按提交顺序执行</span><span class="en">Same stream: runs in submit order</span></td></tr>
+      <tr><td><span class="zh">进货 / 出货码头的卡车</span><span class="en">Inbound / outbound trucks</span></td><td>Copy engines (H2D / D2H)</td><td><span class="zh">和 SM 并行工作；数量见 <code>asyncEngineCount</code></span><span class="en">Work alongside SMs; count in <code>asyncEngineCount</code></span></td></tr>
+      <tr><td><span class="zh">厂外仓库 ↔ 工厂的公路</span><span class="en">Road to the outside warehouse</span></td><td>PCIe<span class="zh">（Gen4 x16 每方向约 32 GB/s）</span><span class="en"> (Gen4 x16 ≈ 32 GB/s per direction)</span></td><td><span class="zh">比 HBM 慢几十倍（A100 80GB：2.0 TB/s ÷ 32 GB/s ≈ 64×）</span><span class="en">Tens of times slower than HBM (A100 80GB: 2.0 TB/s ÷ 32 GB/s ≈ 64×)</span></td></tr>
+      <tr><td><span class="zh">固定货位</span><span class="en">Fixed loading bays</span></td><td>Pinned memory <code>cudaMallocHost</code></td><td><span class="zh">真正异步 DMA 的前提</span><span class="en">Required for truly async DMA</span></td></tr>
+      <tr><td><span class="zh">老板打完电话就走</span><span class="en">Boss phones in and leaves</span></td><td><code>cudaMemcpyAsync</code> / <code>&lt;&lt;&lt;…, stream&gt;&gt;&gt;</code></td><td><span class="zh">Host 不等待</span><span class="en">The host doesn't wait</span></td></tr>
+      <tr><td><span class="zh">老总专线</span><span class="en">The boss's private line</span></td><td><span class="zh">默认流（NULL / legacy stream 0）</span><span class="en">Default (NULL / legacy) stream 0</span></td><td><span class="zh">与其他阻塞流隐式同步</span><span class="en">Implicitly syncs with other blocking streams</span></td></tr>
+      <tr><td><span class="zh">流水线上插的打卡牌</span><span class="en">Time-clock cards on the line</span></td><td><code>cudaEvent_t</code></td><td><span class="zh">GPU 时间线上计时、跨流依赖</span><span class="en">Timing on the GPU timeline; cross-stream deps</span></td></tr>
+      <tr><td><span class="zh">切成小批</span><span class="en">Cutting into small batches</span></td><td>Chunking + multi-stream pipeline</td><td><span class="zh">拷贝与计算重叠</span><span class="en">Overlaps copies with compute</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：一整批串行 vs 三条流水线重叠</span><span class="en">Animation: one serial batch vs three overlapped streams</span></h2>
+  <p class="zh">假设拷入、计算、拷出各占 3 个时间单位，三者一样长（这时重叠收益最大）。每一行是一处设施，横轴是时间。</p>
+  <p class="en">Assume copy-in, compute and copy-out each take 3 time units — equal stages, where overlap pays off most. Each row is one facility; the horizontal axis is time.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 420" role="img" aria-label="CUDA streams overlap animation">
+      <text id="title" x="450" y="36" text-anchor="middle" font-size="16" font-weight="700" fill="currentColor"></text>
+      <!-- facility icons -->
+      <g transform="translate(24,78)">
+        <rect x="0" y="12" width="40" height="26" rx="3" fill="#1d5fd6"/><rect x="40" y="20" width="18" height="18" rx="3" fill="#22313f"/>
+        <circle cx="12" cy="42" r="6" fill="#22313f"/><circle cx="48" cy="42" r="6" fill="#22313f"/>
+      </g>
+      <g transform="translate(24,158)">
+        <path d="M0 44 V16 L14 6 V16 L28 6 V16 L42 6 V16 L56 6 V44 Z" fill="#0f8a8a"/>
+        <rect x="22" y="28" width="12" height="16" fill="#fff" opacity=".85"/>
+      </g>
+      <g transform="translate(24,238)">
+        <rect x="18" y="12" width="40" height="26" rx="3" fill="#7a3fd1"/><rect x="0" y="20" width="18" height="18" rx="3" fill="#22313f"/>
+        <circle cx="10" cy="42" r="6" fill="#22313f"/><circle cx="46" cy="42" r="6" fill="#22313f"/>
+      </g>
+      <text x="88" y="104" font-size="13" font-weight="700" fill="currentColor">H2D</text>
+      <text x="88" y="184" font-size="13" font-weight="700" fill="currentColor">Kernel</text>
+      <text x="88" y="264" font-size="13" font-weight="700" fill="currentColor">D2H</text>
+      <text id="r1" x="88" y="122" font-size="12" fill="currentColor" opacity=".7"></text>
+      <text id="r2" x="88" y="202" font-size="12" fill="currentColor" opacity=".7"></text>
+      <text id="r3" x="88" y="282" font-size="12" fill="currentColor" opacity=".7"></text>
+      <g id="grid"></g>
+      <g id="jobs"></g>
+      <g id="flags"></g>
+      <text id="res" x="450" y="372" text-anchor="middle" font-size="17" font-weight="700" fill="#d93a1f"></text>
+      <text id="res2" x="450" y="400" text-anchor="middle" font-size="14" fill="currentColor" class="mono"></text>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>Stream</b> 是 GPU 上一个<b>有序的工作队列</b>：同一 Stream 里的拷贝和 kernel 按提交顺序执行；不同 Stream 之间没有顺序约束，独立工作<b>可能</b>并发。Stream 带来三种并行：① 计算与传输重叠；② 不同 Stream 的 kernel 并发（资源有空余时）；③ Host 与 Device 并行（CPU 提交后继续干别的）。</p>
+  <p class="en">A <b>stream</b> is an <b>ordered work queue</b> on the GPU: copies and kernels in one stream run in submit order; different streams have no ordering, so independent work <b>may</b> run concurrently. Streams give three kinds of parallelism: ① compute overlapping transfers; ② kernels from different streams running together (when resources are free); ③ host and device working in parallel (the CPU moves on after submitting).</p>
+  <div class="callout note"><b><span class="zh">三个词不是同义词</span><span class="en">Three words, three meanings</span></b>
+    <span class="zh"><b>异步</b>：Host 不必当场等待。<b>并发</b>：设备同时推进多个任务。<b>重叠</b>：不同类型的工作（拷贝 / 计算）在时间线上重合。异步 API 不保证并发，更不保证加速。</span>
+    <span class="en"><b>Asynchronous</b>: the host doesn't wait on the spot. <b>Concurrent</b>: the device advances several tasks at once. <b>Overlapped</b>: different kinds of work (copy / compute) coincide on the timeline. An async API guarantees neither concurrency nor a speedup.</span>
+  </div>
+  <h3><span class="zh">真正重叠的条件</span><span class="en">What real overlap requires</span></h3>
+  <ul class="zh">
+    <li><b>Pinned（锁页）主机内存</b>：<code>cudaMallocHost</code> / <code>cudaHostAlloc</code> / <code>cudaHostRegister</code>。普通 pageable 内存要先拷进驻留缓冲，<code>cudaMemcpyAsync</code> 可能退化成同步。</li>
+    <li><b>使用非默认 Stream</b>：legacy 默认流与所有阻塞流隐式同步。用 <code>cudaStreamCreateWithFlags(&amp;s, cudaStreamNonBlocking)</code> 或编译选项 <code>--default-stream per-thread</code>。</li>
+    <li><b>硬件有对应 copy engine</b>：H2D 与 D2H 同时进行需要 2 个引擎（<code>asyncEngineCount</code> = 2）。</li>
+    <li><b>工作够大、比例合适</b>：计算与传输时间相当时收益最大；每个 chunk 都很短（例如只有几十微秒）时，Stream 调度和 launch 的固定开销可能吃掉收益。</li>
+    <li><b>没有隐藏的同步点</b>：同步版 <code>cudaMemcpy</code>、<code>cudaDeviceSynchronize</code> 会让 Host 等待；<code>cudaFree</code>（通常还有 <code>cudaMalloc</code>）可能隐式同步设备。把分配放在循环外，或用 <code>cudaMallocAsync</code> 内存池。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Pinned (page-locked) host memory</b>: <code>cudaMallocHost</code> / <code>cudaHostAlloc</code> / <code>cudaHostRegister</code>. Pageable memory is first staged into a pinned buffer, so <code>cudaMemcpyAsync</code> may become synchronous.</li>
+    <li><b>Non-default streams</b>: the legacy default stream syncs implicitly with all blocking streams. Use <code>cudaStreamCreateWithFlags(&amp;s, cudaStreamNonBlocking)</code> or compile with <code>--default-stream per-thread</code>.</li>
+    <li><b>The copy engines exist</b>: H2D and D2H at the same time need 2 engines (<code>asyncEngineCount</code> = 2).</li>
+    <li><b>Big enough work in the right ratio</b>: gains peak when compute and transfer times are similar; when every chunk is tiny (say tens of microseconds), the fixed cost of streams and launches can eat the gain.</li>
+    <li><b>No hidden sync points</b>: synchronous <code>cudaMemcpy</code> and <code>cudaDeviceSynchronize</code> make the host wait; <code>cudaFree</code> (and often <code>cudaMalloc</code>) may implicitly synchronize the device. Allocate outside the loop, or use the <code>cudaMallocAsync</code> memory pool.</li>
+  </ul>
+  <h3><span class="zh">流水线时间模型</span><span class="en">Pipeline time model</span></h3>
+  <div class="formula">T_serial = H + K + D &nbsp;&nbsp;&nbsp; T_pipe(n chunks) ≈ (H + K + D)/n + (n − 1) · max(H, K, D)/n</div>
+  <p class="zh">n 越大越接近 max(H, K, D)，但每个 chunk 都有 launch 与拷贝固定开销，通常 2–8 个 Stream 足够。</p>
+  <p class="en">As n grows the time approaches max(H, K, D), but every chunk adds fixed launch and copy overhead; 2–8 streams are usually enough.</p>
+  <h3><span class="zh">同步与计时</span><span class="en">Sync and timing</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th>API</th><th><span class="zh">等待范围</span><span class="en">Waits for</span></th></tr></thead>
+    <tbody>
+      <tr><td><code>cudaDeviceSynchronize()</code></td><td><span class="zh">整个设备之前提交的全部工作</span><span class="en">All prior work on the device</span></td></tr>
+      <tr><td><code>cudaStreamSynchronize(s)</code></td><td><span class="zh">某个 Stream 之前的工作</span><span class="en">Prior work in one stream</span></td></tr>
+      <tr><td><code>cudaEventSynchronize(e)</code></td><td><span class="zh">某个 Event 完成</span><span class="en">One event completing</span></td></tr>
+      <tr><td><code>cudaStreamWaitEvent(s, e)</code></td><td><span class="zh">设备端依赖，不阻塞 Host</span><span class="en">Device-side dependency; the host isn't blocked</span></td></tr>
+      <tr><td><code>cudaStreamQuery(s)</code></td><td><span class="zh">非阻塞查询</span><span class="en">Non-blocking query</span></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">同步越粗越容易写对，也越容易毁掉并发；目标是“满足依赖的最小同步范围”。Kernel 计时用 Event（在 GPU 时间线上）；CPU 计时器只包住异步 launch 测到的只是提交时间。</p>
+  <p class="en">Coarser sync is easier to get right and easier to kill concurrency with; aim for the smallest scope that satisfies the dependency. Time kernels with events (on the GPU timeline); a CPU timer around an async launch only measures submission.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：4 个 Stream 的拷贝计算重叠</span><span class="en">Example: copy/compute overlap with 4 streams</span></h2>
+  <pre><code>float *h_a, *h_c;                         // MUST be pinned for real overlap
+cudaMallocHost(&amp;h_a, bytes);  cudaMallocHost(&amp;h_c, bytes);
+cudaStream_t s[4];
+for (int i = 0; i &lt; 4; ++i) cudaStreamCreateWithFlags(&amp;s[i], cudaStreamNonBlocking);
+
+int chunk = n / 4;  size_t cb = chunk * sizeof(float);
+for (int i = 0; i &lt; 4; ++i) {
+    int off = i * chunk;
+    cudaMemcpyAsync(d_a + off, h_a + off, cb, cudaMemcpyHostToDevice, s[i]);   // H2D
+    kernel&lt;&lt;&lt;(chunk + 255) / 256, 256, 0, s[i]&gt;&gt;&gt;(d_a + off, d_c + off, chunk);  // compute
+    cudaMemcpyAsync(h_c + off, d_c + off, cb, cudaMemcpyDeviceToHost, s[i]);   // D2H
+}
+for (int i = 0; i &lt; 4; ++i) cudaStreamSynchronize(s[i]);
+
+// Timing on the GPU timeline
+cudaEvent_t t0, t1;  cudaEventCreate(&amp;t0);  cudaEventCreate(&amp;t1);
+cudaEventRecord(t0, s[0]);  /* ... work ... */  cudaEventRecord(t1, s[0]);
+cudaEventSynchronize(t1);  float ms;  cudaEventElapsedTime(&amp;ms, t0, t1);</code></pre>
+  <p class="zh"><b>算一算</b>：动画里 H = K = D = 3 单位，串行 9 单位。切 3 批：(3+3+3)/3 + 2 × 3/3 = 3 + 2 = <b>5 单位</b>，加速 1.8 倍。切 6 批：9/6 + 5 × 0.5 = 4 单位（2.25 倍），极限是 3 单位（3 倍）。<b>一个示意的真实尺度</b>：拷入 128 MB、拷出 64 MB，按 PCIe 实际约 25 GB/s 算，H ≈ 5.1 ms、D ≈ 2.6 ms；假设 kernel K = 5 ms。串行 ≈ 12.7 ms；切 4 批 ≈ 12.7/4 + 3 × 5.1/4 ≈ 3.2 + 3.8 ≈ <b>7.0 ms</b>，约 1.8 倍，已接近最慢环节 H 的 5.1 ms。</p>
+  <p class="en"><b>Do the sum</b>: in the animation H = K = D = 3 units, 9 units serially. In 3 chunks: (3+3+3)/3 + 2 × 3/3 = 3 + 2 = <b>5 units</b>, a 1.8× speedup. In 6 chunks: 9/6 + 5 × 0.5 = 4 units (2.25×); the limit is 3 units (3×). <b>An illustrative real-world scale</b>: copy in 128 MB and out 64 MB at a practical ~25 GB/s over PCIe, so H ≈ 5.1 ms and D ≈ 2.6 ms; assume the kernel takes K = 5 ms. Serial ≈ 12.7 ms; in 4 chunks ≈ 12.7/4 + 3 × 5.1/4 ≈ 3.2 + 3.8 ≈ <b>7.0 ms</b>, about 1.8×, already close to the slowest stage H at 5.1 ms.</p>
+  <p class="zh"><b>传输有多慢</b>：PCIe 4.0 x16 每方向理论约 32 GB/s，拷 1 GB 至少约 31 ms；同样 1 GB 在 A100 80GB 的 HBM（约 2.0 TB/s）里读一遍只要约 0.5 ms。所以第一原则是<b>少搬</b>，第二原则才是<b>边搬边算</b>。</p>
+  <p class="en"><b>How slow transfers are</b>: PCIe 4.0 x16 peaks at about 32 GB/s per direction, so 1 GB takes at least about 31 ms; reading the same 1 GB from A100 80GB HBM (about 2.0 TB/s) takes about 0.5 ms. Rule one is <b>move less</b>; rule two is <b>compute while moving</b>.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>用 pageable 内存调 <code>cudaMemcpyAsync</code>，以为已经异步。</b>没有 pinned 就没有真正的重叠，要在 Nsight Systems 时间线上确认。</li>
+    <li><b>混用默认流。</b>一个默认流里的操作会等所有阻塞流完成，所有流也会等它，流水线被拍平。</li>
+    <li><b>异步拷贝后立刻改写或释放 Host 缓冲。</b>Stream 还没跑完就动缓冲是数据竞争，要用 Event / Stream 同步管理生命周期。</li>
+    <li><b>以为多 Stream 一定更快。</b>数据太小、kernel 已占满带宽、只有一个 copy engine、PCIe 是瓶颈时，加速可能 ≤ 1。</li>
+    <li><b>用 <code>CUDA_LAUNCH_BLOCKING=1</code> 测性能。</b>它让所有 launch 同步，只适合定位异步报错。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Calling <code>cudaMemcpyAsync</code> on pageable memory and assuming it's async.</b> No pinned memory, no real overlap; confirm on the Nsight Systems timeline.</li>
+    <li><b>Mixing in the default stream.</b> An op in the legacy default stream waits for all blocking streams and they wait for it: the pipeline flattens.</li>
+    <li><b>Reusing or freeing a host buffer right after an async copy.</b> Touching it before the stream finishes is a race; manage lifetimes with events or stream syncs.</li>
+    <li><b>“More streams are always faster.”</b> With tiny data, a bandwidth-bound kernel, one copy engine or a PCIe bottleneck, the speedup can be ≤ 1.</li>
+    <li><b>Benchmarking with <code>CUDA_LAUNCH_BLOCKING=1</code>.</b> It makes every launch synchronous; use it only to locate async errors.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：NULL 流（stream 0）有什么特殊之处？</span><span class="en">Interview: what's special about the NULL stream (stream 0)?</span></summary><div>
+    <p class="zh">legacy 默认流是同步流：在它里面启动的操作要等其他所有阻塞流之前的工作完成，其他流的后续工作也要等它完成。所以追求并发时所有操作都应放进非默认 Stream，或用 <code>cudaStreamNonBlocking</code> / per-thread 默认流。</p>
+    <p class="en">The legacy default stream is synchronizing: an op launched in it waits for prior work in all other blocking streams, and later work in those streams waits for it. For concurrency, put everything in non-default streams, or use <code>cudaStreamNonBlocking</code> / the per-thread default stream.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：Stream 能保证并发吗？</span><span class="en">Interview: do streams guarantee concurrency?</span></summary><div>
+    <p class="zh">不能。同一 Stream 保序，不同 Stream 只是<b>表达</b>可以并发；实际是否并发取决于 copy engine 数量、SM 是否被一个 kernel 占满、显存带宽争用、隐式同步和依赖。必须看 Nsight Systems 时间线验证。</p>
+    <p class="en">No. One stream guarantees order; separate streams only <b>express</b> that work may overlap. Whether it actually does depends on the number of copy engines, whether one kernel fills all SMs, bandwidth contention, implicit syncs and dependencies. Verify on the Nsight Systems timeline.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：CUDA Event 和 CPU 计时器有什么区别？</span><span class="en">Interview: CUDA events vs a CPU timer?</span></summary><div>
+    <p class="zh">Event 记录在 GPU 时间线上，适合测某个 Stream 上 kernel/拷贝的真实耗时；CPU 计时器测 Host 经过的时间，不同步的话只测到 launch 提交。端到端时间要在结束处同步；测之前先 warmup。</p>
+    <p class="en">Events are recorded on the GPU timeline and measure the real duration of kernels and copies in a stream. A CPU timer measures host wall time and, without a sync, only captures launch submission. For end-to-end time, sync at the end; warm up first.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">把大订单切成小批、每批一条流水线：卸货、加工、出货三处同时忙；固定货位（pinned）别忘了，老总专线（默认流）别走。</p>
+  <p class="en">Cut the big order into small batches, one line (stream) each, so unloading, machining and shipping run at once — keep material in fixed bays (pinned) and stay off the boss's private line (the default stream).</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="cuda-kernel,cuda-graph,comm-overlap,nsight-systems,dataloader"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/">CUDA C++ Programming Guide</a> — NVIDIA (living document)</li><li><a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/">CUDA C++ Best Practices Guide</a> — NVIDIA (living document)</li><li><a href="https://docs.nvidia.com/cuda/cuda-runtime-api/">CUDA Runtime API reference</a> — NVIDIA</li><li><a href="https://docs.nvidia.com/nsight-systems/">Nsight Systems documentation</a> — NVIDIA</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const X0 = 200, U = 72, ROW = [82, 162, 242], H = 46;
+  const SC = ['#0f8a8a', '#1d5fd6', '#7a3fd1'];
+  const grid = document.getElementById('grid'), jobsG = document.getElementById('jobs'), flagsG = document.getElementById('flags');
+  const L = id => document.getElementById(id);
+  // lanes and axis
+  ROW.forEach(y => S('rect', { x: X0, y: y, width: 9 * U, height: H, rx: 6, fill: '#9aa6b2', opacity: .12 }, grid));
+  S('line', { x1: X0, y1: 304, x2: X0 + 9 * U, y2: 304, stroke: 'currentColor', 'stroke-opacity': .5 }, grid);
+  for (let t = 0; t <= 9; t++) {
+    S('line', { x1: X0 + t * U, y1: 300, x2: X0 + t * U, y2: 308, stroke: 'currentColor', 'stroke-opacity': .5 }, grid);
+    S('text', { x: X0 + t * U, y: 324, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', opacity: .7, text: t }, grid);
+  }
+  const mk = (w, fill, label) => {
+    const g = S('g', { class: 'job' }, jobsG);
+    S('rect', { x: 2, y: 2, width: w - 4, height: H - 4, rx: 6, fill }, g);
+    S('text', { x: w / 2, y: H / 2 + 5, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#fff', text: label }, g);
+    return g;
+  };
+  const place = (g, t, r, show) => { g.style.transform = `translate(${X0 + t * U}px,${ROW[r]}px)`; g.classList.toggle('hide', !show); };
+  const ser = [mk(3 * U, '#22313f', 'H2D (all)'), mk(3 * U, '#22313f', 'kernel (all)'), mk(3 * U, '#22313f', 'D2H (all)')];
+  const ch = [];
+  for (let s = 0; s < 3; s++) ch.push([mk(U, SC[s], 's' + s), mk(U, SC[s], 's' + s), mk(U, SC[s], 's' + s)]);
+  // event flags
+  const flag = (t, lab) => {
+    const g = S('g', { class: 'flag' }, flagsG);
+    S('line', { x1: X0 + t * U, y1: 58, x2: X0 + t * U, y2: 300, stroke: '#d93a1f', 'stroke-width': 2, 'stroke-dasharray': '5 4' }, g);
+    S('path', { d: `M${X0 + t * U} 50 h 34 l -8 7 l 8 7 h -34 z`, fill: '#d93a1f' }, g);
+    S('text', { x: X0 + t * U + 4, y: 61, 'font-size': 11, 'font-weight': 700, fill: '#fff', text: lab }, g);
+    return g;
+  };
+  const f0 = flag(0, 'ev0'), f1 = flag(5, 'ev1');
+  const steps = [
+    { zh: '三处设施：进货码头（H2D copy engine）、车间（SM 跑 kernel）、出货码头（D2H copy engine）。它们是不同的硬件，本来可以同时干活。', en: 'Three facilities: the inbound dock (H2D copy engine), the workshop (SMs running the kernel) and the outbound dock (D2H copy engine). They are separate hardware and could work at the same time.' },
+    { zh: '默认流里串行：先把整批原料经 PCIe 运进来（H2D 3 个单位）。此时车间和出货码头都闲着。', en: 'Serial, default stream: first the whole batch comes in over PCIe (H2D, 3 units). The workshop and the outbound dock sit idle.' },
+    { zh: '原料到齐，车间才开工（kernel 3 个单位）。这时两个码头都在发呆。', en: 'Only when everything has arrived does the workshop start (kernel, 3 units). Now both docks are idle.' },
+    { zh: '最后整批出货（D2H 3 个单位）。总工期 9 单位，每处设施只忙了 3/9 = 33%。', en: 'Finally the whole batch ships (D2H, 3 units). Total 9 units; each facility was busy only 3/9 = 33% of the time.' },
+    { zh: '改成切 3 小批，每批一条 Stream。Stream 0 的料只要 1 个单位就卸完，马上进车间，再出货。同一 Stream 内仍然保序。', en: 'Now cut it into 3 small batches, one stream each. Stream 0 unloads in 1 unit, goes straight into the workshop, then ships. Order inside a stream is kept.' },
+    { zh: 'Stream 1、2 紧跟着进来：s0 加工时 s1 在卸货，s0 出货时 s1 加工、s2 卸货。三处设施同时忙，总工期 5 单位，比 9 快 1.8 倍。', en: 'Streams 1 and 2 follow right behind: while s0 is machined, s1 unloads; while s0 ships, s1 is machined and s2 unloads. All three are busy at once: 5 units instead of 9, 1.8× faster.' },
+    { zh: '用 Event 在 GPU 时间线上打卡：cudaEventRecord(ev0) … cudaEventRecord(ev1)，cudaEventElapsedTime 得到真实的 5 个单位。前提：pinned 内存、非默认流、有两个 copy engine。', en: 'Clock it on the GPU timeline with events: cudaEventRecord(ev0) … cudaEventRecord(ev1), and cudaEventElapsedTime returns the true 5 units. Prerequisites: pinned memory, non-default streams, two copy engines.' }
+  ];
+  const render = i => {
+    const zh = FA.lang() === 'zh';
+    L('title').textContent = i === 0 ? (zh ? '三处设施，可以同时干活' : 'three facilities that could work at once') : i <= 3 ? (zh ? '默认流：一整批串行' : 'default stream: one serial batch') : (zh ? '3 个 Stream：切批重叠' : '3 streams: chunked and overlapped');
+    L('r1').textContent = zh ? '进货码头' : 'inbound dock';
+    L('r2').textContent = zh ? '车间 (SM)' : 'workshop (SM)';
+    L('r3').textContent = zh ? '出货码头' : 'outbound dock';
+    ser.forEach((g, r) => { place(g, 3 * r, r, i >= r + 1); g.style.opacity = i >= 4 ? .14 : ''; g.querySelector('text').style.opacity = i >= 4 ? 0 : ''; });
+    ch.forEach((st, s) => st.forEach((g, r) => {
+      const show = i >= 5 || (i === 4 && s === 0);
+      place(g, s + r, r, show);
+    }));
+    f0.classList.toggle('hide', i !== 6); f1.classList.toggle('hide', i !== 6);
+    const res = L('res'), res2 = L('res2');
+    if (i === 3) { res.textContent = zh ? '总工期 9 单位，每处设施利用率 33%' : 'total 9 units, each facility 33% busy'; res2.textContent = 'T = H + K + D = 3 + 3 + 3 = 9'; }
+    else if (i >= 5) { res.textContent = zh ? '总工期 5 单位：9 / 5 = 1.8 倍加速（灰影是串行版本）' : 'total 5 units: 9 / 5 = 1.8× faster (grey shadow = serial)'; res2.textContent = i === 6 ? 'cudaEventElapsedTime(&ms, ev0, ev1) → 5 units' : 'T ≈ 9/3 + 2 × 3/3 = 5'; }
+    else { res.textContent = ''; res2.textContent = i === 0 ? 'PCIe 4.0 x16 ≈ 32 GB/s  vs  HBM ≈ 2–3.35 TB/s' : ''; }
+  };
+  FA.player('#a1', { steps, render, interval: 3000 });
+}
+</script>
+</body>
+</html>

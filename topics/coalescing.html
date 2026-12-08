@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>合并访存 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .sec-r{transition:fill .45s,stroke .45s}
+#a1 .use{transition:height .5s,y .5s,opacity .4s}
+#a1 .wire{transition:opacity .4s}
+#a1 .tick{transition:opacity .3s,fill .3s}
+#a1 .effbar{transition:width .6s}
+#a1 .hide{opacity:0}
+#a1 .mono{font-family:var(--mono)}
+</style>
+</head>
+<body data-topic="coalescing">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">远处的大仓库（HBM）不按“件”发货，而是按<b>一格货架</b>发货：叉车每趟固定拉走一整格（32 字节），四格连成一排货架（128 字节）。一排 32 个工人（一个 Warp）同时报出自己要的那件货，仓库把这 32 张单子<b>合并</b>，算出总共要跑几趟叉车。</p>
+    <p class="zh">如果 32 个人要的货<b>挨着放</b>（工人 k 拿第 k 件），32 件 × 4 字节 = 128 字节，刚好 4 格，叉车跑 <b>4 趟</b>，拉回来的每一件都有人要。如果每个人要的货隔着 32 件放（步长 32），每件货都在不同的格子里，叉车要跑 <b>32 趟</b>，每趟拉回 32 字节只用 4 字节，<b>87.5% 的运力在拉空气</b>。</p>
+    <p class="zh">所以要让<b>相邻的工人拿相邻的货</b>：数据怎么摆（AoS 还是 SoA）、线程编号怎么对应下标（<code>threadIdx.x</code> 对列）、首地址是否对齐，都决定了叉车跑几趟。传送带（带宽）再快，也架不住一半在拉空车。</p>
+    <p class="en">The central warehouse (HBM) doesn't ship single items. It ships <b>whole shelf slots</b>: each forklift trip carries one 32-byte slot, and four slots make one 128-byte shelf row. A row of 32 workers (a warp) calls out the item each wants at the same moment; the warehouse <b>merges</b> the 32 requests and counts how many forklift trips it needs.</p>
+    <p class="en">If the 32 items <b>sit side by side</b> (worker k takes item k), that's 32 × 4 B = 128 B, exactly 4 slots: <b>4 trips</b>, and every byte brought back is wanted. If each worker's item is 32 items apart (stride 32), every item is in a different slot: <b>32 trips</b>, each hauling 32 bytes to use 4. <b>87.5% of the capacity is moving air</b>.</p>
+    <p class="en">So <b>neighbouring workers should take neighbouring items</b>. How the data is laid out (AoS or SoA), how thread ids map to indices (<code>threadIdx.x</code> on the column), and whether the start address is aligned all decide the number of trips. A fast conveyor (bandwidth) can't help if half the trucks run empty.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>GPU / CUDA</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">远处的大仓库</span><span class="en">Central warehouse</span></td><td>Global memory / HBM</td><td><span class="zh">容量大，延迟约数百个周期</span><span class="en">Huge, several-hundred-cycle latency</span></td></tr>
+      <tr><td><span class="zh">一排 32 人同时报单</span><span class="en">32 workers order at once</span></td><td><span class="zh">一个 Warp 的一条访存指令</span><span class="en">One memory instruction of a warp</span></td><td><span class="zh">硬件只看这 32 个地址的集合</span><span class="en">Hardware only sees the set of 32 addresses</span></td></tr>
+      <tr><td><span class="zh">叉车一趟拉一格</span><span class="en">One forklift trip = one slot</span></td><td><span class="zh">32 B sector（事务）</span><span class="en">32 B sector (transaction)</span></td><td><span class="zh">CC 6.0+：事务数 = 覆盖的 32B 段数</span><span class="en">CC 6.0+: transactions = 32 B segments touched</span></td></tr>
+      <tr><td><span class="zh">四格一排货架</span><span class="en">Four slots = one shelf row</span></td><td><span class="zh">128 B cache line</span><span class="en">128 B cache line</span></td><td><span class="zh">32 个 float 连续 = 一整行</span><span class="en">32 consecutive floats = one full line</span></td></tr>
+      <tr><td><span class="zh">合并报单</span><span class="en">Merging the orders</span></td><td>Memory coalescing</td><td><span class="zh">相邻线程访问相邻地址</span><span class="en">Adjacent threads touch adjacent addresses</span></td></tr>
+      <tr><td><span class="zh">叉车拉回没人要的货</span><span class="en">Hauling unwanted goods</span></td><td>Over-fetch<span class="zh">（低 load efficiency）</span><span class="en"> (low load efficiency)</span></td><td><span class="zh">带宽被无效字节占满</span><span class="en">Bandwidth eaten by useless bytes</span></td></tr>
+      <tr><td><span class="zh">每个零件一个箱 vs 同类零件一排</span><span class="en">One box per product vs one row per part type</span></td><td>AoS vs SoA</td><td><span class="zh">只读一个字段时 SoA 连续</span><span class="en">Reading one field: SoA is contiguous</span></td></tr>
+      <tr><td><span class="zh">货架起点没对齐</span><span class="en">Order starts mid-slot</span></td><td>Misalignment</td><td><span class="zh">4 格变 5 格，效率 80%</span><span class="en">4 slots become 5: 80% efficiency</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：叉车要跑几趟</span><span class="en">Animation: how many forklift trips?</span></h2>
+  <p class="zh">上排是一个 Warp 的 32 个 lane，每人读 1 个 float（4 B）。下面是仓库：每个小格是 32 B（一趟叉车），粗框四格一组是 128 B。格子里深色部分是真正被用到的字节。</p>
+  <p class="en">Top: the 32 lanes of one warp, each reading one float (4 B). Below: the warehouse. Each small box is 32 B (one forklift trip); each thick group of four is 128 B. The dark part of a box is the bytes actually used.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 450" role="img" aria-label="Memory coalescing animation">
+      <g id="wires"></g>
+      <g id="lanes"></g>
+      <g id="mem"></g>
+      <text id="memlab" x="28" y="323" font-size="12" fill="currentColor" opacity=".8"></text>
+      <!-- bottom panel -->
+      <rect x="20" y="330" width="860" height="110" rx="10" fill="#22313f" opacity=".07"/>
+      <g transform="translate(36,352)">
+        <rect x="0" y="14" width="44" height="22" rx="3" fill="#ffc400"/>
+        <rect x="8" y="2" width="20" height="14" rx="2" fill="#22313f"/>
+        <rect x="44" y="-6" width="4" height="42" fill="#22313f"/>
+        <rect x="48" y="30" width="20" height="4" fill="#22313f"/>
+        <circle cx="10" cy="40" r="6" fill="#22313f"/><circle cx="36" cy="40" r="6" fill="#22313f"/>
+      </g>
+      <text id="trips" x="120" y="368" font-size="17" font-weight="700" fill="currentColor"></text>
+      <g id="ticks"></g>
+      <text id="code" x="120" y="426" font-size="15" fill="#0f8a8a" font-weight="700" class="mono"></text>
+      <text x="610" y="368" font-size="13" fill="currentColor" id="efflab"></text>
+      <rect x="610" y="380" width="250" height="18" rx="4" fill="#9aa6b2" opacity=".35"/>
+      <rect class="effbar" id="effbar" x="610" y="380" width="0" height="18" rx="4" fill="#15803d"/>
+      <text id="effv" x="860" y="426" text-anchor="end" font-size="17" font-weight="700" fill="#15803d"></text>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>合并访存（Memory Coalescing）</b>：一个 Warp 执行一条 Global Memory 读/写指令时，硬件收集 32 个 lane 的地址，把它们归并成尽可能少的<b>对齐段</b>去访问显存。对 Compute Capability 6.0+，简化规则是：<b>事务数 = 这 32 个地址覆盖的不同 32 字节段的个数</b>。</p>
+  <p class="en"><b>Memory coalescing</b>: when a warp executes one global load or store, the hardware gathers the 32 lane addresses and merges them into as few <b>aligned segments</b> as possible. For compute capability 6.0+, the simple rule is: <b>transactions = number of distinct 32-byte segments covered by the 32 addresses</b>.</p>
+  <div class="formula">segment_l = ⌊ a_l / 32 ⌋ &nbsp;&nbsp; N_txn = |{segment_0 … segment_31}| &nbsp;&nbsp; η = bytes_requested / (N_txn × 32)</div>
+  <h3><span class="zh">几种典型访问（每 lane 读 4 B float）</span><span class="en">Typical patterns (each lane reads a 4 B float)</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">访问</span><span class="en">Access</span></th><th class="num"><span class="zh">32B 段数</span><span class="en">32 B segments</span></th><th class="num"><span class="zh">效率</span><span class="en">Efficiency</span></th><th><span class="zh">说明</span><span class="en">Note</span></th></tr></thead>
+    <tbody>
+      <tr><td><code>x[base + lane]</code></td><td class="num">4</td><td class="num">100%</td><td><span class="zh">完美合并，正好一个 128 B 行</span><span class="en">Perfect; exactly one 128 B line</span></td></tr>
+      <tr><td><code>x[base + lane + 1]</code></td><td class="num">5</td><td class="num">80%</td><td><span class="zh">错开 4 B，多跨一个段</span><span class="en">Off by 4 B, crosses one extra segment</span></td></tr>
+      <tr><td><code>x[(base + lane) * 2]</code></td><td class="num">8</td><td class="num">50%</td><td><span class="zh">每段只用一半</span><span class="en">Half of every segment wasted</span></td></tr>
+      <tr><td><span class="zh">AoS 读 1 个字段（12 B 结构体）</span><span class="en">AoS, one field of a 12 B struct</span></td><td class="num">12</td><td class="num">33%</td><td><span class="zh">相当于步长 3</span><span class="en">Effectively stride 3</span></td></tr>
+      <tr><td><code>x[(base + lane) * 32]</code></td><td class="num">32</td><td class="num">12.5%</td><td><span class="zh">每个 lane 独占一段；若按 128 B 整行计约 3%</span><span class="en">One segment per lane; ~3% if whole 128 B lines are counted</span></td></tr>
+      <tr><td><span class="zh">32 个 lane 读同一地址</span><span class="en">All 32 lanes read one address</span></td><td class="num">1</td><td class="num">—</td><td><span class="zh">广播，一个段</span><span class="en">Broadcast, one segment</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">要点</span><span class="en">Key points</span></h3>
+  <ul class="zh">
+    <li><b>硬件不认识“行”和“维度”</b>，只看一条指令里 32 个地址的集合。lane 顺序打乱但仍在同几个段里，事务数不变。</li>
+    <li><b>二维索引让 <code>threadIdx.x</code> 对应最内层（连续）维</b>：行优先矩阵里 <code>col = blockIdx.x * blockDim.x + threadIdx.x</code>，访问 <code>M[row * width + col]</code>。反过来就是步长 = width 的跨步访问。</li>
+    <li><b>AoS vs SoA</b>：只读 <code>score</code> 字段时，结构体数组让相邻线程隔 <code>sizeof(struct)</code> 字节，SoA（每个字段一个数组）则连续。若每个线程总要读全部字段，紧凑对齐的 AoS 或 AoSoA 也可能更好——看“同一 Warp 同一条指令读哪些字段”。</li>
+    <li><b>对齐</b>：<code>cudaMalloc</code> 返回的地址对齐良好，但指针加偏移、切片视图（storage offset）会破坏对齐。<code>float4</code> 向量化加载要求 16 B 对齐，并要处理尾部。</li>
+    <li><b>向量化不等于合并</b>：<code>float4</code> 主要减少指令数、提高每线程搬运宽度；事务数仍由 Warp 的地址覆盖决定。</li>
+    <li><b>Cache 是另一条轴</b>：合并优化的是“一次请求的事务效率”，L1/L2 优化的是“跨时间的复用”。实测下降可能小于模型，因为相邻 Warp 会复用多取回的段。</li>
+    <li><b>读写有一个必然跨步时</b>（如矩阵转置），用 Shared Memory 中转：合并读入 → 片上重排 → 合并写出，见 <a href="shared-memory.html">Shared Memory</a>。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Hardware knows no “rows” or “dimensions”</b>, only the set of 32 addresses in one instruction. Shuffle the lane order within the same segments and the transaction count doesn't change.</li>
+    <li><b>In 2-D indexing, map <code>threadIdx.x</code> to the innermost (contiguous) dimension</b>: for a row-major matrix, <code>col = blockIdx.x * blockDim.x + threadIdx.x</code> and access <code>M[row * width + col]</code>. The other way round gives a stride of width.</li>
+    <li><b>AoS vs SoA</b>: reading just <code>score</code> from an array of structs puts neighbouring threads <code>sizeof(struct)</code> bytes apart; SoA (one array per field) is contiguous. If every thread always reads all fields, a compact aligned AoS or AoSoA can win. Ask: which fields does one warp read in one instruction?</li>
+    <li><b>Alignment</b>: <code>cudaMalloc</code> returns well-aligned memory, but pointer offsets and sliced views (storage offset) break it. <code>float4</code> loads need 16 B alignment and a tail loop.</li>
+    <li><b>Vectorized is not the same as coalesced</b>: <code>float4</code> mainly cuts instruction count and raises bytes per thread; transactions are still set by the warp's address coverage.</li>
+    <li><b>Cache is a separate axis</b>: coalescing optimizes one request's transaction efficiency; L1/L2 optimize reuse over time. Measured slowdowns can be smaller than the model because the next warp reuses over-fetched segments.</li>
+    <li><b>When one side must be strided</b> (e.g. matrix transpose), stage through shared memory: coalesced read → reorder on chip → coalesced write. See <a href="shared-memory.html">Shared memory</a>.</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：算一算浪费了多少带宽</span><span class="en">Example: how much bandwidth is wasted</span></h2>
+  <pre><code>// Coalesced: lane k reads x[k]  -&gt; 32 x 4 B = 128 B, 4 sectors
+float v = x[blockIdx.x * blockDim.x + threadIdx.x];
+
+// Strided by 32 floats (128 B): every lane hits its own sector
+float w = x[(blockIdx.x * blockDim.x + threadIdx.x) * 32];
+
+// 2-D: threadIdx.x must walk the contiguous (column) index
+int row = blockIdx.y * blockDim.y + threadIdx.y;
+int col = blockIdx.x * blockDim.x + threadIdx.x;
+float good = M[row * width + col];   // neighbours differ in col: coalesced
+float bad  = M[col * width + row];   // neighbours differ by width floats: strided</code></pre>
+  <p class="zh"><b>步长 32</b>：一个 Warp 需要 32 × 4 = 128 B 有用数据，却触及 32 个段，搬运 32 × 32 = 1024 B，效率 128 / 1024 = <b>12.5%</b>。假设 A100 80GB（HBM2e，规格约 2.0 TB/s）全部带宽都花在这种访问上，有效带宽只剩约 2 × 12.5% ≈ <b>0.25 TB/s</b>：读 1 GB 有用数据，从约 0.5 ms 变成约 4 ms。若硬件按 128 B 整行搬运，效率会掉到 128 / (32 × 128) ≈ 3%。</p>
+  <p class="en"><b>Stride 32</b>: a warp needs 32 × 4 = 128 B of useful data but touches 32 segments and moves 32 × 32 = 1024 B, an efficiency of 128 / 1024 = <b>12.5%</b>. If an A100 80GB (HBM2e, about 2.0 TB/s on the spec sheet) spent all its bandwidth on this pattern, useful bandwidth would be about 2 × 12.5% ≈ <b>0.25 TB/s</b>: reading 1 GB of useful data goes from about 0.5 ms to about 4 ms. If whole 128 B lines were moved, efficiency drops to 128 / (32 × 128) ≈ 3%.</p>
+  <p class="zh"><b>矩阵转置</b>：朴素实现读合并、写跨步（或反之）。按上面的模型，写一侧每个 lane 独占一个 32 B 段，写效率只有 12.5%。用 32×33 的 Shared Memory tile 中转后读写都合并，有效带宽可以接近简单拷贝（copy）kernel 的水平（NVIDIA 的转置示例正是这样对比的，见参考资料）。</p>
+  <p class="en"><b>Matrix transpose</b>: the naive kernel reads coalesced but writes strided (or vice versa). In the model above, each lane on the write side owns a whole 32 B segment, so write efficiency is only 12.5%. Staging through a 32×33 shared-memory tile makes both sides coalesced, and effective bandwidth can approach that of a plain copy kernel (NVIDIA's transpose example makes exactly this comparison; see References).</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>“合并 = 显存一次读一整行，只有一次事务”。</b>CC 6.0+ 上 128 B 连续请求是 4 个 32 B sector；应按“覆盖几个对齐段”来分析。</li>
+    <li><b>二维 Block 里把 <code>threadIdx.x</code> 用在行下标上。</b>Warp 内相邻线程地址相差一整行，变成跨步访问。</li>
+    <li><b>强转 <code>float*</code> 为 <code>float4*</code> 不检查对齐。</b>地址不是 16 B 对齐会 misaligned address 错误；元素数不是 4 的倍数要处理尾部。</li>
+    <li><b>只看 Requested GB/s。</b>Requested 低而 Actual（DRAM 实际字节）接近上限，说明带宽被 over-fetch 吃掉了；两者要一起看。</li>
+    <li><b>为“只读一次、本来就合并”的数据加 Shared Memory 缓存。</b>只会多出 store/load、索引和 barrier 开销。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>“Coalesced = one read of a whole row, a single transaction.”</b> On CC 6.0+ a contiguous 128 B request is four 32 B sectors. Count aligned segments covered.</li>
+    <li><b>Using <code>threadIdx.x</code> for the row index in a 2-D block.</b> Neighbouring threads end up a whole row apart: strided access.</li>
+    <li><b>Casting <code>float*</code> to <code>float4*</code> without checking alignment.</b> A non-16-B-aligned address faults with misaligned address; non-multiple-of-4 lengths need a tail.</li>
+    <li><b>Watching only requested GB/s.</b> Low requested bandwidth with actual DRAM bytes near the limit means over-fetch is eating bandwidth; read both.</li>
+    <li><b>Caching read-once, already-coalesced data in shared memory.</b> You only add stores, loads, indexing and barriers.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：如何判断 Global Memory 访问是否合并？</span><span class="en">Interview: how do you tell if global memory access is coalesced?</span></summary><div>
+    <p class="zh">看同一 Warp 内相邻线程访问的地址是否连续、首地址是否对齐：把 32 个地址除以 32 B 取整，数不同段的个数。二维索引要确认 <code>threadIdx.x</code> 变化时地址连续变化。实测用 Nsight Compute 看 global load/store 的 sectors per request、L2/DRAM 实际字节与 requested 字节之比。</p>
+    <p class="en">Check whether neighbouring threads in a warp touch consecutive addresses and whether the first address is aligned: divide the 32 addresses by 32 B and count distinct segments. In 2-D indexing, confirm addresses change contiguously as <code>threadIdx.x</code> changes. To measure, use Nsight Compute: sectors per request for global loads and stores, and actual L2/DRAM bytes versus requested bytes.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：32 个线程各读一个相邻 float，是 1 次还是 4 次事务？</span><span class="en">Interview: 32 threads read 32 adjacent floats: one transaction or four?</span></summary><div>
+    <p class="zh">在 CC 6.0+ 的常用模型里是 4 个 32 B sector（合起来正好一个 128 B cache line）。口语说“一次合并访问”没错，但不能说成一个不可分割的物理事务；首地址错开 4 B 就会变成 5 个 sector。</p>
+    <p class="en">In the usual CC 6.0+ model it's four 32 B sectors (together exactly one 128 B cache line). Calling it “one coalesced access” is fine, but it isn't a single indivisible physical transaction; shift the start by 4 B and it becomes five sectors.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：AoS 和 SoA 怎么选？</span><span class="en">Interview: AoS or SoA?</span></summary><div>
+    <p class="zh">看同一 Warp 在同一条指令里实际读哪些字段。只读一个字段时 SoA 连续、合并好；每个线程一次读完整对象且对象紧凑对齐时，AoS（或按 32 分块的 AoSoA）可能更好。</p>
+    <p class="en">Look at which fields one warp reads in one instruction. Reading a single field: SoA is contiguous and coalesces well. When every thread reads the whole compact, aligned object, AoS (or AoSoA in blocks of 32) can be better.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">叉车按格拉货：相邻工人拿相邻的货，一趟就拉满；隔着拿，每趟都在拉空气。</p>
+  <p class="en">The forklift hauls whole slots: neighbours taking neighbouring items fill every trip; strided picks make every trip haul air.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="memory-hierarchy,shared-memory,warp-simt,roofline,gemm"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/">CUDA C++ Programming Guide</a> — NVIDIA (living document)</li><li><a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/">CUDA C++ Best Practices Guide</a> — NVIDIA (living document)</li><li>An Efficient Matrix Transpose in CUDA C/C++ — Mark Harris, NVIDIA Developer Blog, 2013</li><li><a href="https://docs.nvidia.com/nsight-compute/">Nsight Compute documentation</a> — NVIDIA</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const TEAL = '#0f8a8a', RED = '#d93a1f', GREY = '#9aa6b2';
+  const lanesG = document.getElementById('lanes'), wiresG = document.getElementById('wires'), memG = document.getElementById('mem');
+  const ticksG = document.getElementById('ticks');
+  const tripsT = document.getElementById('trips'), codeT = document.getElementById('code'), memlab = document.getElementById('memlab');
+  const effbar = document.getElementById('effbar'), effv = document.getElementById('effv'), efflab = document.getElementById('efflab');
+  const X = c => 40 + c * 26.4, ROWY = r => 150 + r * 42, H = 30;
+  const lanes = [];
+  for (let k = 0; k < 32; k++) {
+    const c = S('circle', { cx: X(k), cy: 50, r: 10.5, fill: TEAL }, lanesG);
+    S('text', { x: X(k), y: 54, 'text-anchor': 'middle', 'font-size': 11, 'font-weight': 700, fill: '#fff', text: k }, lanesG);
+    lanes.push(c);
+  }
+  S('text', { x: 28, y: 24, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'warp: lane 0 … 31' }, lanesG);
+  // memory: 4 rows x 32 sectors of 32 B; groups of 4 = 128 B line
+  const secs = [];
+  for (let r = 0; r < 4; r++) {
+    for (let c = 0; c < 32; c++) {
+      const x = X(c) - 12.2, y = ROWY(r);
+      const box = S('rect', { class: 'sec-r', x, y, width: 24.4, height: H, rx: 2, fill: 'none', stroke: GREY, 'stroke-width': 1 }, memG);
+      const use = S('rect', { class: 'use', x: x + 2, y: y + H - 2, width: 20.4, height: 0, fill: TEAL }, memG);
+      secs.push({ box, use, x, y });
+    }
+    for (let g = 0; g < 8; g++) S('rect', { x: X(g * 4) - 13.4, y: ROWY(r) - 2, width: 4 * 26.4 - 0.4, height: H + 4, rx: 4, fill: 'none', stroke: 'currentColor', 'stroke-opacity': .55, 'stroke-width': 2 }, memG);
+  }
+  const wires = [];
+  for (let k = 0; k < 32; k++) wires.push(S('line', { class: 'wire', x1: X(k), y1: 61, x2: X(k), y2: 150, stroke: RED, 'stroke-width': 1.3, 'stroke-opacity': .55 }, wiresG));
+  const ticks = [];
+  for (let j = 0; j < 32; j++) ticks.push(S('rect', { class: 'tick', x: 120 + (j % 16) * 15, y: 380 + Math.floor(j / 16) * 15, width: 11, height: 11, rx: 2, fill: RED }, ticksG));
+  // cases: float index for lane k
+  const cases = [
+    null,
+    { f: k => k, code: 'x[lane]' },
+    { f: k => k + 1, code: 'x[lane + 1]' },
+    { f: k => 2 * k, code: 'x[lane * 2]' },
+    { f: k => 32 * k, code: 'x[lane * 32]' },
+    { f: k => 3 * k, code: 'aos[lane].score   // 12 B struct' },
+    { f: k => k, code: 'soa.score[lane]' }
+  ];
+  const steps = [
+    { zh: '仓库按格发货：每格 32 B（一趟叉车），四格一排 128 B。一排 32 个工人（一个 Warp）每人要读一个 4 B 的 float，有用数据合计 128 B。', en: 'The warehouse ships whole slots: 32 B each (one forklift trip), four slots = one 128 B shelf row. A row of 32 workers (a warp) each wants one 4 B float: 128 B of useful data in total.' },
+    { zh: '连续访问 x[lane]：32 个 float 正好落在 4 格里，叉车跑 4 趟，每格都被用满。效率 128 / 128 = 100%，这就是合并访存。', en: 'Contiguous x[lane]: the 32 floats fill exactly 4 slots. 4 trips, every slot fully used. Efficiency 128 / 128 = 100%: this is coalescing.' },
+    { zh: '首地址错开 1 个 float（x[lane + 1]）：范围跨过一条格子边界，变成 5 趟，效率 128 / 160 = 80%。对齐很重要。', en: 'Start shifted by one float (x[lane + 1]): the range crosses one extra slot boundary. 5 trips, efficiency 128 / 160 = 80%. Alignment matters.' },
+    { zh: '步长 2（x[lane * 2]）：数据摊到 8 格，每格只用一半。8 趟，效率 50%。', en: 'Stride 2 (x[lane * 2]): the data spreads over 8 slots, each only half used. 8 trips, 50% efficiency.' },
+    { zh: '步长 32（相邻 lane 隔 128 B）：每个工人的货都在不同格子里，叉车跑 32 趟，每趟 32 B 只用 4 B。效率 12.5%，带宽大部分在拉空气。', en: 'Stride 32 (lanes 128 B apart): every item sits in a different slot. 32 trips, each moving 32 B to use 4. Efficiency 12.5%; most bandwidth hauls air.' },
+    { zh: 'AoS：结构体 {score, id, prob} 共 12 B，只读 score 就等于步长 3。12 趟，效率约 33%。', en: 'AoS: a 12 B struct {score, id, prob}. Reading only score is a stride of 3. 12 trips, about 33% efficiency.' },
+    { zh: '改成 SoA：所有 score 连续存放在一个数组里，又回到 4 趟、100%。让相邻工人拿相邻的货。', en: 'Switch to SoA: all scores sit together in one array, back to 4 trips and 100%. Neighbouring workers take neighbouring items.' }
+  ];
+  const render = i => {
+    const zh = FA.lang() === 'zh', cs = cases[i];
+    memlab.textContent = zh ? 'HBM：小格 = 32 B（一趟叉车），粗框 = 128 B' : 'HBM: small box = 32 B (one trip), thick frame = 128 B';
+    const used = new Array(128).fill(0);
+    wires.forEach((w, k) => {
+      if (!cs) { w.classList.add('hide'); return; }
+      const fi = cs.f(k), s = Math.floor(fi * 4 / 32);
+      used[s] += 4;
+      const r = Math.floor(s / 32), c = s % 32;
+      w.setAttribute('x2', X(c)); w.setAttribute('y2', ROWY(r));
+      w.classList.remove('hide');
+    });
+    let n = 0;
+    secs.forEach((sc, s) => {
+      const u = used[s];
+      if (u) n++;
+      sc.box.setAttribute('fill', u ? 'rgba(217,58,31,.10)' : 'none');
+      sc.box.setAttribute('stroke', u ? RED : GREY);
+      const h = (H - 4) * u / 32;
+      sc.use.setAttribute('height', h);
+      sc.use.setAttribute('y', sc.y + H - 2 - h);
+    });
+    ticks.forEach((t, j) => t.classList.toggle('hide', j >= n));
+    if (!cs) {
+      tripsT.textContent = zh ? '叉车趟数 = 覆盖的 32 B 格数' : 'forklift trips = 32 B slots touched';
+      codeT.textContent = 'segment = floor(address / 32)';
+      efflab.textContent = zh ? '有用字节 / 搬运字节' : 'useful bytes / moved bytes';
+      effbar.setAttribute('width', 0); effv.textContent = '';
+      return;
+    }
+    const eff = 128 / (n * 32);
+    tripsT.textContent = (zh ? '叉车趟数：' : 'forklift trips: ') + n + (zh ? '（搬运 ' : '  (moved ') + n * 32 + ' B)';
+    codeT.textContent = cs.code;
+    efflab.textContent = (zh ? '有用 128 B / 搬运 ' : 'useful 128 B / moved ') + n * 32 + ' B';
+    effbar.setAttribute('width', 250 * eff);
+    effbar.setAttribute('fill', eff > .79 ? '#15803d' : eff > .4 ? '#c2410c' : RED);
+    effv.setAttribute('fill', eff > .79 ? '#15803d' : eff > .4 ? '#c2410c' : RED);
+    effv.textContent = (zh ? '效率 ' : 'efficiency ') + (Math.round(eff * 1000) / 10) + '%';
+  };
+  FA.player('#a1', { steps, render, interval: 3000 });
+}
+</script>
+</body>
+</html>

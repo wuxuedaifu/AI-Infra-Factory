@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>张量并行 TP · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .pc{transform-origin:0 0;transition:transform 1s cubic-bezier(.4,.1,.2,1),opacity .5s}
+#a1 .fade{transition:opacity .5s}
+#a1 .lane{transition:opacity .5s}
+#a1 .hide{opacity:0}
+#a1 .flow{stroke-dasharray:9 7;animation:tpflow 1s linear infinite}
+@keyframes tpflow{to{stroke-dashoffset:-16}}
+#a1 .bw{transform-box:fill-box;transform-origin:0 50%;transition:transform 1s cubic-bezier(.4,.1,.2,1)}
+.calc{border:2px solid var(--steel);border-radius:12px;padding:14px 16px;margin:10px 0;background:var(--panel)}
+.calc .in{display:flex;flex-wrap:wrap;gap:8px 18px;margin-bottom:10px}
+.calc label{display:flex;flex-direction:column;font-size:14px;font-weight:600}
+.calc input{font:15px var(--mono);width:120px;padding:5px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}
+.calc .out{font-size:15px}
+.calc .out b{font-variant-numeric:tabular-nums}
+.calc .bars div{display:flex;align-items:center;gap:10px;margin:6px 0;font-size:14px}
+.calc .bars span.lb{width:150px;flex:none}
+.calc .bars i{display:block;height:16px;border-radius:3px;transition:width .5s}
+@media (prefers-reduced-motion:reduce){#a1 .flow{animation:none}}
+</style>
+</head>
+<body data-topic="tensor-parallel">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">车间要加工一块<b>巨型钢板</b>（一层 Transformer 的权重矩阵），一台机器的台面根本放不下。于是两个分厂合伙：第一刀<b>竖着切</b>（列切 A），每家拿半块，各自把同一份原料 X 压上去，各得半张成品 Z。接着各自做“淬火”（GeLU）——淬火只看自己这一块，<b>不用互相打招呼</b>。</p>
+    <p class="zh">第二块钢板 B 改成<b>横着切</b>（行切），正好接住手里那半张 Z。两家各压出一张“半成品” Y₁、Y₂：形状已经是完整的 Y，但每张只是一半的分量。最后在园区高速传送带（NVLink）上<b>对一次账</b>：把两张叠加起来（All-Reduce），每家都拿到完整的 Y。</p>
+    <p class="zh">诀窍在于“先竖切、再横切”：两块钢板之间不需要碰头，一个 MLP 只对账一次。代价是：每一层都要对账（前向 2 次、反向 2 次），对账频率极高，所以合伙的分厂必须在<b>同一个园区</b>里用高速传送带连着；要是走城际货运干线（跨机 InfiniBand），时间都耗在路上。</p>
+    <p class="en">The workshop has to process a <b>giant steel sheet</b> (one Transformer layer's weight matrix) that won't fit on any one machine. So two plants team up. The first sheet is <b>cut vertically</b> (column split of A); each plant takes half, presses the same raw material X onto it, and gets half of the product Z. Each then "hardens" its piece (GeLU), which only looks at its own piece, so <b>no talking is needed</b>.</p>
+    <p class="en">The second sheet B is <b>cut horizontally</b> (row split), which matches the half of Z each plant holds. Each plant presses out a partial product Y₁ or Y₂: already shaped like the full Y, but each holds only part of the total. Finally the plants <b>settle accounts once</b> over the in-park high-speed belt (NVLink): add the two together (All-Reduce) and both get the complete Y.</p>
+    <p class="en">The trick is "vertical cut first, horizontal cut second": the two sheets never need a meeting in between, so one MLP needs just one settlement. The cost: every layer settles (2 times forward, 2 times backward), very often, so partner plants must sit in <b>the same park</b> on the fast belt. Over the intercity freight line (cross-node InfiniBand) the time would go into shipping.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">技术概念</span><span class="en">Tech term</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">巨型钢板</span><span class="en">Giant steel sheet</span></td><td><span class="zh">单层权重矩阵 W</span><span class="en">One layer's weight W</span></td><td><span class="zh">层太大、单卡放不下或算不动时切开它</span><span class="en">Split it when one GPU can't hold or compute it fast enough</span></td></tr>
+      <tr><td><span class="zh">竖着切（每家半块）</span><span class="en">Vertical cut</span></td><td><span class="zh">列并行 ColumnParallelLinear</span><span class="en">Column parallel (ColumnParallelLinear)</span></td><td><span class="zh">输入复制，输出按列分片</span><span class="en">Input replicated, output split by columns</span></td></tr>
+      <tr><td><span class="zh">横着切</span><span class="en">Horizontal cut</span></td><td><span class="zh">行并行 RowParallelLinear</span><span class="en">Row parallel (RowParallelLinear)</span></td><td><span class="zh">输入已分片，输出是部分和</span><span class="en">Input already split, output is a partial sum</span></td></tr>
+      <tr><td><span class="zh">各自淬火</span><span class="en">Each hardens its own piece</span></td><td><span class="zh">GeLU 逐元素，按列独立</span><span class="en">GeLU is element-wise, per column</span></td><td><span class="zh">两层之间零通信</span><span class="en">Zero communication between the two layers</span></td></tr>
+      <tr><td><span class="zh">对一次账</span><span class="en">Settle accounts once</span></td><td>All-Reduce (g)</td><td><span class="zh">每个 MLP / Attention 块前向 1 次</span><span class="en">Once per MLP / Attention block in forward</span></td></tr>
+      <tr><td><span class="zh">按工位分活（每家几个工位）</span><span class="en">Split by stations</span></td><td><span class="zh">Attention 按 head 切</span><span class="en">Attention split by heads</span></td><td><span class="zh">heads 必须能被 TP 整除</span><span class="en">Heads must divide by TP</span></td></tr>
+      <tr><td><span class="zh">园区高速传送带</span><span class="en">In-park high-speed belt</span></td><td>NVLink / NVSwitch</td><td><span class="zh">TP 组放在节点内，TP ≤ 8</span><span class="en">Keep the TP group in one node, TP ≤ 8</span></td></tr>
+      <tr><td><span class="zh">城际货运干线</span><span class="en">Intercity freight line</span></td><td>InfiniBand / RoCE</td><td><span class="zh">跨机 TP 性能急剧下降</span><span class="en">Cross-node TP collapses</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：Megatron MLP 的两刀</span><span class="en">Animation: the two cuts of a Megatron MLP</span></h2>
+  <p class="zh">Y = GeLU(X·A)·B，A 形状 [h, 4h]，B 形状 [4h, h]，TP = 2。矩形大小按维度示意。</p>
+  <p class="en">Y = GeLU(X·A)·B with A of shape [h, 4h] and B of shape [4h, h], TP = 2. Rectangle sizes follow the dimensions.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 470" role="img" aria-label="Tensor parallel MLP animation">
+      <defs>
+        <marker id="tpah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#15803d"/></marker>
+      </defs>
+      <g id="lanes"></g>
+      <g id="pcs"></g>
+      <g id="comm" class="fade"></g>
+      <g id="bwg" class="fade"></g>
+      <text id="st" x="450" y="378" text-anchor="middle" font-size="15" font-weight="700" fill="#d93a1f"></text>
+    </svg>
+  </div></div>
+
+  <h3><span class="zh">计算器：TP 每一步要对多少账？</span><span class="en">Calculator: how much does TP settle per step?</span></h3>
+  <p class="zh">按 Megatron 方案：每层前向 2 次 + 反向 2 次 All-Reduce，每次消息 = tokens × h × 2 字节（BF16）。带宽和算力是粗略假设（H100：NVLink 有效约 300 GB/s，400 Gb/s IB 网卡有效约 40 GB/s，实际算力约 400 TFLOPS，即 BF16 稠密峰值 989 TFLOPS 的约 40%）。按 per-GPU 收发量 ÷ 带宽估时间，不含延迟与重叠。</p>
+  <p class="en">Megatron scheme: per layer 2 All-Reduces forward + 2 backward, each message = tokens × h × 2 bytes (BF16). Bandwidth and compute are rough assumptions (H100: effective NVLink about 300 GB/s, a 400 Gb/s IB NIC about 40 GB/s effective, about 400 TFLOPS achieved, roughly 40% of the 989 TFLOPS dense BF16 peak). Time = per-GPU traffic ÷ bandwidth, ignoring latency and overlap.</p>
+  <div class="calc" id="c1">
+    <div class="in">
+      <label><span class="zh">参数量 (B)</span><span class="en">Params (B)</span><input id="cP" type="number" value="6.7" min="0.1" step="0.1"></label>
+      <label><span class="zh">每微批 tokens</span><span class="en">Tokens / micro-batch</span><input id="cT" type="number" value="4096" min="1"></label>
+      <label>hidden h<input id="cH" type="number" value="4096" min="64"></label>
+      <label><span class="zh">层数 L</span><span class="en">Layers L</span><input id="cL" type="number" value="32" min="1"></label>
+      <label>TP<input id="cTP" type="number" value="8" min="1" max="64"></label>
+    </div>
+    <div class="out" id="cOut"></div>
+    <div class="bars" id="cBars"></div>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>张量并行（TP）</b>把<b>单个算子</b>（主要是矩阵乘）的权重切到多张卡上，多卡协同完成同一层的计算。它改变的是层<b>内部</b>的算法，所以每层都要通信，这和只在 batch 维度切的 DP、只在层之间切的 PP 根本不同。</p>
+  <p class="en"><b>Tensor parallelism (TP)</b> splits the weights of <b>a single operator</b> (mostly matmuls) across GPUs, which then compute the same layer together. It changes the algorithm <b>inside</b> a layer, so every layer communicates. That is the fundamental difference from DP (split on batch) and PP (split between layers).</p>
+  <h3><span class="zh">两种切法（Y = X·W）</span><span class="en">Two ways to cut (Y = X·W)</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th></th><th><span class="zh">列并行</span><span class="en">Column parallel</span></th><th><span class="zh">行并行</span><span class="en">Row parallel</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">切什么</span><span class="en">What is cut</span></td><td><span class="zh">W 的输出列 W=[W₁|W₂]</span><span class="en">W's output columns W=[W₁|W₂]</span></td><td><span class="zh">W 的输入行 W=[W₁;W₂]</span><span class="en">W's input rows W=[W₁;W₂]</span></td></tr>
+      <tr><td><span class="zh">输入</span><span class="en">Input</span></td><td><span class="zh">完整 X，复制到每张卡</span><span class="en">Full X, replicated</span></td><td><span class="zh">X 已按列切 [X₁|X₂]</span><span class="en">X already split [X₁|X₂]</span></td></tr>
+      <tr><td><span class="zh">输出</span><span class="en">Output</span></td><td><span class="zh">Y 的一部分列；要完整就 All-Gather</span><span class="en">Some columns of Y; All-Gather for the full one</span></td><td><span class="zh">完整形状的部分和；All-Reduce 求和</span><span class="en">Full-shape partial sums; All-Reduce to sum</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">为什么 MLP 要“先列后行”</span><span class="en">Why the MLP goes "column then row"</span></h3>
+  <p class="zh">GeLU 是非线性的：GeLU(a+b) ≠ GeLU(a)+GeLU(b)。第一层若用行切，输出是部分和，必须先 All-Reduce 才能做 GeLU。用列切，每张卡拿到的是 Z 的完整若干列，直接做 GeLU；再接行切，输入正好就是这几列。整个 MLP 前向只在最后做 1 次 All-Reduce。</p>
+  <p class="en">GeLU is non-linear: GeLU(a+b) ≠ GeLU(a)+GeLU(b). If the first layer were row-split its output would be partial sums, forcing an All-Reduce before GeLU. With a column split each GPU holds complete columns of Z and applies GeLU directly; the row split that follows takes exactly those columns as input. The whole MLP forward needs just one All-Reduce at the end.</p>
+  <div class="formula">Z_i = GeLU(X·A_i) &nbsp;→&nbsp; Y_i = Z_i·B_i &nbsp;→&nbsp; Y = Σ_i Y_i &nbsp;(All-Reduce)</div>
+  <h3><span class="zh">Attention 按 head 切</span><span class="en">Attention is split by heads</span></h3>
+  <p class="zh">Q/K/V 投影按列切，每张卡负责 H/TP 个 head，各 head 的注意力完全独立；输出投影 W_O 按行切，最后 All-Reduce。LayerNorm、Dropout 等逐元素操作在各卡上重复计算（序列并行 SP 会进一步把它们沿序列维切开）。</p>
+  <p class="en">The Q/K/V projections are column-split so each GPU owns H/TP heads, and heads are fully independent; the output projection W_O is row-split and ends with an All-Reduce. Element-wise ops such as LayerNorm and Dropout are duplicated on every GPU (sequence parallelism later splits them along the sequence).</p>
+  <h3><span class="zh">通信账：f 与 g 两个算子</span><span class="en">The communication bill: operators f and g</span></h3>
+  <ul class="zh">
+    <li>Megatron 在块入口放 <b>f</b>（前向恒等、反向 All-Reduce），在块出口放 <b>g</b>（前向 All-Reduce、反向恒等）。</li>
+    <li>每个 Transformer 层 = Attention 块 + MLP 块 → <b>前向 2 次、反向 2 次 All-Reduce</b>，每次大小 = b × s × h。</li>
+    <li>通信量与 batch × 序列长度成正比，与参数量无关；频率与层数成正比，而且大多处于关键路径上，难以隐藏。</li>
+    <li>典型配置：8 卡 H100 节点内 TP = 4 或 8，跨节点用 PP / DP。约束：hidden、heads 都要能被 TP 整除。</li>
+  </ul>
+  <ul class="en">
+    <li>Megatron puts <b>f</b> at a block's entry (identity forward, All-Reduce backward) and <b>g</b> at its exit (All-Reduce forward, identity backward).</li>
+    <li>Each Transformer layer = attention block + MLP block → <b>2 All-Reduces forward, 2 backward</b>, each of size b × s × h.</li>
+    <li>Traffic scales with batch × sequence length, not with parameter count; frequency scales with depth, and most of it sits on the critical path, hard to hide.</li>
+    <li>Typical setup: TP = 4 or 8 inside an 8-GPU H100 node, PP / DP across nodes. Constraint: hidden size and head count must divide by TP.</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：6.7B 模型的一层 MLP</span><span class="en">Example: one MLP layer of a 6.7B model</span></h2>
+  <p class="zh">以 GPT-3 6.7B 的形状为例（公开配置：32 层，h = 4096，32 个 head，FFN = 4h = 16384）。A 为 4096 × 16384 ≈ 6710 万参数，B 同样大，一个 MLP 共约 1.34 亿参数，BF16 约 268 MB。TP = 2 时每卡只存 A 的 8192 列和 B 的 8192 行，合计约 134 MB。</p>
+  <p class="en">Take the shape of GPT-3 6.7B (public config: 32 layers, h = 4096, 32 heads, FFN = 4h = 16384). A is 4096 × 16384 ≈ 67.1M parameters and B is the same, about 134M per MLP, about 268 MB in BF16. With TP = 2 each GPU stores 8192 columns of A and 8192 rows of B, about 134 MB in total.</p>
+  <p class="zh">现在看通信（示意，取 TP = 8，一个微批 1 × 4096 tokens）：每次 All-Reduce 的消息 = 4096 × 4096 × 2 B ≈ <b>33.6 MB</b>。32 层 × 4 次 = 128 次，TP = 8 时每卡 ring 收发 2 × 7/8 × 33.6 × 128 ≈ <b>7.5 GB</b>。按 NVLink 有效约 300 GB/s 约 25 ms；同样的量走约 40 GB/s 的 IB 约 190 ms，比这块卡的计算时间（约 51 ms，按 6 × 参数 × tokens / TP、约 400 TFLOPS 估）还长得多。这就是“TP 不出节点”的算术理由。</p>
+  <p class="en">Now the communication (illustrative, TP = 8, one micro-batch of 1 × 4096 tokens): each All-Reduce message = 4096 × 4096 × 2 B ≈ <b>33.6 MB</b>. 32 layers × 4 = 128 of them; at TP = 8 each GPU moves 2 × 7/8 × 33.6 × 128 ≈ <b>7.5 GB</b>. At an effective ~300 GB/s NVLink that is about 25 ms; the same over ~40 GB/s IB is about 190 ms, far longer than the GPU's compute (about 51 ms, from 6 × params × tokens / TP at about 400 TFLOPS). That is the arithmetic behind "TP stays inside the node".</p>
+  <pre><code>import torch, torch.nn as nn, torch.nn.functional as F
+import torch.distributed as dist
+
+class _F(torch.autograd.Function):   # Megatron "f": identity forward, All-Reduce backward
+    @staticmethod
+    def forward(ctx, x): return x
+    @staticmethod
+    def backward(ctx, g):
+        g = g.clone(); dist.all_reduce(g, group=tp_group); return g
+
+class _G(torch.autograd.Function):   # Megatron "g": All-Reduce forward, identity backward
+    @staticmethod
+    def forward(ctx, y):
+        y = y.clone(); dist.all_reduce(y, group=tp_group); return y
+    @staticmethod
+    def backward(ctx, g): return g
+
+class ColumnParallelLinear(nn.Module):           # cut vertically
+    def __init__(self, d_in, d_out, tp):
+        super().__init__()
+        self.w = nn.Parameter(torch.empty(d_in, d_out // tp))
+    def forward(self, x):                         # x is replicated on every TP rank
+        return _F.apply(x) @ self.w               # my output columns, no forward comm
+
+class RowParallelLinear(nn.Module):              # cut horizontally
+    def __init__(self, d_in, d_out, tp):
+        super().__init__()
+        self.w = nn.Parameter(torch.empty(d_in // tp, d_out))
+    def forward(self, x_part):                    # x_part = my columns of Z
+        return _G.apply(x_part @ self.w)          # sum the partial results: settle once
+
+class ParallelMLP(nn.Module):
+    def __init__(self, h, tp):
+        super().__init__()
+        self.fc1 = ColumnParallelLinear(h, 4 * h, tp)
+        self.fc2 = RowParallelLinear(4 * h, h, tp)
+    def forward(self, x):
+        return self.fc2(F.gelu(self.fc1(x)))      # GeLU needs no communication
+
+# init omitted; Megatron-LM: pretrain_gpt.py --tensor-model-parallel-size 2 ...</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>TP 越大越好。</b>每层通信不变而每卡计算变小，通信占比上升；跨节点 TP 会严重拖慢。一般 TP ≤ 8。</li>
+    <li><b>先行切再列切。</b>GeLU 前就得同步，通信翻倍。</li>
+    <li><b>忘了整除约束。</b>hidden、heads（以及 GQA 的 KV heads）、词表都要能被 TP 整除。</li>
+    <li><b>把 TP 和 ZeRO-3 混为一谈。</b>ZeRO-3 存的时候分片、算的时候拼回整层；TP 是计算本身被拆开。</li>
+    <li><b>用消费卡 PCIe 测 TP 扩展性下结论。</b>能验证正确性，不能代表 NVLink 机器。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>"Bigger TP is better."</b> Per-layer communication stays while per-GPU compute shrinks, so the comm share grows; cross-node TP is very slow. Usually TP ≤ 8.</li>
+    <li><b>Row first, then column.</b> You must sync before GeLU, doubling communication.</li>
+    <li><b>Ignoring divisibility.</b> Hidden size, heads (and GQA KV heads) and vocabulary must divide by TP.</li>
+    <li><b>Treating TP and ZeRO-3 as the same.</b> ZeRO-3 shards storage and re-gathers whole layers to compute; TP splits the computation itself.</li>
+    <li><b>Judging TP scaling on PCIe consumer cards.</b> Fine for correctness, not representative of NVLink machines.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：TP 为什么需要非常快的互联？</span><span class="en">Interview: why does TP need very fast interconnect?</span></summary><div>
+    <p class="zh">每个 Transformer 层前向 2 次、反向 2 次 All-Reduce，消息大小 b·s·h，频率高且大多在关键路径上，很难和计算重叠。节点内 NVLink（H100 约 900 GB/s 双向）比单块跨节点网卡高近一个数量级，所以 TP 组放在同一台机器里。</p>
+    <p class="en">Each Transformer layer does 2 All-Reduces forward and 2 backward of size b·s·h. They are frequent and mostly on the critical path, so hard to overlap. Intra-node NVLink (about 900 GB/s bidirectional on H100) has nearly 10× the bandwidth of a cross-node NIC, so the TP group lives in one machine.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：ZeRO-3 和 TP 的核心区别？能一起用吗？</span><span class="en">Interview: core difference between ZeRO-3 and TP? Can they be combined?</span></summary><div>
+    <p class="zh">ZeRO-3 在 DP 组内分片参数 / 梯度 / 优化器状态，计算某层前 All-Gather 回完整参数，每张卡仍算整层；TP 把层内矩阵乘拆开，每张卡只算一部分。可以一起用：节点内用 TP 切大层，外层再用 ZeRO / FSDP 分片。纯 ZeRO-3 时每层前后都要 All-Gather / Reduce-Scatter 整层参数和梯度，每步流量约为普通 DDP 的 1.5 倍，而且单层的激活和计算并没有被切小；模型极大、跨节点带宽有限时，常和 TP/PP 组合使用。</p>
+    <p class="en">ZeRO-3 shards params / grads / optimizer states across the DP group and All-Gathers full parameters before each layer, so each GPU still computes the whole layer. TP splits the matmuls inside the layer so each GPU computes only part. They combine well: TP for big layers inside a node, ZeRO / FSDP sharding on the outer dimension. Pure ZeRO-3 All-Gathers and Reduce-Scatters whole layers around every layer, about 1.5× the per-step traffic of plain DDP, and it doesn't shrink a layer's activations or compute; for very large models on limited cross-node bandwidth it is usually combined with TP/PP.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">张量并行 = 一块大钢板先竖切再横切，中间各干各的，最后在园区高速传送带上对一次账（All-Reduce）；对账太频繁，所以出不了园区。</p>
+  <p class="en">Tensor parallelism = cut the big sheet vertically, then horizontally, work alone in between, and settle once on the in-park fast belt (All-Reduce); settlements are so frequent that TP never leaves the park.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="gemm,interconnect,collectives,sequence-parallel,pipeline-parallel,hybrid-parallel,zero"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/1909.08053">Megatron-LM: Training Multi-Billion Parameter Language Models Using Model Parallelism</a> — M. Shoeybi et al., NVIDIA, 2019</li><li><a href="https://arxiv.org/abs/2104.04473">Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM</a> — D. Narayanan et al., 2021</li><li><a href="https://arxiv.org/abs/2205.05198">Reducing Activation Recomputation in Large Transformer Models</a> — V. Korthikanti et al., 2022</li><li><a href="https://arxiv.org/abs/2005.14165">Language Models are Few-Shot Learners (GPT-3, model shapes)</a> — T. Brown et al., 2020</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const lanes = document.getElementById('lanes'), pcs = document.getElementById('pcs');
+  const comm = document.getElementById('comm'), bwg = document.getElementById('bwg'), st = document.getElementById('st');
+  const LY = [20, 190], LH = 155;
+  const laneEls = LY.map((y, k) => {
+    const g = S('g', { class: 'lane' }, lanes);
+    S('rect', { x: 14, y, width: 872, height: LH, rx: 12, fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-dasharray': '6 5', opacity: .5 }, g);
+    S('text', { x: 26, y: y + 22, 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: 'GPU ' + k }, g);
+    return g;
+  });
+  const idle = S('text', { class: 'fade', x: 450, y: LY[1] + 84, 'text-anchor': 'middle', 'font-size': 15, fill: 'currentColor', text: 'idle' }, lanes);
+  // helper: a matrix piece drawn at origin, moved with style.transform
+  const piece = (w, h, fill, label, sub) => {
+    const g = S('g', { class: 'pc' }, pcs);
+    S('rect', { x: 0, y: 0, width: w, height: h, rx: 3, fill, stroke: '#1b2026', 'stroke-width': 1 }, g);
+    S('text', { x: w / 2, y: h / 2 + 5, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#1b2026', text: label }, g);
+    if (sub) S('text', { class: 'sub', x: w / 2, y: h + 15, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: sub }, g);
+    return g;
+  };
+  const mv = (g, x, y) => { g.style.transform = `translate(${x}px,${y}px)`; };
+  const X0 = piece(30, 50, '#ffc400', 'X'), X1 = piece(30, 50, '#ffc400', 'X');
+  const A1 = piece(60, 30, '#7fb0f0', 'A1'), A2 = piece(60, 30, '#f2a07b', 'A2');
+  const Z1 = piece(60, 50, '#b9d3f7', 'Z1', 'GeLU(X·A1)'), Z2 = piece(60, 50, '#f7cdb9', 'Z2', 'GeLU(X·A2)');
+  const B1 = piece(30, 60, '#7fb0f0', 'B1'), B2 = piece(30, 60, '#f2a07b', 'B2');
+  const Y1 = piece(30, 50, '#d6c7f2', 'Y1', 'partial'), Y2 = piece(30, 50, '#d6c7f2', 'Y2', 'partial');
+  const YF0 = piece(30, 50, '#86d19f', 'Y', 'Y1+Y2'), YF1 = piece(30, 50, '#86d19f', 'Y', 'Y1+Y2');
+  const YS = piece(30, 50, '#86d19f', 'Y');
+  // operator glyphs per lane
+  const ops = LY.map(y => {
+    const g = S('g', { class: 'fade' }, pcs);
+    [[110, '×'], [273, '→'], [440, '×'], [513, '=']].forEach(([x, t]) => S('text', { x, y: y + 72, 'text-anchor': 'middle', 'font-size': 18, fill: 'currentColor', text: t }, g));
+    return g;
+  });
+  // cut line on A and B in single view
+  const cutA = S('line', { class: 'fade', x1: 190, y1: LY[0] + 50, x2: 190, y2: LY[0] + 86, stroke: '#d93a1f', 'stroke-width': 3, 'stroke-dasharray': '5 4' }, pcs);
+  const cutB = S('line', { class: 'fade', x1: 440, y1: LY[0] + 84, x2: 486, y2: LY[0] + 84, stroke: '#d93a1f', 'stroke-width': 3, 'stroke-dasharray': '5 4' }, pcs);
+  // All-Reduce arrows
+  const p1 = S('path', { class: 'flow', d: `M584 ${LY[0] + 65} C 640 ${LY[0] + 65}, 650 ${LY[1] + 65}, 712 ${LY[1] + 65}`, stroke: '#15803d', 'stroke-width': 3, fill: 'none', 'marker-end': 'url(#tpah)' }, comm);
+  const p2 = S('path', { class: 'flow', d: `M584 ${LY[1] + 65} C 640 ${LY[1] + 65}, 650 ${LY[0] + 65}, 712 ${LY[0] + 65}`, stroke: '#15803d', 'stroke-width': 3, fill: 'none', 'marker-end': 'url(#tpah)' }, comm);
+  S('text', { x: 790, y: LY[0] + 70, 'font-size': 14, 'font-weight': 700, fill: '#15803d', text: 'All-Reduce' }, comm);
+  S('text', { x: 790, y: LY[0] + 90, 'font-size': 13, fill: '#15803d', text: 'over NVLink' }, comm);
+  // bandwidth bars (rough figures)
+  S('text', { x: 30, y: 410, 'font-size': 13, fill: 'currentColor', text: 'NVLink 4 (H100) ≈ 900 GB/s' }, bwg);
+  const bw1 = S('rect', { class: 'bw', x: 250, y: 398, width: 620, height: 16, rx: 3, fill: '#15803d' }, bwg);
+  S('text', { x: 30, y: 440, 'font-size': 13, fill: 'currentColor', text: '1 × IB NDR 400 Gb/s ≈ 100 GB/s' }, bwg);
+  const bw2 = S('rect', { class: 'bw', x: 250, y: 428, width: 620 * 100 / 900, height: 16, rx: 3, fill: '#d93a1f' }, bwg);
+  S('text', { x: 330, y: 441, 'font-size': 13, fill: 'currentColor', text: 'bidirectional per GPU, rough: ≈ 9× gap' }, bwg);
+
+  const steps = [
+    { zh: '一张卡：Y = GeLU(X·A)·B。A、B 两块“钢板”都放在 GPU 0 上，GPU 1 闲着。大模型里这一层可能单卡放不下。', en: 'One GPU: Y = GeLU(X·A)·B. Both "steel sheets" A and B sit on GPU 0 while GPU 1 idles. In a big model this layer may not fit on one GPU.' },
+    { zh: '原料 X 复制一份给 GPU 1（列并行要求输入完整）。前向这一步是恒等，不花通信。', en: 'Copy the raw material X to GPU 1 (column parallel needs the full input). In forward this is an identity, no communication.' },
+    { zh: '第一刀竖切 A：A1 留在 GPU 0，A2 送到 GPU 1。每张卡只存一半列。', en: 'First cut, vertical: A1 stays on GPU 0 and A2 goes to GPU 1. Each GPU stores half the columns.' },
+    { zh: '各自算 Z_i = GeLU(X·A_i)。GeLU 是逐元素的，每张卡拿着完整的几列，直接淬火，不用对账。', en: 'Each computes Z_i = GeLU(X·A_i). GeLU is element-wise and each GPU holds whole columns, so it applies GeLU with no sync.' },
+    { zh: '第二刀横切 B：B1（上半行）留下，B2（下半行）送到 GPU 1，正好对上手里的 Z_i。', en: 'Second cut, horizontal: B1 (top rows) stays and B2 (bottom rows) goes to GPU 1, matching the Z_i each GPU holds.' },
+    { zh: '各自算 Y_i = Z_i·B_i：形状已经是完整的 Y，但只是部分和。', en: 'Each computes Y_i = Z_i·B_i: already the full shape of Y, but only a partial sum.' },
+    { zh: '对一次账：All-Reduce 把 Y1 + Y2 加起来，两张卡都得到完整 Y。整个 MLP 前向只通信这一次，走节点内 NVLink。', en: 'Settle once: All-Reduce adds Y1 + Y2 and both GPUs get the full Y. The whole MLP forward communicates only here, over intra-node NVLink.' },
+    { zh: '但每层都要对账：每个 Transformer 层前向 2 次（Attention + MLP）、反向 2 次。NVLink 带宽是跨机网卡的近 10 倍，所以 TP 组留在一台机器里。', en: 'But every layer settles: 2 All-Reduces forward (attention + MLP) and 2 backward per Transformer layer. NVLink has nearly 10× the bandwidth of a cross-node NIC, so the TP group stays in one machine.' }
+  ];
+  const L0 = LY[0], L1 = LY[1];
+  const render = i => {
+    const tp = i >= 1;
+    laneEls[1].style.opacity = tp ? 1 : .35;
+    idle.classList.toggle('hide', tp);
+    // X
+    pcs.querySelectorAll('.sub').forEach(t => t.style.opacity = i === 0 ? 0 : 1);
+    mv(X0, 60, L0 + 47); mv(X1, 60, (i >= 1 ? L1 : L0) + 47); X1.classList.toggle('hide', i < 1);
+    // A
+    mv(A1, 130, L0 + 57); mv(A2, i >= 2 ? 130 : 190, (i >= 2 ? L1 : L0) + 57);
+    cutA.classList.toggle('hide', i !== 1);
+    // Z
+    const zv = i === 0 || i >= 3;
+    mv(Z1, 295, L0 + 47); mv(Z2, i >= 3 ? 295 : 355, (i >= 3 ? L1 : L0) + 47);
+    Z1.classList.toggle('hide', !zv); Z2.classList.toggle('hide', !zv);
+    // B
+    mv(B1, 462, L0 + (i >= 4 ? 42 : 12)); mv(B2, 462, i >= 4 ? L1 + 42 : L0 + 72);
+    cutB.setAttribute('y1', L0 + 72); cutB.setAttribute('y2', L0 + 72);
+    cutB.setAttribute('x1', 454); cutB.setAttribute('x2', 500);
+    cutB.classList.toggle('hide', i !== 3);
+    // Y
+    mv(YS, 540, L0 + 47); YS.classList.toggle('hide', i !== 0);
+    mv(Y1, 540, L0 + 47); mv(Y2, 540, L1 + 47);
+    Y1.classList.toggle('hide', i < 5); Y2.classList.toggle('hide', i < 5);
+    mv(YF0, 730, L0 + 47); mv(YF1, 730, L1 + 47);
+    YF0.classList.toggle('hide', i < 6); YF1.classList.toggle('hide', i < 6);
+    ops[0].classList.remove('hide'); ops[1].classList.toggle('hide', i < 1);
+    comm.classList.toggle('hide', i !== 6);
+    bwg.classList.toggle('hide', i < 6);
+    bw1.style.transform = `scaleX(${i >= 6 ? 1 : 0})`; bw2.style.transform = `scaleX(${i >= 6 ? 1 : 0})`;
+    st.textContent = ['single GPU: A = [h, 4h], B = [4h, h]', 'X replicated (f: identity in forward)', 'A = [A1 | A2]  (column split)', 'no communication between the two layers', 'B = [B1 ; B2]  (row split)', 'Y = Y1 + Y2, still unsummed', 'one All-Reduce per MLP (g)', 'per layer: fwd 2 + bwd 2 All-Reduce'][i];
+  };
+  FA.player('#a1', { steps, render, interval: 3000 });
+}
+{
+  const $ = id => document.getElementById(id);
+  const fmt = (v, d = 1) => v >= 100 ? Math.round(v).toLocaleString() : v.toFixed(d);
+  const NV = 300, IB = 40, FL = 400;   // GB/s, GB/s, TFLOPS (rough assumptions)
+  const calc = () => {
+    const P = +$('cP').value, T = +$('cT').value, H = +$('cH').value, L = +$('cL').value, t = Math.max(1, Math.round(+$('cTP').value));
+    const msg = T * H * 2 / 1e6;                         // MB per All-Reduce
+    const n = 4 * L;
+    const vol = t > 1 ? 2 * (t - 1) / t * msg * n / 1e3 : 0;  // GB per GPU per micro-batch
+    const tNV = vol / NV * 1e3, tIB = vol / IB * 1e3;     // ms
+    const tC = 6 * P * 1e9 * T / t / (FL * 1e12) * 1e3;  // ms, fwd+bwd compute per GPU
+    const zh = FA.lang() === 'zh';
+    $('cOut').innerHTML = zh
+      ? `每次 All-Reduce 消息 <b>${fmt(msg)} MB</b> × 每微批 <b>${n}</b> 次 → 每卡收发约 <b>${fmt(vol, 2)} GB</b>。每卡计算约 <b>${fmt(tC)} ms</b>（6·P·tokens / TP）。`
+      : `Each All-Reduce message <b>${fmt(msg)} MB</b> × <b>${n}</b> per micro-batch → about <b>${fmt(vol, 2)} GB</b> per GPU. Compute per GPU about <b>${fmt(tC)} ms</b> (6·P·tokens / TP).`;
+    const mx = Math.max(tNV, tIB, tC, 1e-9);
+    const row = (lb, v, c) => `<div><span class="lb">${lb}</span><i style="width:${Math.max(2, v / mx * 520)}px;background:${c}"></i><b>${fmt(v)} ms</b></div>`;
+    $('cBars').innerHTML = row(zh ? '计算' : 'compute', tC, '#9aa6b2') + row(zh ? 'TP 通信 · NVLink' : 'TP comm · NVLink', tNV, '#15803d') + row(zh ? 'TP 通信 · 跨机 IB' : 'TP comm · cross-node IB', tIB, '#d93a1f');
+  };
+  ['cP', 'cT', 'cH', 'cL', 'cTP'].forEach(id => $(id).addEventListener('input', calc));
+  document.addEventListener('fa-lang', calc);
+  calc();
+}
+</script>
+</body>
+</html>

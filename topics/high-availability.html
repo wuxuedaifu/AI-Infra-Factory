@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>大规模训练高可用 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .hide{opacity:0}
+#a1 .pl{transform-origin:0 0;transition:transform .9s cubic-bezier(.4,.1,.2,1),opacity .5s}
+#a1 .pl rect.body,#a1 .lamp{transition:fill .4s}
+#a1 .fade{transition:opacity .5s}
+#a1 .seg{transition:width .7s,x .7s,opacity .5s}
+#calc{border:2px solid var(--steel);border-radius:12px;padding:16px 18px;background:var(--panel)}
+#calc label{display:grid;grid-template-columns:minmax(0,15em) minmax(0,1fr) 6.5em;gap:10px;align-items:center;margin:6px 0;font-size:15px}
+#calc input{width:100%}
+#calc output{font:600 15px var(--mono);text-align:right}
+#calc .res{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-top:12px}
+#calc .res div{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+#calc .res b{display:block;font:800 22px var(--mono)}
+#calc .res small{color:var(--mute)}
+</style>
+</head>
+<body data-topic="high-availability">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">集团接了一个大单：1000 个<b>分厂（GPU）</b>同时开工，做一个月。每个分厂平均五六年才停一次电，听起来很可靠。可是 1000 个分厂里“随便哪个停电”的频率，就是单厂的 1000 倍——<b>差不多每两天就有一个分厂出事</b>。规模到一万个分厂时，几个小时就出一次。</p>
+    <p class="zh">更麻烦的是，这些分厂是<b>齐步走</b>的：每做完一步，大家都要在<b>物流中心（All-Reduce）</b>把返修单汇总一次。只要一个分厂没到，其他 999 个分厂就只能站着等。所以“坏一台 = 全线停”。</p>
+    <p class="en">The group has landed a huge order: 1000 <b>branch plants (GPUs)</b> working together for a month. Each plant loses power only once every five or six years, which sounds reliable. But the rate at which <i>some</i> plant fails is 1000 times higher: <b>roughly one plant every two days</b>. At 10,000 plants, it's every few hours.</p>
+    <p class="en">Worse, the plants march <b>in lockstep</b>: after every step they all meet at the <b>logistics hub (All-Reduce)</b> to merge their correction notes. If one plant doesn't show up, the other 999 just stand and wait. So “one machine down = the whole line down”.</p>
+    <p class="zh">安全生产部的办法是四件套：① 每个分厂装<b>烟雾报警器和心跳灯</b>，尽快发现谁坏了；② 门口停着<b>备用分厂</b>，坏了就顶上；③ 仓库里存着定时拍的<b>生产快照（checkpoint）</b>，所有人退回到最近一张快照接着干，丢的只是快照之后那一小段；④ 实在没有备机，就<b>少一个分厂也继续开（弹性训练）</b>。还有一种隐形病人：没坏、但特别慢的分厂（<b>慢节点</b>），它会拖住所有人，也要揪出来隔离。</p>
+    <p class="en">The safety department's answer has four parts: (1) every plant gets a <b>smoke alarm and heartbeat light</b> so failures are spotted fast; (2) a <b>spare plant</b> waits at the gate to step in; (3) the warehouse keeps regular <b>production snapshots (checkpoints)</b>, so everyone rewinds to the latest one and loses only the work since then; (4) with no spare available, <b>carry on with one plant fewer (elastic training)</b>. There is also a hidden patient: a plant that isn't broken, just very slow (a <b>straggler</b>). It holds everyone back and must be found and isolated too.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">集群里的概念</span><span class="en">Cluster concept</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">某个分厂停电</span><span class="en">A plant loses power</span></td><td><span class="zh">GPU Xid / ECC / NVLink 错误、掉卡、宕机</span><span class="en">GPU Xid / ECC / NVLink errors, lost GPU, node crash</span></td><td><span class="zh">规模越大越频繁：作业 MTBF ≈ 单卡 MTBF / N</span><span class="en">More frequent at scale: job MTBF ≈ per-GPU MTBF / N</span></td></tr>
+      <tr><td><span class="zh">所有分厂在物流中心碰头</span><span class="en">All plants meet at the hub</span></td><td><span class="zh">同步集合通信（All-Reduce）</span><span class="en">Synchronous collectives (All-Reduce)</span></td><td><span class="zh">一个缺席，全员卡住（Hang）</span><span class="en">One absent, all stuck (hang)</span></td></tr>
+      <tr><td><span class="zh">烟雾报警器 / 心跳灯</span><span class="en">Smoke alarm / heartbeat light</span></td><td><span class="zh">硬件监控（IPMI、DCGM）、NCCL watchdog、进程心跳</span><span class="en">Hardware monitoring (IPMI, DCGM), NCCL watchdog, process heartbeats</span></td><td><span class="zh">检测越快，空等越少</span><span class="en">Faster detection, less idle waiting</span></td></tr>
+      <tr><td><span class="zh">门口的备用分厂</span><span class="en">Spare plant at the gate</span></td><td><span class="zh">热备节点（standby）</span><span class="en">Hot-standby nodes</span></td><td><span class="zh">省掉排队申请机器的时间</span><span class="en">Skips waiting for the scheduler to find a machine</span></td></tr>
+      <tr><td><span class="zh">仓库里的生产快照</span><span class="en">Production snapshot in the warehouse</span></td><td>Checkpoint</td><td><span class="zh">最多丢一个间隔的进度</span><span class="en">Lose at most one interval of work</span></td></tr>
+      <tr><td><span class="zh">重新点名、重排物流路线</span><span class="en">Roll call, re-plan logistics</span></td><td>Rendezvous <span class="zh">+ 重建通信组</span><span class="en">+ rebuild the communicator</span></td><td><span class="zh">TorchElastic 动态组网，不用写死 rank</span><span class="en">TorchElastic regroups; no hard-coded ranks</span></td></tr>
+      <tr><td><span class="zh">少一个分厂也照开</span><span class="en">Carry on one plant short</span></td><td><span class="zh">弹性训练（缩容 / 扩容）</span><span class="en">Elastic training (shrink / grow)</span></td><td><span class="zh">不用等备机，减少空等；代价是重新分片和改 batch 划分</span><span class="en">No waiting for a spare; costs resharding and re-splitting the batch</span></td></tr>
+      <tr><td><span class="zh">没坏但特别慢的分厂</span><span class="en">A plant that's slow, not broken</span></td><td><span class="zh">慢节点（straggler）</span><span class="en">Straggler</span></td><td><span class="zh">同步训练按最慢的那个走</span><span class="en">Synchronous training runs at the slowest member's pace</span></td></tr>
+      <tr><td><span class="zh">有效开工率</span><span class="en">Effective uptime</span></td><td>ETTR / Goodput</td><td><span class="zh">Llama 3 报告：16K H100 上有效训练时间 &gt;90%</span><span class="en">Llama 3 report: &gt;90% effective training time on 16K H100s</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：一个分厂倒下，产线从快照恢复</span><span class="en">Animation: one plant goes down, the line resumes from the snapshot</span></h2>
+  <p class="zh">上排是 8 个分厂（节点）和右边的备用分厂；中间是训练进度条，蓝色竖线是快照；下方左边是快照仓库，右边是这次停工的时间账单。</p>
+  <p class="en">Top: 8 plants (nodes) plus a spare on the right. Middle: training progress with blue snapshot marks. Bottom left: the snapshot warehouse; bottom right: the downtime bill for this incident.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 420" role="img" aria-label="Node failure and checkpoint restart animation">
+      <defs>
+        <marker id="haah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1d5fd6"/></marker>
+        <pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" fill="#fbe3df"/><line x1="0" y1="0" x2="0" y2="6" stroke="#d93a1f" stroke-width="3"/></pattern>
+      </defs>
+      <g id="belt"></g>
+      <g id="plants"></g>
+      <text id="msg" x="860" y="160" text-anchor="end" font-size="14" font-weight="700" fill="#d93a1f"></text>
+      <g id="prog"></g>
+      <g id="wh"></g>
+      <g id="arr"></g>
+      <g id="bill"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <h3><span class="zh">为什么“坏机器是常态”</span><span class="en">Why failures are the norm</span></h3>
+  <p class="zh">假设每张卡（连同它所在的主机、网卡、线缆）的平均无故障时间是 M 小时，且故障相互独立，那么 N 张卡的同步作业，平均每 M/N 小时就会被打断一次。例如 Meta 公开的 Llama 3 报告：16K 张 H100 训练 54 天里约有 419 次意外中断，<b>约每 3 小时一次</b>；反推下来每张卡的 M 约 16384 × 3 ≈ 5 万小时（约 5.6 年）。单看一张卡非常可靠，乘上规模就不是了。</p>
+  <p class="en">If each GPU (with its host, NIC and cables) has a mean time between failures of M hours and failures are independent, a synchronous job on N GPUs is interrupted every M/N hours on average. Meta's public Llama 3 report is a good anchor: about 419 unexpected interruptions in 54 days on 16K H100s, <b>roughly one every 3 hours</b>. Working backwards, M ≈ 16384 × 3 ≈ 50,000 hours (about 5.6 years) per GPU. One GPU is very reliable; multiply by scale and it isn't.</p>
+  <div class="formula">MTBF_job ≈ MTBF_gpu / N　　　50,000 h / 1,000 = 50 h　　50,000 h / 10,000 = 5 h</div>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">故障层</span><span class="en">Layer</span></th><th><span class="zh">典型故障</span><span class="en">Typical faults</span></th><th><span class="zh">怎么发现</span><span class="en">How it's detected</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">硬件</span><span class="en">Hardware</span></td><td><span class="zh">GPU Xid、ECC、NVLink 错误；过热降频；显存/PCIe 不稳；电源散热</span><span class="en">GPU Xid, ECC, NVLink errors; thermal throttling; flaky HBM/PCIe; power and cooling</span></td><td><span class="zh">IPMI/DCGM 实时采集；健康度模型预测；节点上常驻的健康检查代理</span><span class="en">IPMI/DCGM telemetry; health-prediction models; resident health-check agents on each node</span></td></tr>
+      <tr><td><span class="zh">软件/运行时</span><span class="en">Software / runtime</span></td><td><span class="zh">NCCL 超时或死锁、CUDA 错误、驱动崩溃、OOM、NaN</span><span class="en">NCCL timeouts or deadlocks, CUDA errors, driver crashes, OOM, NaN</span></td><td><span class="zh">NCCL watchdog、每个节点的守护进程捕获致命异常并上报作业控制器</span><span class="en">NCCL watchdog; a per-node agent catches fatal errors and reports to the job controller</span></td></tr>
+      <tr><td><span class="zh">通信层</span><span class="en">Communication</span></td><td><span class="zh">慢节点、网络抖动、链路降速</span><span class="en">Stragglers, network jitter, degraded links</span></td><td><span class="zh">比较各 rank 集合通信完成时间，找明显偏慢者</span><span class="en">Compare per-rank collective completion times; flag outliers</span></td></tr>
+      <tr><td><span class="zh">运维</span><span class="en">Operations</span></td><td><span class="zh">节点维护、内核升级、交换机故障、Spot 实例被抢占</span><span class="en">Maintenance, kernel upgrades, switch failures, Spot preemption</span></td><td><span class="zh">调度器事件、终止信号（可触发 JIT checkpoint）</span><span class="en">Scheduler events, termination signals (can trigger a JIT checkpoint)</span></td></tr>
+    </tbody>
+  </table></div>
+
+  <h3><span class="zh">一次故障的停工账单</span><span class="en">The downtime bill of one failure</span></h3>
+  <div class="formula">downtime = T_detect + T_replace + T_init + T_load_ckpt + T_lost_work(≈ interval / 2)</div>
+  <p class="zh">每一项对应一种优化：更快的检测（主动健康检查、watchdog 超时调短）；热备节点（不用等调度）；更快的组网（备机提前初始化、只增量重建通信组）；分片并行加载 checkpoint（DCP、FSDP reshard）；更频繁但更便宜的 checkpoint（异步、分层：先快照到内存再后台写盘），以及收到终止信号时立即保存（JIT checkpoint）。</p>
+  <p class="en">Each term has its own fix: faster detection (active health checks, shorter watchdog timeouts); hot spares (no scheduler wait); faster regrouping (pre-initialized spares, rebuilding only what changed in the communicator); sharded parallel checkpoint loading (DCP, FSDP reshard); more frequent but cheaper checkpoints (async and tiered: snapshot to memory, write to storage in the background), plus saving the moment a termination signal arrives (JIT checkpointing).</p>
+
+  <h3><span class="zh">三种迁移策略</span><span class="en">Three recovery strategies</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">策略</span><span class="en">Strategy</span></th><th><span class="zh">做法</span><span class="en">How</span></th><th><span class="zh">效果 / 代价</span><span class="en">Result / cost</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">回退 + 换节点</span><span class="en">Rollback + replace</span></td><td><span class="zh">隔离坏节点 → 启动健康节点 → 全员加载最近一次 checkpoint→ 继续</span><span class="en">Isolate → bring up a healthy node → everyone loads the latest checkpoint → continue</span></td><td><span class="zh">最成熟；最多丢一个间隔</span><span class="en">Most mature; lose up to one interval</span></td></tr>
+      <tr><td><span class="zh">实时迁移</span><span class="en">Live migration</span></td><td><span class="zh">备机提前加载环境和权重并预热，故障时只替换一个成员、增量更新通信组</span><span class="en">Spares pre-load the environment and weights and warm up; on failure only one member is swapped and the communicator is updated incrementally</span></td><td><span class="zh">停机可压到秒级到分钟级；实现复杂，备机有成本</span><span class="en">Downtime down to seconds or minutes; complex, and spares cost money</span></td></tr>
+      <tr><td><span class="zh">弹性缩容</span><span class="en">Elastic shrink</span></td><td><span class="zh">无备机时以更少节点继续，新机器到了再扩回（如开源的 DLRover on K8s）</span><span class="en">No spare: continue on fewer nodes, grow back when machines arrive (e.g. the open-source DLRover on K8s)</span></td><td><span class="zh">不必等机器；需要能重分片、调整 batch</span><span class="en">No waiting for machines; needs resharding and batch adjustment</span></td></tr>
+    </tbody>
+  </table></div>
+
+  <h3><span class="zh">弹性训练：TorchElastic</span><span class="en">Elastic training: TorchElastic</span></h3>
+  <p class="zh">TorchElastic（PyTorch 内置，经 <code>torchrun</code> 启动）的核心是 <b>Rendezvous（动态组网）</b>：节点故障视为缩容事件，换上新节点视为扩容事件，成员变化时重新组网，不需要事先写死 rank 和 world_size。训练脚本必须实现 save/load checkpoint，以便成员变化后恢复进度。在 K8s 上，DLRover 等开源方案在其上补齐了故障机自动隔离、Pod 替换和自动缩容/扩容。MoE 模型更难：专家分布在不同 GPU 上，丢一张卡可能丢掉某些专家，需要专家副本或重新放置。</p>
+  <p class="en">TorchElastic (built into PyTorch, launched with <code>torchrun</code>) is built on <b>rendezvous</b>: a failure is a scale-down event, a replacement is a scale-up event, and membership changes trigger a regroup, so ranks and world_size are not hard-coded. The training script must implement checkpoint save/load to resume after membership changes. On K8s, open-source projects such as DLRover add automatic fault isolation, pod replacement and auto shrink/grow on top. MoE is harder: experts live on different GPUs, so losing a GPU can lose experts, which calls for expert replicas or re-placement.</p>
+  <pre><code>torchrun --nnodes=2:4 --nproc-per-node=8 \
+         --max-restarts=5 \
+         --rdzv-id=job_001 --rdzv-backend=c10d \
+         --rdzv-endpoint=node0.example:29400 \
+         train.py        # train.py must save_checkpoint / load_checkpoint</code></pre>
+
+  <h3><span class="zh">慢节点（straggler）</span><span class="en">Stragglers</span></h3>
+  <p class="zh">同步训练每步时间 = 最慢 rank 的时间。一个因过热降频、网卡降速或 PCIe 问题而慢 30% 的节点，会让上千张卡一起慢 30%，而且不报错。做法：持续记录每个 rank 的 step 时间和集合通信完成时间，找统计上明显偏慢的；先排除数据倾斜等软件原因，再像故障一样隔离替换。慢节点常常不是单一硬件故障，而是温度、电源、网络、数据等多种因素叠加。</p>
+  <p class="en">In synchronous training, step time = the slowest rank's time. One node 30% slower because of thermal throttling, a degraded NIC or a PCIe issue makes a thousand GPUs 30% slower, with no error at all. Fix: log every rank's step time and collective completion time, flag statistical outliers, rule out software causes like data skew, then isolate and replace it like a failure. Stragglers are often not one hardware fault but several factors combined: temperature, power, network, data.</p>
+
+  <h3><span class="zh">再往上一层：自动扩缩容</span><span class="en">One layer up: autoscaling</span></h3>
+  <p class="zh">弹性训练解决“节点数变了还能跑”，自动扩缩容解决“什么时候该变”。K8s 的 HPA 调 Pod 数、Cluster Autoscaler 调节点数；更聪明的是 <b>Kueue + KEDA</b>：按 GPU 作业队列长度提前扩容、队列空了缩到零。闭环：队列积压 → 扩容 → 新节点加入 → TorchElastic 重新组网 → 训练继续，不重启作业。</p>
+  <p class="en">Elastic training answers “can we keep running when the node count changes”; autoscaling answers “when should it change”. On K8s, HPA scales pods and Cluster Autoscaler scales nodes; smarter is <b>Kueue + KEDA</b>, which scales on GPU job-queue length ahead of time and down to zero when idle. The loop: backlog → scale up → new nodes join → TorchElastic regroups → training continues without restarting the job.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：算一算该多久存一次快照</span><span class="en">Example: how often should you checkpoint?</span></h2>
+  <p class="zh">经典的 Young 公式：保存一次 checkpoint 要 C，作业 MTBF 为 M，则最优间隔约为 √(2·C·M)。间隔太短，存盘吃掉时间；太长，每次故障丢太多。</p>
+  <p class="en">The classic Young formula: if saving one checkpoint costs C and the job MTBF is M, the best interval is about √(2·C·M). Too short and saving eats the time; too long and each failure throws away too much.</p>
+  <div class="formula">T_opt ≈ √(2·C·M)　　waste ≈ C/T + (T/2 + R)/M　　ETTR ≈ 1 − waste</div>
+  <p class="zh"><b>算一算（示意）：</b>1000 卡，单卡 M = 50,000 h → 作业 M = 50 h。异步 checkpoint 阻塞 C = 1 min，故障后重启 R = 10 min。T_opt = √(2 × 1/60 × 50) ≈ 1.29 h ≈ 77 min。浪费 ≈ 0.0167/1.29 + (0.645 + 0.167)/50 ≈ 1.3% + 1.6% ≈ <b>2.9%</b>，ETTR ≈ 97%。换成 16,384 卡：M ≈ 3 h，T_opt ≈ 19 min，浪费约 16%——这就是万卡集群必须把检测、重启、存盘都压到分钟甚至秒级的原因。</p>
+  <p class="en"><b>Do the sum (illustrative):</b> 1000 GPUs with M = 50,000 h each → job M = 50 h. An async checkpoint blocks for C = 1 min, a restart takes R = 10 min. T_opt = √(2 × 1/60 × 50) ≈ 1.29 h ≈ 77 min. Waste ≈ 0.0167/1.29 + (0.645 + 0.167)/50 ≈ 1.3% + 1.6% ≈ <b>2.9%</b>, so ETTR ≈ 97%. At 16,384 GPUs: M ≈ 3 h, T_opt ≈ 19 min and waste ≈ 16%. That is why 10K-GPU clusters push detection, restart and saving down to minutes or seconds.</p>
+  <div id="calc">
+    <label><span><span class="zh">GPU 数量 N</span><span class="en">Number of GPUs N</span></span><input id="cN" type="range" min="3" max="15" step="1" value="10"><output id="oN"></output></label>
+    <label><span><span class="zh">单卡 MTBF（小时）</span><span class="en">Per-GPU MTBF (hours)</span></span><input id="cM" type="range" min="10000" max="100000" step="5000" value="50000"><output id="oM"></output></label>
+    <label><span><span class="zh">存一次 checkpoint 阻塞（分钟）</span><span class="en">Checkpoint stall (minutes)</span></span><input id="cC" type="range" min="0.1" max="30" step="0.1" value="1"><output id="oC"></output></label>
+    <label><span><span class="zh">故障后重启耗时（分钟）</span><span class="en">Restart time (minutes)</span></span><input id="cR" type="range" min="1" max="120" step="1" value="10"><output id="oR"></output></label>
+    <div class="res">
+      <div><small><span class="zh">作业平均多久坏一次</span><span class="en">Job MTBF</span></small><b id="rM"></b></div>
+      <div><small><span class="zh">最优快照间隔</span><span class="en">Best checkpoint interval</span></small><b id="rT"></b></div>
+      <div><small><span class="zh">浪费的时间比例</span><span class="en">Time wasted</span></small><b id="rW"></b></div>
+      <div><small><span class="zh">有效训练时间 ETTR</span><span class="en">Effective time ETTR</span></small><b id="rE"></b></div>
+    </div>
+  </div>
+  <p class="zh" style="margin-top:10px">这是一阶近似模型（假设故障独立、指数分布），用来建立直觉，不能代替真实集群的故障统计。</p>
+  <p class="en" style="margin-top:10px">This is a first-order model (independent, exponentially distributed failures). Use it for intuition, not in place of real failure statistics.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>只关心 MFU，不关心 ETTR。</b>MFU 50% 但有效训练时间只有 60%，真实产出只有 30%。千卡以上要看 goodput。</li>
+    <li><b>checkpoint 只存参数。</b>优化器状态、学习率调度、RNG、dataloader 位置、分片信息都要存，否则“恢复”后训练轨迹已经变了。</li>
+    <li><b>同步保存 checkpoint。</b>大模型一次保存几分钟到几十分钟，频率一高就吃掉大量时间；应异步、分层、先写本地再上传，并用“写临时文件 + 重命名”保证原子性。</li>
+    <li><b>只防“死机”，不防“变慢”。</b>慢节点不报错，却能让整个作业变慢几十个百分点。</li>
+    <li><b>换节点后不做健康检查就上线。</b>新节点本身有问题会导致反复重启；上线前要跑 GPU burn-in 和 NCCL 自检。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Caring about MFU but not ETTR.</b> 50% MFU with 60% effective time is 30% real output. Above 1000 GPUs, measure goodput.</li>
+    <li><b>Checkpointing only weights.</b> Optimizer state, LR schedule, RNG, dataloader position and shard layout all need saving, or the “resumed” run follows a different path.</li>
+    <li><b>Saving synchronously.</b> A big model can take minutes to tens of minutes to save; frequent saves eat the schedule. Go async and tiered, write locally then upload, and make it atomic (temp file + rename).</li>
+    <li><b>Guarding against crashes, not slowness.</b> Stragglers raise no error yet can slow the whole job by tens of percent.</li>
+    <li><b>Putting a replacement node in without a health check.</b> A bad new node causes restart loops; run a GPU burn-in and an NCCL self-test first.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：设计一个支持万卡训练的容错系统，你会怎么做？</span><span class="en">Interview: design fault tolerance for a 10K-GPU training job.</span></summary><div>
+    <p class="zh">先算账：万卡作业 MTBF 约几小时，所以目标是把每次故障的停工时间压到分钟级、ETTR 做到 90%+。然后分层设计：① <b>检测</b>：DCGM/IPMI 硬件指标、NCCL watchdog、每 rank 心跳和 step 时间，慢节点用统计离群检测；② <b>定位与隔离</b>：自动把故障机打污点、驱逐；③ <b>替换</b>：维持一定比例热备节点，新节点先 burn-in；④ <b>恢复</b>：异步分片 checkpoint（本地内存/SSD + 远端存储），TorchElastic 动态组网，并行加载；⑤ <b>降级</b>：无备机时缩容继续，有机器时扩回；⑥ <b>观测</b>：记录每次故障的类型和停工账单，持续优化最大那一项。可引用 Llama 3 报告作参照：16K H100、54 天约 419 次意外中断，仍做到 90% 以上有效训练时间。</p>
+    <p class="en">Start with the math: a 10K-GPU job fails every few hours, so the goal is minutes of downtime per failure and 90%+ ETTR. Then layer it: (1) <b>detect</b>: DCGM/IPMI telemetry, NCCL watchdog, per-rank heartbeats and step times, outlier detection for stragglers; (2) <b>locate and isolate</b>: automatically taint and drain bad nodes; (3) <b>replace</b>: keep a pool of hot spares, burn them in first; (4) <b>recover</b>: async sharded checkpoints (local memory/SSD plus remote storage), TorchElastic rendezvous, parallel loading; (5) <b>degrade</b>: shrink when no spare is available, grow back later; (6) <b>observe</b>: log each incident's type and downtime bill and attack the biggest term. Meta's Llama 3 report is a good anchor: about 419 unexpected interruptions in 54 days on 16K H100s, yet above 90% effective training time.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：弹性训练和传统容错有什么区别？</span><span class="en">Interview: how is elastic training different from classic fault tolerance?</span></summary><div>
+    <p class="zh">传统容错：故障后换节点、从 checkpoint 恢复，<b>节点数不变</b>。弹性训练：<b>节点数可变</b>，作业自动适应新的 world_size（重新组网、重新分片、调整数据划分和全局 batch 或梯度累积）。它的价值不只在容错，还能按资源可用性扩缩，提高集群利用率。</p>
+    <p class="en">Classic fault tolerance replaces the node and restores the checkpoint with <b>the same node count</b>. Elastic training lets <b>the node count change</b>: the job adapts to the new world_size by regrouping, resharding and adjusting data partitioning and the global batch or gradient accumulation. Its value goes beyond fault tolerance: it can scale with resource availability and raise cluster utilization.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：如何发现并处理慢节点？</span><span class="en">Interview: how do you find and handle stragglers?</span></summary><div>
+    <p class="zh">记录每个 rank 每步的计算时间和集合通信等待时间：慢节点自己计算时间长、别人等待时间长。结合 GPU 时钟、温度、功耗、PCIe/NIC 计数器判断原因；排除数据长度不均等软件原因后，把它当故障隔离替换。也可以在 nccl-tests 或定期小基准里主动发现。</p>
+    <p class="en">Log per-rank compute time and collective wait time each step: the straggler has long compute, everyone else has long waits. Use GPU clocks, temperature, power and PCIe/NIC counters to find the cause; once software causes like uneven sequence lengths are ruled out, isolate and replace it like a failure. Periodic nccl-tests or micro-benchmarks can also catch it proactively.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">一千个分厂齐步走，坏一个就全停：装报警器（检测）、备好替补（热备）、常拍快照（checkpoint）、少一个也能开（弹性），把每次停工压到几分钟。</p>
+  <p class="en">A thousand plants in lockstep stop when one fails: install alarms (detection), keep spares (hot standby), snapshot often (checkpoints), run one short if needed (elastic), and keep each outage to minutes.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="checkpoint,training-stability,observability,cluster-env,nccl,cluster-network,expert-parallel"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/2407.21783">The Llama 3 Herd of Models</a> — Meta, 2024 (interruption statistics, effective training time)</li><li>A First Order Approximation to the Optimum Checkpoint Interval — J. W. Young, Communications of the ACM, 1974</li><li><a href="https://docs.pytorch.org/docs/stable/elastic/run.html">torchrun (Elastic Launch)</a> — PyTorch documentation</li><li><a href="https://docs.pytorch.org/docs/stable/distributed.checkpoint.html">Distributed Checkpoint (DCP)</a> — PyTorch documentation</li><li><a href="https://docs.nvidia.com/deploy/xid-errors/index.html">Xid Errors</a> — NVIDIA documentation</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const plantsG = document.getElementById('plants'), belt = document.getElementById('belt');
+  const PX = k => 24 + k * 96, PY = 34;
+  const mk = (label) => {
+    const g = S('g', { class: 'pl' }, plantsG);
+    S('path', { d: 'M0 22 L0 8 L20 0 L20 8 L40 0 L40 8 L60 0 L60 8 L78 0 L78 22 Z', fill: '#22313f', opacity: .85 }, g);
+    const body = S('rect', { class: 'body', x: 0, y: 22, width: 78, height: 56, rx: 3, fill: '#e6edf3', stroke: '#22313f', 'stroke-width': 1.5 }, g);
+    S('text', { x: 39, y: 46, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#1b2026', text: label }, g);
+    const lamp = S('circle', { class: 'lamp', cx: 39, cy: 64, r: 7, fill: '#15803d' }, g);
+    const x = S('path', { d: 'M8 26 L70 74 M70 26 L8 74', stroke: '#d93a1f', 'stroke-width': 4, class: 'fade' }, g);
+    return { g, body, lamp, x };
+  };
+  const nodes = [];
+  for (let k = 0; k < 8; k++) nodes.push(mk('Node ' + k));
+  const spare = mk('spare');
+  const spareT = S('text', { x: 839, y: 132, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: 'standby' }, plantsG);
+  const place = (n, x, y) => { n.g.style.transform = `translate(${x}px,${y}px)`; };
+  // All-Reduce belt under plants
+  const beltLine = S('rect', { x: 40, y: 124, width: 724, height: 10, rx: 5, fill: '#15803d', opacity: .8 }, belt);
+  const beltT = S('text', { x: 40, y: 152, 'text-anchor': 'start', 'font-size': 12, 'font-weight': 700, fill: 'currentColor', text: 'All-Reduce' }, belt);
+  // progress bar
+  const pg = document.getElementById('prog');
+  const PB0 = 40, PBW = 820, PBY = 178;
+  S('rect', { x: PB0, y: PBY, width: PBW, height: 22, rx: 4, fill: 'none', stroke: 'currentColor', opacity: .4 }, pg);
+  const done = S('rect', { class: 'seg', x: PB0, y: PBY, width: 0, height: 22, rx: 4, fill: '#be123c', opacity: .75 }, pg);
+  const lost = S('rect', { class: 'seg', x: PB0, y: PBY, width: 0, height: 22, fill: 'url(#hatch)' }, pg);
+  const pct = p => PB0 + PBW * p;
+  const snaps = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9];
+  const snapEls = snaps.map(p => S('line', { x1: pct(p), x2: pct(p), y1: PBY - 6, y2: PBY + 28, stroke: '#1d5fd6', 'stroke-width': 2.5 }, pg));
+  const progT = S('text', { x: PB0, y: PBY + 44, 'font-size': 12, fill: 'currentColor', text: '' }, pg);
+  // warehouse
+  const wh = document.getElementById('wh');
+  S('path', { d: 'M40 268 L150 238 L260 268 Z', fill: '#22313f' }, wh);
+  S('rect', { x: 50, y: 268, width: 200, height: 100, fill: '#e6edf3', stroke: '#22313f', 'stroke-width': 1.5 }, wh);
+  for (let r = 0; r < 2; r++) for (let c = 0; c < 4; c++) S('rect', { x: 62 + c * 46, y: 300 + r * 30, width: 38, height: 24, rx: 2, fill: '#1d5fd6', opacity: .25 + .1 * c, stroke: '#1d5fd6' }, wh);
+  const whT = S('text', { x: 150, y: 290, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#1b2026', text: '' }, wh);
+  S('text', { x: 150, y: 388, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: 'checkpoint storage' }, wh);
+  // arrows from warehouse to plants
+  const arr = document.getElementById('arr');
+  const arrows = [];
+  for (let k = 0; k < 8; k++) arrows.push(S('path', { d: `M${150 + (k - 3.5) * 10} 240 C ${150 + (k - 3.5) * 10} 200, ${PX(k) + 39} 170, ${PX(k) + 39} 114`, fill: 'none', stroke: '#1d5fd6', 'stroke-width': 2, 'marker-end': 'url(#haah)', class: 'fade', opacity: .6 }, arr));
+  // downtime bill
+  const bill = document.getElementById('bill');
+  const billT = S('text', { x: 310, y: 252, 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: '' }, bill);
+  S('rect', { x: 310, y: 266, width: 550, height: 30, fill: 'none', stroke: 'currentColor', opacity: .3 }, bill);
+  const segDef = [['detect', '检测', '#d93a1f', 70], ['replace', '换机', '#c2410c', 110], ['init + load', '组网+加载', '#1d5fd6', 150], ['lost work', '白做的部分', '#9aa6b2', 170]];
+  let sx = 310;
+  const segs = segDef.map(([en, zh, col, w]) => {
+    const r = S('rect', { class: 'seg', x: sx, y: 266, width: w, height: 30, fill: col, opacity: .85 }, bill);
+    const t = S('text', { x: sx + w / 2, y: 316, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: '' }, bill);
+    sx += w; return { r, t, en, zh, w };
+  });
+  const ettr = S('text', { x: 310, y: 356, 'font-size': 14, 'font-weight': 700, fill: '#15803d', text: '' }, bill);
+  const msg = document.getElementById('msg');
+
+  const steps = [
+    { zh: '正常生产：8 个分厂齐步走，每一步都在物流中心（All-Reduce，绿色传送带）汇总返修单；进度条每 10% 拍一张快照存进仓库。', en: 'Normal production: 8 plants march in lockstep and merge their notes at the hub (All-Reduce, green belt) every step. A snapshot goes to the warehouse every 10% of progress.' },
+    { zh: '6 号分厂突然停电（GPU Xid / ECC 错误）。其他 7 个分厂到了物流中心等不到它，全部卡住——进度条停在 66%。', en: 'Plant 6 suddenly loses power (GPU Xid / ECC error). The other 7 reach the hub, can\'t find it, and all freeze. Progress stops at 66%.' },
+    { zh: '报警：NCCL watchdog 超时、心跳丢失、硬件监控报 Xid。账单第一项是“检测时间”，检测越慢，大家空等越久。', en: 'Alarm: NCCL watchdog timeout, missing heartbeat, Xid from hardware monitoring. The first line on the bill is detection time; the slower it is, the longer everyone idles.' },
+    { zh: '隔离坏分厂（打叉），门口的备用分厂开进 6 号位。有热备就不用排队等调度器找新机器。', en: 'The bad plant is isolated (crossed out) and the standby plant drives into slot 6. With a hot spare there\'s no wait for the scheduler to find a machine.' },
+    { zh: '重新点名（Rendezvous）、重建通信组，8 个分厂一起从仓库加载最近的快照（60%）。60%→66% 这段产量作废（红色斜纹）。', en: 'Roll call (rendezvous), rebuild the communicator, and all 8 plants load the latest snapshot (60%) from the warehouse. Work from 60% to 66% is lost (red hatching).' },
+    { zh: '恢复生产，进度从 60% 接着走。这次停工 = 检测 + 换机 + 组网加载 + 白做的部分；占总时间越小，ETTR 越高。', en: 'Production resumes from 60%. This outage = detect + replace + regroup/load + lost work. The smaller its share of total time, the higher the ETTR.' },
+    { zh: '另一种情况：没有备用分厂。弹性训练（TorchElastic）让作业以 7 个分厂继续（world_size 8→7，重新分片），等新机器到了再扩回 8 个。', en: 'Another case: no spare. Elastic training (TorchElastic) continues with 7 plants (world_size 8→7, resharded) and grows back to 8 when a machine arrives.' },
+    { zh: '隐形病人：3 号分厂没坏，只是慢了 30%（过热降频、网卡降速）。同步训练按最慢的走，所有人每步都在等它。比较各 rank 的 step 时间揪出它，像故障一样隔离替换。', en: 'The hidden patient: plant 3 isn\'t broken, just 30% slower (thermal throttling, degraded NIC). Synchronous training runs at the slowest pace, so everyone waits every step. Compare per-rank step times, find it, and isolate it like a failure.' }
+  ];
+  const render = i => {
+    const en = FA.lang() === 'en';
+    whT.textContent = en ? 'Snapshots' : '快照仓库';
+    billT.textContent = i === 6 ? (en ? 'Elastic training' : '弹性训练') : i === 7 ? (en ? 'Straggler' : '慢节点') : (en ? 'Downtime bill for this failure' : '这次故障的停工账单');
+    // plants
+    nodes.forEach((n, k) => {
+      place(n, PX(k), PY);
+      n.g.style.opacity = 1; n.x.classList.add('hide');
+      n.body.setAttribute('fill', '#e6edf3'); n.lamp.setAttribute('fill', '#15803d');
+    });
+    place(spare, 800, PY); spare.g.style.opacity = 1; spare.x.classList.add('hide');
+    spare.body.setAttribute('fill', '#fff8d6'); spare.lamp.setAttribute('fill', '#9aa6b2');
+    spareT.classList.toggle('hide', !(i <= 2));
+    const bad = nodes[6];
+    if (i >= 1 && i <= 2) {
+      bad.body.setAttribute('fill', '#f6c9c1'); bad.lamp.setAttribute('fill', '#d93a1f');
+      nodes.forEach((n, k) => { if (k !== 6) n.lamp.setAttribute('fill', '#ffc400'); });
+    }
+    if (i >= 3) {
+      bad.x.classList.remove('hide'); bad.body.setAttribute('fill', '#f6c9c1'); bad.lamp.setAttribute('fill', '#d93a1f');
+      bad.g.style.opacity = (i === 3) ? .55 : 0;
+      place(bad, PX(6), PY + (i === 3 ? 0 : -10));
+      if (i === 6) { spare.g.style.opacity = 0; place(spare, 800, PY); }
+      else { place(spare, PX(6), PY); spare.body.setAttribute('fill', '#e6edf3'); spare.lamp.setAttribute('fill', i === 3 ? '#ffc400' : '#15803d'); }
+      if (i === 3 || i === 4) nodes.forEach((n, k) => { if (k !== 6) n.lamp.setAttribute('fill', '#ffc400'); });
+    }
+    if (i === 6) { nodes.forEach((n, k) => { if (k > 6) place(n, PX(k), PY); }); }
+    if (i === 7) {
+      nodes[3].body.setAttribute('fill', '#fde7c7'); nodes[3].lamp.setAttribute('fill', '#c2410c');
+      nodes.forEach((n, k) => { if (k !== 3) n.lamp.setAttribute('fill', '#ffc400'); });
+      spare.lamp.setAttribute('fill', '#ffc400');
+    }
+    // belt
+    const stalled = i >= 1 && i <= 4;
+    beltLine.setAttribute('fill', stalled ? '#9aa6b2' : (i === 7 ? '#c2410c' : '#15803d'));
+    beltT.textContent = stalled ? (en ? 'All-Reduce: waiting…' : 'All-Reduce：等待中…') : (i === 6 ? 'All-Reduce (7 ranks)' : 'All-Reduce');
+    msg.textContent = ['', 'Xid 79: GPU has fallen off the bus', 'NCCL watchdog timeout · heartbeat lost', '', 'rendezvous · load ckpt @ 60%', '', 'world_size 8 → 7', en ? 'step time = slowest rank' : '每步时间 = 最慢的那个 rank'][i];
+    msg.setAttribute('y', 156);
+    // progress
+    const p = [0.62, 0.66, 0.66, 0.66, 0.60, 0.80, 0.74, 0.84][i];
+    done.setAttribute('width', PBW * p);
+    if (i === 4 || i === 5) { lost.setAttribute('x', pct(0.60)); lost.setAttribute('width', PBW * 0.06); lost.setAttribute('y', i === 5 ? PBY + 24 : PBY); lost.setAttribute('height', i === 5 ? 8 : 22); }
+    else lost.setAttribute('width', 0);
+    snapEls.forEach((l, k) => l.setAttribute('opacity', snaps[k] <= p + 0.001 || (i >= 1 && i <= 4 && snaps[k] <= 0.6) ? 1 : .2));
+    progT.textContent = (en ? 'training progress ' : '训练进度 ') + Math.round(p * 100) + '%' + (i === 4 ? (en ? '  (rolled back from 66%)' : '（从 66% 回退）') : '');
+    arrows.forEach(a => a.classList.toggle('hide', i !== 4));
+    // bill
+    const shown = [0, 0, 1, 2, 4, 4, 0, 0][i];
+    segs.forEach((s, k) => {
+      s.r.setAttribute('opacity', k < shown ? .85 : 0);
+      s.t.textContent = k < shown ? (en ? s.en : s.zh) : '';
+    });
+    ettr.textContent = i === 5 ? (en ? 'ETTR = useful time / wall time; shrink every segment' : 'ETTR = 有效训练时间 / 总时间：每一段都要压缩') : (i === 6 ? (en ? 'no spare: shrink and continue, grow back later' : '无备机：缩容继续，之后扩回') : (i === 7 ? (en ? 'no error, but the whole job is ~30% slower' : '不报错，但整个作业慢了约 30%') : ''));
+    ettr.setAttribute('fill', i === 7 ? '#c2410c' : '#15803d');
+  };
+  FA.player('#a1', { steps, render, interval: 3200 });
+
+  // checkpoint interval calculator
+  const $ = id => document.getElementById(id);
+  const calc = () => {
+    const N = Math.pow(2, +$('cN').value), M = +$('cM').value, C = +$('cC').value / 60, R = +$('cR').value / 60;
+    const Mj = M / N, T = Math.sqrt(2 * C * Mj);
+    const waste = Math.min(1, C / T + (T / 2 + R) / Mj);
+    const fmtH = h => h >= 48 ? (h / 24).toFixed(1) + ' d' : h >= 1 ? h.toFixed(1) + ' h' : (h * 60).toFixed(0) + ' min';
+    $('oN').textContent = N.toLocaleString(); $('oM').textContent = M.toLocaleString() + ' h';
+    $('oC').textContent = (+$('cC').value).toFixed(1) + ' min'; $('oR').textContent = $('cR').value + ' min';
+    $('rM').textContent = fmtH(Mj); $('rT').textContent = fmtH(T);
+    $('rW').textContent = (waste * 100).toFixed(1) + '%'; $('rE').textContent = ((1 - waste) * 100).toFixed(1) + '%';
+  };
+  ['cN', 'cM', 'cC', 'cR'].forEach(id => $(id).addEventListener('input', calc));
+  calc();
+}
+</script>
+</body>
+</html>

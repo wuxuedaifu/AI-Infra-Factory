@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>torch.compile · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .fade,#a2 .fade{transition:opacity .5s}
+#a1 .eng{transform-origin:0 0;transition:transform 1s cubic-bezier(.4,.1,.2,1)}
+#a1 .nd{transition:fill .5s,stroke .5s}
+#a1 .hide,#a2 .hide{opacity:0}
+#a2 .seg{transition:opacity .5s}
+
+</style>
+</head>
+<body data-topic="torch-compile">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">工长每天照着一本手写工艺（Python 代码）逐步下单。厂里请来一位<b>工艺工程师</b>。他不改工艺本身，而是站在工长背后，<b>把他的每个动作记成一张流程图</b>（TorchDynamo 读字节码 → FX Graph）。流程图封面上写着使用条件：“只适用于 fp16 料、宽度 1024、训练模式”——这就是 <b>Guard</b>。下次开工先核对条件，符合就直接用这张图，不符合就重新画一张（Recompile）。</p>
+    <p class="zh">训练时还有返修：找茬之后要按原路倒着改。<b>AOTAutograd</b> 提前把“试做”和“返修”两张流程图一起画好，于是返修也能被优化。接着<b>产线规划师 TorchInductor</b> 上场：把相邻的小工位（加偏置、GELU、乘、加残差）<b>合并成一个工位</b>，半成品不再来回进大仓库（融合）；再给合并后的工位写好数控程序（Triton kernel）。大冲压（矩阵乘）仍交给专业冲压厂 cuBLAS。</p>
+    <p class="zh">代价是<b>修路要时间</b>：第一次编译可能几十秒。如果工长中途要“打电话问结果再决定下一步”（<code>.item()</code>、依赖张量值的 <code>if</code>、<code>print</code>），工程师画不下去，只能<b>把流程图断开</b>（Graph Break）：这段让工长手工做，后面再起一张新图。图被切碎，能合并的工位就少了。</p>
+    <p class="en">The foreman works from a handwritten recipe (Python code), placing orders step by step. The plant hires a <b>process engineer</b>. He doesn't change the recipe; he stands behind the foreman and <b>records every move as a flowchart</b> (TorchDynamo reads bytecode → FX Graph). On the cover he writes when it is valid: “fp16 material, width 1024, training mode only”. Those are <b>guards</b>. Next time he checks the conditions first: if they hold he reuses the chart, if not he draws a new one (a recompile).</p>
+    <p class="en">Training also has rework: after the inspection you walk the path backwards to fix things. <b>AOTAutograd</b> draws the “trial run” and the “rework” charts together ahead of time, so the backward pass can be optimised too. Then the <b>line planner TorchInductor</b> steps in: it <b>merges neighbouring small stations</b> (add bias, GELU, multiply, add residual) into one, so work-in-progress no longer goes back to the warehouse (fusion), and writes the CNC program for the merged station (a Triton kernel). The big stamping job (the matmul) still goes to the specialist press shop, cuBLAS.</p>
+    <p class="en">The cost is <b>building the road</b>: the first compile can take tens of seconds. And if the foreman needs to “phone for a result before deciding” (<code>.item()</code>, an <code>if</code> on a tensor value, <code>print</code>), the engineer can't keep drawing. He <b>breaks the chart</b> (a graph break): the foreman does that bit by hand, and a new chart starts after it. A chopped-up chart leaves fewer stations to merge.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>torch.compile</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">工艺工程师记录动作</span><span class="en">Engineer recording moves</span></td><td>TorchDynamo (Python frame / bytecode)</td><td><span class="zh">不需要改写模型代码</span><span class="en">No need to rewrite model code</span></td></tr>
+      <tr><td><span class="zh">流程图</span><span class="en">The flowchart</span></td><td>FX Graph</td><td><span class="zh">节点 = 算子，边 = 数据依赖</span><span class="en">Nodes = ops, edges = data dependencies</span></td></tr>
+      <tr><td><span class="zh">封面上的适用条件</span><span class="en">Validity conditions on the cover</span></td><td>Guards (dtype, shape, device, mode, globals)</td><td><span class="zh">正确性契约，不是多余检查</span><span class="en">A correctness contract, not overhead</span></td></tr>
+      <tr><td><span class="zh">条件不符，重画一张</span><span class="en">Conditions fail: draw a new chart</span></td><td>Recompile</td><td><span class="zh">无界增长 = 编译风暴</span><span class="en">Unbounded growth = compile storm</span></td></tr>
+      <tr><td><span class="zh">流程图画不下去，断开</span><span class="en">Chart can't continue: it breaks</span></td><td>Graph Break</td><td><span class="zh">程序仍正确，但融合机会变少</span><span class="en">Still correct, but fewer fusion chances</span></td></tr>
+      <tr><td><span class="zh">提前画好返修图</span><span class="en">Rework chart drawn ahead</span></td><td>AOTAutograd (forward + backward graphs)</td><td><span class="zh">训练的反向也能被编译</span><span class="en">The backward pass gets compiled too</span></td></tr>
+      <tr><td><span class="zh">产线规划师合并工位</span><span class="en">Line planner merging stations</span></td><td>TorchInductor fusion + scheduling</td><td><span class="zh">中间张量不回 HBM，kernel 数变少</span><span class="en">Intermediates skip HBM; fewer kernels</span></td></tr>
+      <tr><td><span class="zh">数控程序 / 专业冲压厂</span><span class="en">CNC program / specialist press shop</span></td><td>Triton kernels / cuBLAS (extern)</td><td><span class="zh">GEMM 通常仍走库，收益在前后融合</span><span class="en">GEMMs usually stay in libraries; wins come from fusing around them</span></td></tr>
+      <tr><td><span class="zh">修路成本</span><span class="en">Cost of building the road</span></td><td>Compile / autotune time T_c</td><td><span class="zh">调用次数够多才能回本</span><span class="en">Only pays off after enough calls</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 1：工艺工程师重排流程</span><span class="en">Animation 1: the process engineer re-plans the line</span></h2>
+  <p class="zh">一个 MLP 块的前向：矩阵乘 → 加偏置 → GELU → 乘 0.5 → 加残差。看它怎样一路变成 2 个 kernel。</p>
+  <p class="en">An MLP block forward pass: matmul → add bias → GELU → multiply by 0.5 → add residual. Watch it turn into 2 kernels.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 450" role="img" aria-label="torch.compile pipeline animation">
+      <g id="cols"></g>
+      <g id="code"></g>
+      <g id="fx"></g>
+      <g id="bwd"></g>
+      <g id="kern"></g>
+      <g id="bottom"></g>
+      <g class="eng" id="eng"><circle cx="0" cy="0" r="13" fill="#4338ca"/><path d="M-13 -3 a13 11 0 0 1 26 0 z" fill="#ffc400"/><rect x="-10" y="14" width="20" height="14" rx="5" fill="#4338ca"/></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><code>torch.compile</code> 不是“打开就必然加速”的开关，而是一套<b>把 Python/PyTorch 程序捕获成计算图、跨算子优化并生成目标代码</b>的编译系统。核心交易：<b>用一次编译换很多次更便宜的执行</b>——像把天天走的土路修成高速公路。</p>
+  <p class="en"><code>torch.compile</code> is not a switch that always makes things faster. It is a compiler stack that <b>captures a Python/PyTorch program as a graph, optimises across ops and generates target code</b>. The core trade: <b>pay for one compile, then run many cheaper times</b>, like paving a dirt road you drive every day.</p>
+  <div class="formula">Python → TorchDynamo (FX Graph + Guards) → AOTAutograd (fwd/bwd)</div>
+  <div class="formula">→ TorchInductor (fusion, scheduling) → Triton (GPU) / C++ (CPU)</div>
+  <h3><span class="zh">四层分工</span><span class="en">Four layers</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">层</span><span class="en">Layer</span></th><th><span class="zh">做什么</span><span class="en">What it does</span></th><th><span class="zh">要注意</span><span class="en">Watch out for</span></th></tr></thead>
+    <tbody>
+      <tr><td>TorchDynamo</td><td><span class="zh">在 Python frame 层观察字节码，把能安全表示的张量运算捕获为 FX Graph，并生成 Guard</span><span class="en">Hooks Python frames, captures safe tensor ops from bytecode into an FX Graph, and emits guards</span></td><td><span class="zh">不支持的代码 → Graph Break</span><span class="en">Unsupported code → graph break</span></td></tr>
+      <tr><td>FX Graph</td><td><span class="zh">节点与边的中间表示，给后端更大的优化视野</span><span class="en">Node-and-edge IR that gives the backend a wider view</span></td><td><span class="zh">删冗余、排生命周期、融合</span><span class="en">Dead-code removal, lifetime planning, fusion</span></td></tr>
+      <tr><td>AOTAutograd</td><td><span class="zh">通过函数化等变换提前得到前向图和反向图，跨越 Autograd 边界优化</span><span class="en">Functionalises and traces ahead of time to get forward and backward graphs, optimising across the autograd boundary</span></td><td><span class="zh">要处理 mutation、alias、保存给反向的中间值</span><span class="en">Must handle mutation, aliasing, and tensors saved for backward</span></td></tr>
+      <tr><td>TorchInductor</td><td><span class="zh">默认后端：融合 pointwise/reduction、减少中间张量写回、选布局/tile、生成 Triton 或 C++</span><span class="en">Default backend: fuses pointwise/reductions, cuts intermediate writes, picks layouts/tiles, emits Triton or C++</span></td><td><span class="zh">GEMM 默认仍由 cuBLAS 执行，收益主要来自融合周围的 pointwise；<code>max-autotune</code> 还会尝试带融合 epilogue 的 Triton GEMM 模板</span><span class="en">GEMMs run in cuBLAS by default; the gain mostly comes from fusing the surrounding pointwise ops. <code>max-autotune</code> also tries Triton GEMM templates with fused epilogues</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">Graph Break、Guard、Recompile 不是一回事</span><span class="en">Graph break, guard and recompile are different things</span></h3>
+  <ul class="zh">
+    <li><b>Graph Break</b>：<i>一次调用之内</i>某段无法捕获，切回 Python 执行，之后再起新图。常见原因：数据依赖控制流（<code>if tensor.sum() &gt; 0</code>）、<code>.item()</code>、日志/文件/网络、第三方 C 扩展、不支持的语义、复杂的对象/全局状态修改。</li>
+    <li><b>Guard</b>：编译结果的使用前提（dtype、device、rank、部分 shape、Python 常量、<code>training</code> 状态、autocast 等）。目标不是删 Guard，而是避免没有业务价值的输入变化。</li>
+    <li><b>Recompile</b>：<i>下一次调用</i> Guard 失败、缓存未命中。偶尔一次正常；序列长度每次都不同又没开合适的动态 shape，就会编译风暴、尾延迟尖峰。单个 frame 的重编译缓存有上限。</li>
+    <li><b><code>dynamic</code></b>：<code>None</code>（默认）先静态编译，发现 shape 变化再尝试泛化；<code>True</code> 更早生成通用尺寸代码；<code>False</code> 偏向每组 shape 特化。生产常用“有限 Bucket + Bucket 内动态”，例如序列长度 128/256/512/1024 四档。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Graph break</b>: <i>within one call</i>, a section can't be captured, so it runs in Python and a new graph starts afterwards. Typical causes: data-dependent control flow (<code>if tensor.sum() &gt; 0</code>), <code>.item()</code>, logging/files/network, third-party C extensions, unsupported semantics, complex mutation of objects or globals.</li>
+    <li><b>Guard</b>: the preconditions for reusing compiled code (dtype, device, rank, some shapes, Python constants, <code>training</code> flag, autocast state…). The goal isn't to remove guards but to avoid input changes that have no business value.</li>
+    <li><b>Recompile</b>: on a <i>later call</i> a guard fails and the cache misses. Once in a while is fine; if sequence length differs every call without suitable dynamic shapes, you get a compile storm and tail-latency spikes. Each frame's recompile cache is capped.</li>
+    <li><b><code>dynamic</code></b>: <code>None</code> (default) compiles static first and generalises when shapes change; <code>True</code> emits size-generic code earlier; <code>False</code> specialises per shape. In production, “a few buckets + dynamic inside a bucket” is common, e.g. sequence lengths 128/256/512/1024.</li>
+  </ul>
+  <h3><span class="zh">三种模式</span><span class="en">Three modes</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th>mode</th><th><span class="zh">目标</span><span class="en">Goal</span></th><th><span class="zh">代价</span><span class="en">Cost</span></th><th><span class="zh">适合</span><span class="en">Good for</span></th></tr></thead>
+    <tbody>
+      <tr><td><code>default</code></td><td><span class="zh">编译成本与稳态性能平衡</span><span class="en">Balance compile cost and steady state</span></td><td><span class="zh">不保证最低延迟</span><span class="en">No lowest-latency guarantee</span></td><td><span class="zh">首次基线</span><span class="en">The first baseline</span></td></tr>
+      <tr><td><code>reduce-overhead</code></td><td><span class="zh">降低 Python/launch 开销，可能用到 CUDA Graph</span><span class="en">Cut Python/launch overhead, may use CUDA Graphs</span></td><td><span class="zh">可能多占显存；输入/控制流受限</span><span class="en">May use more memory; limits on inputs/control flow</span></td><td><span class="zh">小 batch、launch-bound 推理</span><span class="en">Small-batch, launch-bound inference</span></td></tr>
+      <tr><td><code>max-autotune</code></td><td><span class="zh">搜索更优 kernel/配置</span><span class="en">Search for better kernels/configs</span></td><td><span class="zh">首次编译显著变慢</span><span class="en">Much slower first compile</span></td><td><span class="zh">长生命周期、重复 shape</span><span class="en">Long-lived jobs, repeated shapes</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">三个性能模型</span><span class="en">Three performance models</span></h3>
+  <div class="formula">N* = T_c / (T_e − T_s)　<span class="zh">（盈亏平衡调用次数）</span><span class="en">(break-even number of calls)</span></div>
+  <div class="formula"><span class="zh">两个访存算子：读x→写t→读t→写y = 4S　融合后：读x→写y = 2S</span><span class="en">Two memory-bound ops: read x→write t→read t→write y = 4S; fused: read x→write y = 2S</span></div>
+  <div class="formula">S = 1 / ((1 − p) + p / s)　<span class="zh">（数据/通信占 60% 时，融合只能优化剩下 40%）</span><span class="en">(if data + comm are 60%, fusion can only touch the other 40%)</span></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 2：Graph Break 是怎么切碎图的</span><span class="en">Animation 2: how graph breaks chop the graph</span></h2>
+  <div class="anim" id="a2"><div class="stage">
+    <svg viewBox="0 0 900 330" role="img" aria-label="graph break animation">
+      <g id="g2"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：修路值不值</span><span class="en">Example: is the road worth building?</span></h2>
+  <p class="zh">示意数字：编译耗时 T_c = 30 s，eager 每次 T_e = 8 ms，编译后 T_s = 5 ms。</p>
+  <p class="en">Illustrative numbers: compile cost T_c = 30 s, eager T_e = 8 ms per call, compiled T_s = 5 ms.</p>
+  <div class="formula">N* = 30,000 ms / (8 − 5) ms = 10,000 <span class="zh">次</span><span class="en">calls</span></div>
+  <p class="zh">若实例只处理 300 次请求就被回收：eager 总共 300 × 8 ms = 2.4 s，编译版 30 + 300 × 5 ms = 31.5 s，<b>稳态快 37.5% 仍然亏</b>。若输入 shape 不受控、实际生成了 4 个编译版本，T_c 变成 120 s，盈亏点变成 <b>40,000 次</b>——这就是无界动态 shape 会吞掉稳态收益的原因。</p>
+  <p class="en">If an instance serves only 300 requests before it's recycled: eager totals 300 × 8 ms = 2.4 s, compiled totals 30 + 300 × 5 ms = 31.5 s. <b>37.5% faster at steady state and still a loss.</b> If uncontrolled shapes produce 4 compiled variants, T_c becomes 120 s and break-even moves to <b>40,000 calls</b>. That's how unbounded dynamic shapes eat the steady-state gain.</p>
+  <pre><code>model = Model(width=1024, depth=4).cuda().eval()
+model.compile(mode="default", fullgraph=False, dynamic=None)   # or torch.compile(model)
+
+with torch.inference_mode():
+    out = model(x)          # 1st call: capture + codegen + compile (slow, time it separately)
+    for _ in range(10):     # warm up, then measure steady state with sync
+        model(x)
+
+# Diagnose: which lines break the graph, which guards fail, how many recompiles
+# TORCH_LOGS="graph_breaks,recompiles,guards,dynamic" python train.py
+# TORCH_LOGS="output_code" python train.py      # see generated Triton
+# fullgraph=True turns any graph break into an error (good for tests)</code></pre>
+  <p class="zh">像 <code>torch.clamp(h * 0.5 + 1.0, 0, 6) * h</code> 这样一串 pointwise，eager 下是 4 个 kernel（mul、add、clamp、mul），Inductor 通常把它们合成 1 个 Triton kernel，紧跟在 cuBLAS 矩阵乘之后执行。用 <code>TORCH_LOGS="output_code"</code> 可以亲眼看到生成的 kernel。</p>
+  <p class="en">A pointwise chain like <code>torch.clamp(h * 0.5 + 1.0, 0, 6) * h</code> is 4 kernels in eager (mul, add, clamp, mul). Inductor usually merges them into one Triton kernel that runs right after the cuBLAS matmul. <code>TORCH_LOGS="output_code"</code> lets you see the generated kernel.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>把首次编译算进稳态平均。</b>冷启动和稳态必须分开报告，否则既看不准长服务，也看不准短任务。</li>
+    <li><b>把 Graph Break 当成报错。</b><code>fullgraph=False</code> 时程序照样跑对，只是图被切碎、融合变少；要靠日志定位，再局部重写。</li>
+    <li><b>直接上 <code>max-autotune</code>。</b>先用 <code>default</code> 建基线，再逐项升级；模式名不等于固定的优化集合。</li>
+    <li><b>整个服务函数一起编译。</b>Tokenizer、I/O、日志放在编译区外；只编译纯计算 Module，或只编译重复的 Transformer Block（Regional Compilation）。</li>
+    <li><b>遇到问题就全局关编译。</b>用最小复现 + <code>torch.compiler.disable</code> 局部禁用难编译区域，保留其余收益。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Folding the first compile into the steady-state average.</b> Report cold start and steady state separately, or you can't reason about either long services or short jobs.</li>
+    <li><b>Treating a graph break as an error.</b> With <code>fullgraph=False</code> the program still runs correctly; the graph is just chopped and fuses less. Find it in the logs and rewrite locally.</li>
+    <li><b>Jumping straight to <code>max-autotune</code>.</b> Baseline with <code>default</code>, then upgrade one knob at a time. A mode name is not a fixed set of optimisations.</li>
+    <li><b>Compiling the whole service function.</b> Keep tokenizers, I/O and logging outside. Compile the pure compute module, or just the repeated Transformer block (regional compilation).</li>
+    <li><b>Turning compile off globally at the first problem.</b> Make a minimal repro and use <code>torch.compiler.disable</code> on the hard region to keep the rest of the gain.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：Graph Break 和 Recompile 有什么区别？</span><span class="en">Interview: graph break vs recompile?</span></summary><div>
+    <p class="zh">Graph Break 是一次调用中某段无法继续捕获而切回 Python；Recompile 是下一次调用 Guard 不满足，需要为新条件生成另一个编译版本。两者都伤性能，但诊断路径不同：前者看 <code>graph_breaks</code> 日志改代码，后者看 <code>recompiles,guards</code> 日志稳定输入或用 Bucket。</p>
+    <p class="en">A graph break is part of one call that can't be captured and falls back to Python. A recompile is a later call whose guards fail, so a new compiled version is built. Both hurt, but you diagnose them differently: <code>graph_breaks</code> logs and code changes for the first, <code>recompiles,guards</code> logs plus stable inputs or buckets for the second.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：怎么证明收益来自融合？</span><span class="en">Interview: how do you prove the speed-up comes from fusion?</span></summary><div>
+    <p class="zh">对比 eager 与 compiled 稳态的时间线：kernel 数量、中间张量/显存流量、CPU launch 空洞。只看端到端 speedup 不能证明因果。</p>
+    <p class="en">Compare eager and compiled steady-state timelines: kernel count, intermediate tensor and memory traffic, CPU launch gaps. An end-to-end speed-up alone doesn't prove the cause.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：<code>dynamic=True</code> 一定更好吗？</span><span class="en">Interview: is <code>dynamic=True</code> always better?</span></summary><div>
+    <p class="zh">不是。它减少 shape 变化导致的重编译，但会削弱静态特化、常量折叠和 autotune 的选择空间。要用版本数、冷启动、稳态和 P99 一起判断。</p>
+    <p class="en">No. It reduces recompiles from shape changes but weakens static specialisation, constant folding and autotuning choices. Judge it on variant count, cold start, steady state and P99 together.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">torch.compile 是请工艺工程师：Dynamo 记流程图并写上适用条件（Guard），Inductor 合并工位写成 Triton 程序；修路要钱，调用够多、图别被打断才回本。</p>
+  <p class="en">torch.compile hires a process engineer: Dynamo records the flowchart with its validity conditions (guards), Inductor merges stations into Triton programs. Paving costs money; it pays back only with enough calls and an unbroken chart.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="eager-overhead,kernel-fusion,triton,cuda-graph,runtime-ideas"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li>PyTorch 2: Faster Machine Learning Through Dynamic Python Bytecode Transformation and Graph Compilation — Ansel et al., ASPLOS 2024</li><li><a href="https://docs.pytorch.org/docs/stable/generated/torch.compile.html">torch.compile API reference</a> — PyTorch</li><li><a href="https://docs.pytorch.org/docs/stable/torch.compiler.html">torch.compiler documentation (Dynamo, Inductor, troubleshooting)</a> — PyTorch</li><li><a href="https://triton-lang.org/">Triton language documentation</a> — OpenAI / Triton project</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const C = '#4338ca';
+  const $ = id => document.getElementById(id);
+  const cols = $('cols'), code = $('code'), fx = $('fx'), bwd = $('bwd'), kern = $('kern'), bottom = $('bottom'), eng = $('eng');
+  const colX = [14, 232, 458, 650];
+  const heads = ['Python', 'Dynamo → FX Graph', 'AOTAutograd', 'Inductor → kernels'];
+  const headEls = heads.map((h, k) => S('text', { x: colX[k], y: 68, 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: h }, cols));
+  // code card
+  S('rect', { x: 14, y: 80, width: 196, height: 176, rx: 6, fill: '#22313f' }, code);
+  const lines = ['def block(x, r):', '  h = x @ W', '  h = h + b', '  h = gelu(h)', '  return h*0.5 + r'];
+  const codeEls = lines.map((l, k) => S('text', { x: 24, y: 106 + k * 30, 'font-size': 13, style: 'font-family:var(--mono);white-space:pre', fill: '#e9edf1', text: l }, code));
+  // fx nodes
+  const names = ['mm', 'add', 'gelu', 'mul', 'add'];
+  const fxN = names.map((n, k) => {
+    const g = S('g', { class: 'fade' }, fx);
+    const r = S('rect', { class: 'nd', x: 262, y: 82 + k * 36, width: 120, height: 26, rx: 13, fill: '#fff', stroke: C, 'stroke-width': 2 }, g);
+    S('text', { x: 322, y: 100 + k * 36, 'text-anchor': 'middle', 'font-size': 13, fill: '#1b2026', text: n }, g);
+    if (k < 4) S('path', { d: `M322 ${108 + k * 36} v10`, stroke: C, 'stroke-width': 2 }, g);
+    return { g, r };
+  });
+  const fuseBox = S('rect', { class: 'fade', x: 252, y: 112, width: 140, height: 144, rx: 10, fill: 'none', stroke: '#ffc400', 'stroke-width': 3, 'stroke-dasharray': '7 5' }, fx);
+  const fuseLbl = S('text', { class: 'fade', x: 398, y: 190, 'font-size': 12, 'font-weight': 700, fill: '#c28f00', text: 'fuse' }, fx);
+  // bwd nodes (reverse)
+  const bn = ['add′', 'mul′', 'gelu′', 'add′', 'mm′ ×2'];
+  const bwdN = bn.map((n, k) => {
+    const g = S('g', { class: 'fade' }, bwd);
+    S('rect', { x: 476, y: 82 + k * 36, width: 120, height: 26, rx: 13, fill: '#9aa6b2', 'fill-opacity': .25, stroke: '#9aa6b2', 'stroke-width': 2, 'stroke-dasharray': '4 3' }, g);
+    S('text', { x: 536, y: 100 + k * 36, 'text-anchor': 'middle', 'font-size': 13, fill: 'currentColor', text: n }, g);
+    return g;
+  });
+  const fwdTag = S('text', { class: 'fade', x: 476, y: 276, 'font-size': 12, fill: '#9aa6b2', text: 'saved for backward: x, gelu input' }, bwd);
+  // kernels
+  const kcards = [['extern: cuBLAS mm', '#22313f', '#fff'], ['triton_poi_fused_add_gelu_mul_add_0', '#ffc400', '#1b2026'], ['bwd: 2× cuBLAS mm + 1 fused Triton', '#9aa6b2', '#1b2026']];
+  const kEls = kcards.map(([t, f, tc], k) => {
+    const g = S('g', { class: 'fade' }, kern);
+    S('rect', { x: 650, y: 86 + k * 62, width: 238, height: 44, rx: 6, fill: f }, g);
+    S('text', { x: 658, y: 113 + k * 62, 'font-size': k === 1 ? 9.5 : 11, style: 'font-family:var(--mono);white-space:pre', fill: tc, text: t }, g);
+    return g;
+  });
+  // arrows between columns
+  [[212, 250], [392, 466], [604, 642]].forEach(([a, b]) => S('path', { d: `M${a} 160 H${b}`, stroke: '#9aa6b2', 'stroke-width': 2, 'marker-end': '' }, cols));
+  // bottom panel
+  S('rect', { x: 14, y: 300, width: 874, height: 136, rx: 10, fill: '#9aa6b2', opacity: .1 }, bottom);
+  const guard = S('g', { class: 'fade' }, bottom);
+  S('rect', { x: 28, y: 314, width: 360, height: 54, rx: 6, fill: '#fff8d6', stroke: '#c28f00' }, guard);
+  S('text', { x: 40, y: 336, 'font-size': 13, 'font-weight': 700, fill: '#1b2026', text: 'GUARDS' }, guard);
+  S('text', { x: 40, y: 356, 'font-size': 12, style: 'font-family:var(--mono);white-space:pre', fill: '#1b2026', text: 'x: cuda, fp16, [64, 1024]; training=True' }, guard);
+  const b1 = S('text', { x: 410, y: 338, 'font-size': 15, 'font-weight': 700, fill: 'currentColor' }, bottom);
+  const b2 = S('text', { x: 410, y: 364, 'font-size': 14, fill: 'currentColor' }, bottom);
+  const c1 = S('text', { x: 40, y: 398, 'font-size': 14, style: 'font-family:var(--mono);white-space:pre', fill: '#15803d' }, bottom);
+  const c2 = S('text', { x: 40, y: 424, 'font-size': 14, style: 'font-family:var(--mono);white-space:pre', fill: '#d93a1f' }, bottom);
+  const steps = [
+    { zh: '工长手里是普通 Python：一个 MLP 块，eager 下前向要发 5 张单（mm、add、gelu、mul、add），每个中间结果都写回 HBM。', en: 'The foreman holds plain Python: an MLP block. In eager mode the forward pass sends 5 orders (mm, add, gelu, mul, add), and every intermediate goes back to HBM.' },
+    { zh: 'TorchDynamo（工艺工程师）在 Python frame 层读字节码，把张量运算记成 FX Graph：节点是算子，边是数据依赖。', en: 'TorchDynamo (the process engineer) reads bytecode at the Python frame level and records the tensor ops as an FX Graph: nodes are ops, edges are data dependencies.' },
+    { zh: '流程图封面写上适用条件（Guard）：设备、dtype、shape、训练模式……只有条件成立，下次才能直接复用这张图。', en: 'Validity conditions go on the cover (guards): device, dtype, shape, training mode… The chart can be reused next time only while they hold.' },
+    { zh: 'AOTAutograd 提前画好“返修图”（反向图），并决定哪些半成品要留给反向用。训练的反向也进入编译范围。', en: 'AOTAutograd draws the “rework chart” (the backward graph) ahead of time and decides which intermediates to save for it. The backward pass is now compiled too.' },
+    { zh: 'TorchInductor（产线规划师）把 add → gelu → mul → add 这 4 个相邻的访存型工位合并成一个；mm 仍交给 cuBLAS。中间结果留在寄存器里，不再进出大仓库。', en: 'TorchInductor (the line planner) merges the 4 neighbouring memory-bound stations add → gelu → mul → add into one; mm stays with cuBLAS. Intermediates stay in registers instead of going through the warehouse.' },
+    { zh: '代码生成：前向从 5 个 kernel 变成 2 个（1 个 cuBLAS + 1 个 Triton）。中间结果不再往返 HBM：4 个 pointwise 原本有 2+2+2+3 = 9 次整张量读写（偏置 b 很小不计），融合后只有 3 次（读 h、读 r、写 y），launch 也少了。第一次调用要为这些付出编译时间。', en: 'Codegen: the forward goes from 5 kernels to 2 (one cuBLAS, one Triton). Intermediates no longer round-trip through HBM: the 4 pointwise ops did 2+2+2+3 = 9 full-tensor reads/writes (ignoring the small bias b), the fused kernel only 3 (read h, read r, write y), with fewer launches too. The first call pays the compile time for all this.' },
+    { zh: '之后每次调用先查 Guard：同样的 fp16 [64,1024] → 命中缓存，直接跑；换成 fp32 或新 shape → Guard 失败，重新编译一个版本。版本无界增长就是编译风暴。', en: 'Every later call checks guards first: same fp16 [64,1024] → cache hit, run at once. fp32 or a new shape → guard fails and a new version is compiled. Unbounded versions = a compile storm.' }
+  ];
+  const engPos = [[110, 22], [322, 22], [536, 22], [770, 22], [322, 22], [770, 22], [210, 280]];
+  function render(i) {
+    const en = FA.lang() === 'en';
+    eng.style.transform = `translate(${engPos[i][0]}px,${engPos[i][1]}px)`;
+    headEls.forEach((h, k) => h.setAttribute('fill', [0, 1, 1, 2, 1, 3, 1][i] === k ? C : 'currentColor'));
+    codeEls.forEach((c, k) => c.setAttribute('fill', i === 1 && k > 0 ? '#ffc400' : '#e9edf1'));
+    fxN.forEach((n, k) => { n.g.classList.toggle('hide', i < 1); n.r.setAttribute('fill', i >= 4 && k > 0 ? '#fff3c4' : '#fff'); });
+    fuseBox.classList.toggle('hide', i < 4); fuseLbl.classList.toggle('hide', i < 4);
+    bwdN.forEach(g => g.classList.toggle('hide', i < 3)); fwdTag.classList.toggle('hide', i < 3);
+    kEls[0].classList.toggle('hide', i < 5); kEls[1].classList.toggle('hide', i < 5); kEls[2].classList.toggle('hide', i < 5);
+    guard.classList.toggle('hide', i < 2);
+    b1.textContent = i < 5 ? (en ? 'Eager forward: 5 kernels' : 'Eager 前向：5 个 kernel') : (en ? 'Compiled forward: 2 kernels' : '编译后前向：2 个 kernel');
+    b2.textContent = i === 0 ? (en ? 'each intermediate: write to HBM, read back' : '每个中间结果：写回 HBM 再读出') : i < 5 ? (en ? 'capturing… nothing runs faster yet' : '捕获中……还没有变快') : i === 5 ? (en ? 'first call ≈ seconds of compile (T_c)' : '第一次调用 ≈ 数秒到数十秒编译（T_c）') : (en ? 'steady state: cheap path' : '稳态：走便宜的路');
+    c1.textContent = i === 6 ? (en ? 'call 2: cuda fp16 [64,1024]  ✓ guards pass → cached kernels' : '第 2 次: cuda fp16 [64,1024]  ✓ 命中 → 复用缓存') : '';
+    c2.textContent = i === 6 ? (en ? 'call 3: cuda fp32 [64,1024]  ✗ guard fails → recompile' : '第 3 次: cuda fp32 [64,1024]  ✗ Guard 失败 → 重新编译') : '';
+  }
+  FA.player('#a1', { steps, render, interval: 4200 });
+
+  // ---------- a2: graph breaks ----------
+  const g2 = $('g2');
+  S('rect', { x: 14, y: 16, width: 430, height: 214, rx: 6, fill: '#22313f' }, g2);
+  const slot = Array.from({ length: 6 }, (_, k) => {
+    const mk = S('rect', { class: 'ln', x: 20, y: 26 + k * 33, width: 6, height: 24, fill: '#15803d' }, g2);
+    const t = S('text', { x: 34, y: 43 + k * 33, 'font-size': 13, style: 'font-family:var(--mono);white-space:pre', fill: '#e9edf1' }, g2);
+    return { mk, t };
+  });
+  S('text', { x: 470, y: 36, 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: 'what runs' }, g2);
+  const segG = S('g', {}, g2);
+  const verdict = S('text', { x: 470, y: 224, 'font-size': 16, 'font-weight': 700, fill: 'currentColor' }, g2);
+  const note = S('text', { x: 14, y: 270, 'font-size': 14, fill: 'currentColor' }, g2);
+  const note2 = S('text', { x: 14, y: 296, 'font-size': 14, fill: '#9aa6b2' }, g2);
+  const progs = [
+    [['def f(x):', 0], ['  y = relu(x @ W)', 0], ['  s = y.sum()', 0], ['  y = torch.where(s > 0, y*2, y)', 0], ['  return y + 1', 0], ['', 0]],
+    [['def f(x):', 0], ['  y = relu(x @ W)', 0], ['  s = y.sum()', 0], ['  if s.item() > 0:', 1], ['      y = y * 2', 0], ['  return y + 1', 0]],
+    [['def f(x):', 0], ['  y = relu(x @ W)', 0], ['  print("mean", y.mean())', 1], ['  if y.sum().item() > 0:', 1], ['      y = y * 2', 0], ['  return y + 1', 0]],
+    [['@torch.compile(fullgraph=True)', 2], ['def f(x):', 0], ['  y = relu(x @ W)', 0], ['  if y.sum().item() > 0:', 1], ['      y = y * 2', 0], ['  return y + 1', 0]],
+    [['def f(x):', 0], ['  y = relu(x @ W)', 0], ['  y = torch.where(y.sum() > 0, y*2, y)', 0], ['  return y + 1', 0], ['# log every N steps, outside f()', 2], ['', 0]]
+  ];
+  const segs = [
+    [['Graph 1: mm relu sum where add', 'g']],
+    [['Graph 1: mm relu sum', 'g'], ['Python: .item() + if', 'p'], ['Graph 2: mul add', 'g']],
+    [['Graph 1: mm relu mean', 'g'], ['Python: print', 'p'], ['Graph 2: sum', 'g'], ['Python: .item() + if', 'p'], ['Graph 3: mul add', 'g']],
+    [['ERROR: Unsupported .item()', 'e']],
+    [['Graph 1: mm relu sum where add', 'g']]
+  ];
+  const steps2 = [
+    { zh: '没有任何 Python 打断：整段被捕获为 1 张图，Inductor 能跨整段融合。条件选择用 torch.where 留在张量里。', en: 'Nothing interrupts Python: the whole function becomes 1 graph and Inductor can fuse across it. The branch stays in tensor land with torch.where.' },
+    { zh: '改成 if s.item() > 0：要把 GPU 上的值拉回 Python 才能决定走哪条路。Dynamo 在这里断图：图 1 → Python → 图 2，还带一次同步。', en: 'Switch to if s.item() > 0: the GPU value must come back to Python to pick a branch. Dynamo breaks here: graph 1 → Python → graph 2, with a sync in between.' },
+    { zh: '再加一行 print 调试：又断一次，变成 3 张小图。程序仍然正确，但每段太短，融合机会和 launch 收益都被切掉。', en: 'Add a debug print: another break, now 3 small graphs. Still correct, but each piece is too short, so fusion and launch savings are cut away.' },
+    { zh: 'fullgraph=True 让断图直接报错。适合在测试里定位问题，不代表生产必须全图编译。', en: 'fullgraph=True turns a break into an error. Great for tests to locate problems; it doesn’t mean production must compile a full graph.' },
+    { zh: '修法：判断留在张量里（torch.where），日志每 N 步在编译区外做；难改的区域可以用 torch.compiler.disable 局部跳过。又回到 1 张图。', en: 'Fix: keep the decision in tensors (torch.where), log every N steps outside the compiled region, and skip hard regions locally with torch.compiler.disable. Back to 1 graph.' }
+  ];
+  function render2(i) {
+    const en = FA.lang() === 'en';
+    progs[i].forEach(([t, kind], k) => { slot[k].t.textContent = t; slot[k].mk.setAttribute('fill', t === '' ? 'none' : kind === 1 ? '#d93a1f' : kind === 2 ? '#9aa6b2' : '#15803d'); });
+    while (segG.firstChild) segG.firstChild.remove();
+    segs[i].forEach(([t, kind], k) => {
+      const y = 50 + k * 30;
+      const f = kind === 'g' ? '#15803d' : kind === 'p' ? '#ffc400' : '#d93a1f';
+      S('rect', { class: 'seg', x: 470, y, width: 410, height: 24, rx: 5, fill: f, opacity: kind === 'g' ? .9 : 1 }, segG);
+      S('text', { x: 480, y: y + 17, 'font-size': 13, 'font-weight': 700, fill: kind === 'p' ? '#1b2026' : '#fff', text: t }, segG);
+    });
+    const n = segs[i].filter(s => s[1] === 'g').length;
+    verdict.setAttribute('fill', i === 3 ? '#d93a1f' : n === 1 ? '#15803d' : '#d93a1f');
+    verdict.textContent = i === 3 ? (en ? 'compile fails loudly' : '编译直接报错') : (en ? `${n} graph${n > 1 ? 's' : ''}, ${n - 1} break${n - 1 === 1 ? '' : 's'}` : `${n} 张图，${n - 1} 处断图`);
+    note.textContent = en ? 'green = captured   red = forces Python / graph break   grey = config or comment' : '绿 = 被捕获　红 = 迫使回到 Python / 断图　灰 = 配置或注释';
+    note2.textContent = 'TORCH_LOGS="graph_breaks" python train.py';
+  }
+  FA.player('#a2', { steps: steps2, render: render2, interval: 4000 });
+}
+</script>
+</body>
+</html>

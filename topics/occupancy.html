@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Occupancy 与延迟隐藏 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .cell{transition:fill .4s,opacity .4s,stroke .4s}
+#a1 .slot{transition:fill .4s,stroke .4s}
+#a1 .bar{transition:width .7s}
+#a1 .hide{opacity:0}
+#a1 .row{transition:opacity .4s}
+.calc{border:2px solid var(--steel);border-radius:12px;padding:14px 16px;margin:10px 0 6px;background:var(--bg)}
+.calc .in{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px 18px;margin-bottom:12px}
+.calc label{display:block;font-size:14px;font-weight:700}
+.calc select,.calc input[type=range]{width:100%;font:15px var(--sans);min-height:32px}
+.calc output{font:600 15px var(--mono);color:var(--blue)}
+.calc table td{padding:6px 10px}
+.calc tr.lim td{background:light-dark(#fff3c4,#3a3110);font-weight:700}
+.calc .big{font:800 22px var(--disp);margin:8px 0 4px}
+.calc .meter{height:16px;background:var(--panel);border:1px solid var(--line);border-radius:6px;overflow:hidden}
+.calc .meter i{display:block;height:100%;background:#0f8a8a;transition:width .4s}
+</style>
+</head>
+<body data-topic="occupancy">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">车间里只有一位调度员（warp scheduler）发口令。一排工人（Warp）干一下活，就要派人去远处的大仓库取下一批料，来回要 <b>数百个周期</b>。如果车间里只有这一排人，调度员大部分时间只能干站着等料回来。</p>
+    <p class="zh">聪明的车间会<b>同时排满好几排</b>：第一排去等料时，调度员马上对第二排喊口令；第二排也去等料，就喊第三排……只要排数够多，调度员<b>每一拍都有人可喊</b>，取料的等待被别人的干活“盖住”了——这叫<b>延迟隐藏</b>。车间里实际在场的排数占最大容量的比例，就是 <b>Occupancy</b>。</p>
+    <p class="zh">但车间能容纳几排，不只看有几个工位：每个工人要占几只“手”（寄存器），每个班组要占多大一块工作台（Shared Memory），都会先把车间占满。手用得太多，进得来的排就少；硬把每人的手数压下去，工人又得把东西放到远处的仓库里（寄存器溢出到 Local Memory），反而更慢。所以 Occupancy 是<b>够用就好</b>的手段，不是目标。</p>
+    <p class="en">A workshop has one dispatcher (the warp scheduler) giving commands. A row of workers (a warp) does a bit of work, then must send for the next batch of material from the distant warehouse: a <b>several-hundred-cycle</b> round trip. If that row is the only one in the workshop, the dispatcher spends most of the time waiting.</p>
+    <p class="en">A smart workshop <b>keeps several rows on the floor</b>. When the first row goes waiting for parts, the dispatcher immediately commands the second; when that one waits, the third… With enough rows, there's <b>someone to command every beat</b>, and the waiting is covered by others' work. That's <b>latency hiding</b>. The fraction of rows actually on the floor versus the maximum is <b>occupancy</b>.</p>
+    <p class="en">How many rows fit isn't just about floor slots: the “hands” each worker holds (registers) and the bench space each crew claims (shared memory) can fill the workshop first. Use too many hands and fewer rows get in; squeeze the hands too hard and workers must park things in the distant warehouse (register spills to local memory), which is slower still. Occupancy is a means — <b>enough is enough</b> — not the goal.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>GPU / CUDA</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">车间里同时在场的排数</span><span class="en">Rows on the floor at once</span></td><td>Active warps / SM</td><td><span class="zh">上限 64（V100/A100/H100）</span><span class="en">Max 64 (V100 / A100 / H100)</span></td></tr>
+      <tr><td><span class="zh">在场排数 / 最大排数</span><span class="en">Rows present / max rows</span></td><td>Occupancy</td><td><span class="zh">衡量能拿多少 Warp 来轮换</span><span class="en">How many warps can take turns</span></td></tr>
+      <tr><td><span class="zh">去大仓库取料来回</span><span class="en">Warehouse round trip</span></td><td><span class="zh">Global 访存延迟数百个周期</span><span class="en">Global latency several hundred cycles</span></td><td><span class="zh">要被其他 Warp 的工作盖住</span><span class="en">Must be covered by other warps' work</span></td></tr>
+      <tr><td><span class="zh">谁等料谁让开</span><span class="en">Whoever waits steps aside</span></td><td><span class="zh">零开销 Warp 切换</span><span class="en">Zero-cost warp switching</span></td><td><span class="zh">上下文一直驻留在 SM 上</span><span class="en">Contexts stay resident on the SM</span></td></tr>
+      <tr><td><span class="zh">工人的手</span><span class="en">Workers' hands</span></td><td><span class="zh">寄存器（每 SM 65,536 个 32 位）</span><span class="en">Registers (65,536 × 32-bit per SM)</span></td><td><span class="zh">满 64 Warp 时每线程最多 32 个</span><span class="en">At 64 warps: ≤ 32 per thread</span></td></tr>
+      <tr><td><span class="zh">班组占的工作台</span><span class="en">Bench space per crew</span></td><td><span class="zh">Shared Memory / Block</span><span class="en">Shared memory per block</span></td><td><span class="zh">A100 每 SM 最多 164 KB</span><span class="en">A100: up to 164 KB per SM</span></td></tr>
+      <tr><td><span class="zh">手不够把东西放回仓库</span><span class="en">Parking things in the warehouse</span></td><td>Register spill → Local Memory</td><td><span class="zh">Local 在显存里，和 Global 一样慢</span><span class="en">Local lives in DRAM: as slow as global</span></td></tr>
+      <tr><td><span class="zh">提前告诉厂长班组规模</span><span class="en">Telling management the crew size</span></td><td><code>__launch_bounds__</code>, <code>-maxrregcount</code></td><td><span class="zh">控制每线程寄存器数</span><span class="en">Caps registers per thread</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：多排轮流，盖住等料时间</span><span class="en">Animation: rows take turns to cover the wait</span></h2>
+  <p class="zh">简化模型：每个 Warp 干 1 拍活（深色），然后等料 4 拍（浅色）；SM 简化成 8 个 Warp 位。最上面一行是调度员每拍在给谁发口令，红框是空等。</p>
+  <p class="en">Simplified model: each warp works 1 beat (dark), then waits 4 beats for memory (light); the SM is simplified to 8 warp slots. The top row shows whom the scheduler commands each beat; red boxes are idle beats.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 440" role="img" aria-label="Occupancy and latency hiding animation">
+      <rect x="20" y="16" width="270" height="404" rx="12" fill="none" stroke="currentColor" stroke-opacity=".5" stroke-width="2" stroke-dasharray="6 5"/>
+      <text x="36" y="42" font-size="15" font-weight="700" fill="currentColor">SM</text>
+      <text id="slotlab" x="36" y="66" font-size="13" fill="currentColor" opacity=".8"></text>
+      <g id="slots"></g>
+      <text id="reglab" x="36" y="292" font-size="13" font-weight="700" fill="currentColor"></text>
+      <rect x="36" y="300" width="238" height="20" rx="4" fill="#9aa6b2" opacity=".3"/>
+      <rect class="bar" id="regbar" x="36" y="300" width="0" height="20" rx="4" fill="#1d5fd6"/>
+      <text id="smlab" x="36" y="346" font-size="13" font-weight="700" fill="currentColor"></text>
+      <rect x="36" y="354" width="238" height="20" rx="4" fill="#9aa6b2" opacity=".3"/>
+      <rect class="bar" id="smbar" x="36" y="354" width="0" height="20" rx="4" fill="#ffc400"/>
+      <text id="occ" x="36" y="404" font-size="16" font-weight="700" fill="#0f8a8a"></text>
+      <text x="320" y="40" font-size="13" fill="currentColor" opacity=".8" id="tlab"></text>
+      <g id="tl"></g>
+      <text id="util" x="600" y="420" text-anchor="middle" font-size="17" font-weight="700" fill="#d93a1f"></text>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">小计算器：你的 kernel 能有多少 Occupancy</span><span class="en">Calculator: what occupancy does your kernel get?</span></h2>
+  <p class="zh">按 NVIDIA Occupancy Calculator 的规则简化：寄存器按每 Warp 256 个为粒度、分 4 个分区分配；sm_80/sm_90 每个 Block 额外保留 1 KB Shared Memory。结果是理论值，实测请用 Nsight Compute 的 Achieved Occupancy。</p>
+  <p class="en">Simplified from the rules of NVIDIA's Occupancy Calculator: registers are allocated per warp in units of 256 across 4 partitions; sm_80/sm_90 reserve an extra 1 KB of shared memory per block. These are theoretical values; measure Achieved Occupancy in Nsight Compute.</p>
+  <div class="calc" id="calc">
+    <div class="in">
+      <div><label><span class="zh">GPU</span><span class="en">GPU</span></label><select id="c-gpu"><option value="v100">V100 (sm_70)</option><option value="a100">A100 (sm_80)</option><option value="h100">H100 (sm_90)</option></select></div>
+      <div><label><span class="zh">每 Block 线程数</span><span class="en">Threads per block</span></label><select id="c-t"><option>64</option><option selected>128</option><option>192</option><option>256</option><option>320</option><option>384</option><option>512</option><option>768</option><option>1024</option></select></div>
+      <div><label><span class="zh">每线程寄存器：</span><span class="en">Registers per thread: </span><output id="o-r">37</output></label><input id="c-r" type="range" min="16" max="255" value="37"></div>
+      <div><label><span class="zh">每 Block Shared Memory (KB)：</span><span class="en">Shared memory per block (KB): </span><output id="o-s">0</output></label><input id="c-s" type="range" min="0" max="100" value="0"></div>
+    </div>
+    <div class="scroll"><table id="c-tab"></table></div>
+    <div class="big" id="c-big"></div>
+    <div class="meter"><i id="c-meter" style="width:0"></i></div>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <div class="formula">Occupancy = active warps per SM / max warps per SM</div>
+  <p class="zh">每个 SM 能驻留的 Block 数取以下限制中的<b>最小值</b>：</p>
+  <p class="en">The number of blocks resident on an SM is the <b>minimum</b> of these limits:</p>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">限制</span><span class="en">Limit</span></th><th><span class="zh">公式</span><span class="en">Formula</span></th><th>V100 / A100 / H100</th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">线程数</span><span class="en">Threads</span></td><td>⌊2048 / threadsPerBlock⌋</td><td><span class="zh">每 SM 2048 线程 = 64 Warp</span><span class="en">2048 threads = 64 warps per SM</span></td></tr>
+      <tr><td><span class="zh">Block 数上限</span><span class="en">Block cap</span></td><td>32</td><td><span class="zh">每 SM 最多 32 个 Block</span><span class="en">At most 32 blocks per SM</span></td></tr>
+      <tr><td><span class="zh">寄存器</span><span class="en">Registers</span></td><td>65,536 / (regsPerThread × threadsPerBlock)<span class="zh">，按粒度取整</span><span class="en">, rounded to allocation units</span></td><td><span class="zh">每线程最多 255 个</span><span class="en">≤ 255 per thread</span></td></tr>
+      <tr><td>Shared Memory</td><td>smemPerSM / smemPerBlock</td><td>96 / 164 / 228 KB</td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">为什么需要足够多的 Warp</span><span class="en">Why you need enough warps</span></h3>
+  <p class="zh">Little 定律：要让流水线不断，在途的工作量 = 延迟 × 吞吐。若一次访存要等约 500 周期，而每个 Warp 两次访存之间只有约 50 周期的独立计算，就需要约 500 / 50 + 1 ≈ 11 个 Warp 轮换，单个调度器才不空转（H100 每 SM 4 个调度器，则约 44 个 Warp）。指令级并行（ILP，一个线程同时发出多个独立 load）也能隐藏延迟，所以低 Occupancy 的 kernel 不一定慢——高性能 GEMM 常在 25–50% Occupancy 下跑得很快，靠的是大量寄存器做分块和 ILP。</p>
+  <p class="en">Little's law: to keep the pipe full, work in flight = latency × throughput. If a load waits about 500 cycles and each warp only has about 50 cycles of independent work between loads, a scheduler needs about 500 / 50 + 1 ≈ 11 warps to stay busy (about 44 per SM with H100's four schedulers). Instruction-level parallelism (ILP, one thread issuing several independent loads) also hides latency, so low occupancy isn't automatically slow — fast GEMMs often run at 25–50% occupancy, using lots of registers for tiling and ILP.</p>
+  <h3><span class="zh">调节手段</span><span class="en">Knobs</span></h3>
+  <ul class="zh">
+    <li><b>看用量</b>：<code>nvcc --ptxas-options=-v</code> 或 <code>--resource-usage</code>，输出如 “Used 48 registers, 4096 bytes smem”。</li>
+    <li><b><code>__launch_bounds__(256, 4)</code></b>：告诉编译器最多 256 线程/Block、希望每 SM 至少 4 个 Block，编译器据此控制寄存器（软约束）。</li>
+    <li><b><code>-maxrregcount=64</code></b>：整个编译单元的硬上限，必要时溢出到 Local Memory。</li>
+    <li><b>Occupancy API</b>：<code>cudaOccupancyMaxActiveBlocksPerMultiprocessor</code> 算给定配置的 Block 数；<code>cudaOccupancyMaxPotentialBlockSize</code> 推荐 Block 大小。</li>
+    <li><b>调 Block 大小与 Shared Memory 用量</b>，然后用 Nsight Compute 看 Achieved Occupancy、Warp Stall 原因和 local load/store。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Check usage</b>: <code>nvcc --ptxas-options=-v</code> or <code>--resource-usage</code> prints e.g. “Used 48 registers, 4096 bytes smem”.</li>
+    <li><b><code>__launch_bounds__(256, 4)</code></b>: tells the compiler at most 256 threads per block and at least 4 blocks per SM wanted; it budgets registers accordingly (a soft hint).</li>
+    <li><b><code>-maxrregcount=64</code></b>: a hard cap for the whole compilation unit; spills to local memory if needed.</li>
+    <li><b>Occupancy API</b>: <code>cudaOccupancyMaxActiveBlocksPerMultiprocessor</code> gives blocks per SM for a config; <code>cudaOccupancyMaxPotentialBlockSize</code> suggests a block size.</li>
+    <li><b>Tune block size and shared memory</b>, then check Achieved Occupancy, warp stall reasons and local loads/stores in Nsight Compute.</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：手算两种配置（CC 7.0）</span><span class="en">Example: two configurations by hand (CC 7.0)</span></h2>
+  <p class="zh">CC 7.0：每 SM 65,536 个寄存器、最多 2048 线程 = 64 Warp。满 Occupancy 时每线程最多 65,536 / 2048 = <b>32</b> 个寄存器。kernel 用 37 个：</p>
+  <p class="en">CC 7.0: 65,536 registers and at most 2048 threads = 64 warps per SM. Full occupancy allows 65,536 / 2048 = <b>32</b> registers per thread. The kernel uses 37:</p>
+  <ul class="zh">
+    <li>每 Warp 寄存器 = 37 × 32 = 1184，按 256 取整 → <b>1280</b>。每个分区 16,384 个，可放 ⌊16384 / 1280⌋ = 12 个 Warp，4 个分区共 <b>48</b> 个 Warp。</li>
+    <li>128 线程/Block = 4 Warp → ⌊48 / 4⌋ = <b>12</b> 个 Block → 48 Warp → 48 / 64 = <b>75%</b>。</li>
+    <li>320 线程/Block = 10 Warp → ⌊48 / 10⌋ = <b>4</b> 个 Block → 40 Warp → <b>62.5%</b>。</li>
+    <li>若把寄存器压到 32 个：每 Warp 1024，每分区 16 个 Warp，共 64 → 128 线程可达 <b>100%</b>（但要确认没有溢出）。</li>
+  </ul>
+  <ul class="en">
+    <li>Registers per warp = 37 × 32 = 1184, rounded up to 256 → <b>1280</b>. Each of 4 partitions has 16,384, fitting ⌊16384 / 1280⌋ = 12 warps: <b>48</b> warps total.</li>
+    <li>128 threads/block = 4 warps → ⌊48 / 4⌋ = <b>12</b> blocks → 48 warps → 48 / 64 = <b>75%</b>.</li>
+    <li>320 threads/block = 10 warps → ⌊48 / 10⌋ = <b>4</b> blocks → 40 warps → <b>62.5%</b>.</li>
+    <li>Squeeze to 32 registers: 1024 per warp, 16 warps per partition, 64 total → 128-thread blocks reach <b>100%</b> (check there are no spills).</li>
+  </ul>
+  <pre><code>int numBlocks;
+cudaOccupancyMaxActiveBlocksPerMultiprocessor(&amp;numBlocks, myKernel, 128, 0);
+int minGrid, blockSize;
+cudaOccupancyMaxPotentialBlockSize(&amp;minGrid, &amp;blockSize, myKernel, 0, 0);
+
+__global__ void __launch_bounds__(256, 4) myKernel(float* data, int n) { /* ... */ }</code></pre>
+  <p class="zh">在上面的计算器里选 V100、128 线程、37 寄存器即可得到 75%；把线程改成 320 得到 62.5%。</p>
+  <p class="en">In the calculator above, pick V100, 128 threads, 37 registers to reproduce 75%; switch to 320 threads for 62.5%.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>Occupancy 越高越好。</b>强压寄存器会溢出到 Local Memory；更多 Warp 也会争抢 Cache 和带宽。最终只看 kernel 时间。</li>
+    <li><b>只看理论 Occupancy。</b>尾部 Block 不足、负载不均、Block 太少（少于 SM 数）都会让 Achieved Occupancy 远低于理论值。</li>
+    <li><b>Block 开 1024 就最好。</b>大 Block 资源粒度粗，可能一个都多放不下；常从 128/256 起步扫描。</li>
+    <li><b>把 <code>-maxrregcount</code> 当软提示。</b>它是硬上限；<code>__launch_bounds__</code> 才是软提示。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>“Higher occupancy is always better.”</b> Squeezing registers spills to local memory; more warps also fight over cache and bandwidth. Only kernel time counts.</li>
+    <li><b>Only checking theoretical occupancy.</b> Tail blocks, load imbalance or too few blocks (fewer than SMs) push achieved occupancy far below it.</li>
+    <li><b>“1024-thread blocks are best.”</b> Big blocks are coarse resource units and may not fit one more; start from 128/256 and sweep.</li>
+    <li><b>Treating <code>-maxrregcount</code> as a hint.</b> It's a hard cap; <code>__launch_bounds__</code> is the soft hint.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：你的 kernel Occupancy 是多少？如何提高？</span><span class="en">Interview: what's your kernel's occupancy and how would you raise it?</span></summary><div>
+    <p class="zh">先用 ptxas 输出和 Nsight Compute 找出限制项（寄存器、Shared、线程数还是 Block 上限）。再对症：用 <code>cudaOccupancyMaxPotentialBlockSize</code> 选 Block；用 <code>__launch_bounds__</code> 或 <code>-maxrregcount</code> 控寄存器；减小 tile 或改用动态 Shared。最后权衡溢出与 ILP，以实测时间为准。</p>
+    <p class="en">First find the limiter (registers, shared memory, threads or the block cap) from the ptxas output and Nsight Compute. Then treat it: pick block size with <code>cudaOccupancyMaxPotentialBlockSize</code>; cap registers with <code>__launch_bounds__</code> or <code>-maxrregcount</code>; shrink tiles or use dynamic shared memory. Finally weigh spills against ILP and decide by measured time.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：100% Occupancy 却更慢，可能是什么原因？</span><span class="en">Interview: 100% occupancy but slower — why?</span></summary><div>
+    <p class="zh">寄存器被压低导致溢出（看 local load/store）；更多 Warp 抢 L1/L2 造成命中率下降；显存带宽已经饱和，多的 Warp 只是在排队；每线程分块变小、数据复用下降。Occupancy 只是隐藏延迟的手段。</p>
+    <p class="en">Register caps caused spills (check local loads/stores); more warps thrash L1/L2; DRAM bandwidth was already saturated, so extra warps just queue; per-thread tiles shrank and reuse dropped. Occupancy is only a tool for hiding latency.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">车间排满几排人，谁等料谁让开，调度员拍拍有人喊；但人手（寄存器）和工作台（Shared）有限，排数够用就好。</p>
+  <p class="en">Keep enough rows on the floor so whoever waits for parts steps aside and the dispatcher always has someone to command; hands (registers) and bench space (shared memory) are limited, so enough is enough.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="warp-simt,gpu-arch,shared-memory,memory-hierarchy,nsight-compute,cuda-kernel"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/">CUDA C++ Programming Guide</a> — NVIDIA (living document)</li><li><a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/">CUDA C++ Best Practices Guide</a> — NVIDIA (living document)</li><li><a href="https://docs.nvidia.com/cuda/cuda-runtime-api/">CUDA Runtime API reference</a> — NVIDIA</li><li>Better Performance at Lower Occupancy — Vasily Volkov, GTC 2010</li><li><a href="https://docs.nvidia.com/nsight-compute/">Nsight Compute documentation</a> — NVIDIA</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const TEAL = '#0f8a8a', RED = '#d93a1f', GREY = '#9aa6b2';
+  const WC = ['#0f8a8a', '#1d5fd6', '#7a3fd1', '#c2410c', '#15803d'];
+  const slotsG = document.getElementById('slots'), tl = document.getElementById('tl');
+  const regbar = document.getElementById('regbar'), smbar = document.getElementById('smbar');
+  const occ = document.getElementById('occ'), util = document.getElementById('util');
+  const L = id => document.getElementById(id);
+  // 8 warp slots (2 x 4), each drawn as a row of dots
+  const slots = [];
+  for (let s = 0; s < 8; s++) {
+    const x = 36 + (s % 2) * 122, y = 80 + Math.floor(s / 2) * 48;
+    const r = S('rect', { class: 'slot', x, y, width: 114, height: 38, rx: 6, fill: 'none', stroke: GREY, 'stroke-dasharray': '4 3' }, slotsG);
+    const dots = [];
+    for (let d = 0; d < 8; d++) dots.push(S('circle', { class: 'cell', cx: x + 14 + d * 12.3, cy: y + 19, r: 4.6, fill: GREY, opacity: 0 }, slotsG));
+    slots.push({ r, dots });
+  }
+  // timeline: 20 beats
+  const T = 20, X0 = 360, CW = 25.5, RY = k => 104 + k * 48;
+  S('text', { x: X0 - 8, y: 72, 'text-anchor': 'end', 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'issue' }, tl);
+  const issue = [];
+  for (let t = 0; t < T; t++) issue.push(S('rect', { class: 'cell', x: X0 + t * CW, y: 54, width: CW - 3, height: 26, rx: 3, fill: 'none', stroke: RED, 'stroke-width': 1.5 }, tl));
+  const rows = [];
+  for (let k = 0; k < 5; k++) {
+    const g = S('g', { class: 'row' }, tl);
+    S('text', { x: X0 - 8, y: RY(k) + 18, 'text-anchor': 'end', 'font-size': 13, 'font-weight': 700, fill: WC[k], text: 'warp ' + k }, g);
+    const cells = [];
+    for (let t = 0; t < T; t++) cells.push(S('rect', { class: 'cell', x: X0 + t * CW, y: RY(k), width: CW - 3, height: 26, rx: 3, fill: WC[k], opacity: 0 }, g));
+    rows.push({ g, cells });
+  }
+  S('line', { x1: X0, y1: 356, x2: X0 + T * CW, y2: 356, stroke: 'currentColor', 'stroke-opacity': .5 }, tl);
+  for (let t = 0; t <= T; t += 5) S('text', { x: X0 + t * CW, y: 374, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', opacity: .7, text: t }, tl);
+  // plan: n warps, per-warp register share (of 8-slot SM), max fit
+  const plan = [
+    { n: 0, reg: 1 / 8 }, { n: 1, reg: 1 / 8 }, { n: 2, reg: 1 / 8 }, { n: 4, reg: 1 / 8 }, { n: 5, reg: 1 / 8 }, { n: 2, reg: 1 / 2 }, { n: 4, reg: 1 / 4 }
+  ];
+  const steps = [
+    { zh: '车间（SM）有 8 个排位（真实 GPU 是 64 个 Warp）。每排干 1 拍活后要去大仓库等料 4 拍——真实访存要数百个周期。', en: 'The workshop (SM) has 8 row slots (a real GPU has 64 warps). Each row works 1 beat, then waits 4 beats for the warehouse; real loads take several hundred cycles.' },
+    { zh: '只有 1 排人：调度员每 5 拍只能喊 1 次，另外 4 拍空等（红框）。发射利用率 20%，Occupancy 1/8。', en: 'Only 1 row: the scheduler can issue once every 5 beats and idles the other 4 (red boxes). Issue utilization 20%, occupancy 1/8.' },
+    { zh: '2 排人：warp 0 去等料时，调度员马上喊 warp 1。利用率 40%。', en: '2 rows: while warp 0 waits, the scheduler commands warp 1. Utilization 40%.' },
+    { zh: '4 排人：空等只剩每 5 拍 1 次，利用率 80%。谁等料谁让开，切换不花钱（寄存器一直留在 SM 上）。', en: '4 rows: only 1 idle beat in 5 is left, 80% utilization. Whoever waits steps aside, and switching is free (registers stay on the SM).' },
+    { zh: '5 排人：每一拍都有人可喊，等料时间被完全盖住，利用率 100%。需要的排数 ≈ 等待时间 / 每排干活时间 + 1。', en: '5 rows: someone is ready every beat, the wait is fully hidden: 100%. Warps needed ≈ wait time / work per warp + 1.' },
+    { zh: '但如果每个工人占的手（寄存器）翻 4 倍，寄存器文件只够 2 排进场，剩下的排位空着也进不来。利用率掉回 40%。', en: 'But if each worker needs 4× the hands (registers), the register file only admits 2 rows; the empty slots can\'t be used. Utilization falls back to 40%.' },
+    { zh: '用 __launch_bounds__ / -maxrregcount 把手数压一半，能进 4 排、利用率 80%。再压就会溢出到 Local Memory（在大仓库里），得不偿失：Occupancy 够用就好。', en: 'Halve the hands with __launch_bounds__ / -maxrregcount: 4 rows fit, 80%. Squeeze further and registers spill to local memory (in the warehouse) — not worth it. Enough occupancy is enough.' }
+  ];
+  const render = i => {
+    const zh = FA.lang() === 'zh', p = plan[i], n = p.n;
+    L('slotlab').textContent = zh ? 'Warp 位（简化为 8 个）' : 'warp slots (simplified: 8)';
+    L('reglab').textContent = zh ? '寄存器文件（工人的手）' : 'register file (hands)';
+    L('smlab').textContent = zh ? 'Shared Memory（工作台）' : 'shared memory (bench)';
+    L('tlab').textContent = zh ? '时间（拍）→   深色 = 干活，浅色 = 等料' : 'time (beats) →   dark = work, light = waiting';
+    const fit = Math.round(1 / p.reg);
+    slots.forEach((s, k) => {
+      const on = k < n, blocked = k >= fit;
+      s.r.setAttribute('stroke', on ? WC[k % 5] : blocked ? RED : GREY);
+      s.r.setAttribute('fill', blocked && !on ? 'rgba(217,58,31,.08)' : 'none');
+      s.dots.forEach(d => { d.setAttribute('fill', on ? WC[k % 5] : GREY); d.setAttribute('opacity', on ? 1 : 0); });
+    });
+    regbar.setAttribute('width', 238 * Math.min(1, n * p.reg));
+    regbar.setAttribute('fill', n * p.reg >= 1 ? RED : '#1d5fd6');
+    smbar.setAttribute('width', 238 * Math.min(1, n * 0.08));
+    occ.textContent = 'Occupancy = ' + n + ' / 8' + (n ? ' = ' + Math.round(100 * n / 8) + '%' : '');
+    let busy = 0;
+    for (let t = 0; t < T; t++) {
+      let who = -1;
+      rows.forEach((r, k) => {
+        const act = k < n && t >= k, work = act && (t - k) % 5 === 0;
+        if (work) who = k;
+        r.cells[t].setAttribute('opacity', !act ? 0 : work ? 1 : .2);
+      });
+      if (who >= 0) busy++;
+      issue[t].setAttribute('fill', who >= 0 ? WC[who] : 'none');
+      issue[t].setAttribute('stroke', who >= 0 ? WC[who] : (n ? RED : GREY));
+    }
+    rows.forEach((r, k) => r.g.classList.toggle('hide', k >= Math.max(n, 1)));
+    // steady-state utilization
+    util.textContent = n ? (zh ? '调度员发射利用率（稳态）≈ ' : 'scheduler issue utilization (steady) ≈ ') + Math.min(100, n * 20) + '%' : '';
+  };
+  FA.player('#a1', { steps, render, interval: 3200 });
+
+  // ---------- calculator ----------
+  const G = { v100: { smem: 96, rsv: 0 }, a100: { smem: 164, rsv: 1 }, h100: { smem: 228, rsv: 1 } };
+  const $ = id => document.getElementById(id);
+  const bi = (z, e) => '<span class="zh">' + z + '</span><span class="en">' + e + '</span>';
+  const calc = () => {
+    const g = G[$('c-gpu').value], Tb = +$('c-t').value, R = +$('c-r').value, Sm = +$('c-s').value;
+    $('o-r').textContent = R; $('o-s').textContent = Sm;
+    const wpb = Math.ceil(Tb / 32);
+    const byThreads = Math.floor(2048 / Tb), byCap = 32;
+    const rpw = Math.ceil(R * 32 / 256) * 256;
+    const warpsByRegs = 4 * Math.floor(16384 / rpw);
+    const byRegs = Math.floor(warpsByRegs / wpb);
+    const smb = Sm + g.rsv;
+    const bySmem = smb > 0 ? Math.floor(g.smem / smb) : Infinity;
+    const lims = [
+      [bi('线程数', 'Threads'), '⌊2048 / ' + Tb + '⌋', byThreads],
+      [bi('Block 上限', 'Block cap'), '32', byCap],
+      [bi('寄存器', 'Registers'), bi('每 Warp ', 'per warp ') + rpw + ' → ' + warpsByRegs + ' warps / ' + wpb, byRegs],
+      ['Shared Memory', smb > 0 ? '⌊' + g.smem + ' KB / ' + smb + ' KB⌋' : bi('不限', 'no limit'), bySmem]
+    ];
+    const blocks = Math.max(0, Math.min(byThreads, byCap, byRegs, bySmem));
+    const warps = blocks * wpb, oc = Math.round(1000 * warps / 64) / 10;
+    $('c-tab').innerHTML = '<thead><tr><th>' + bi('限制', 'Limit') + '</th><th>' + bi('计算', 'Calculation') + '</th><th class="num">' + bi('Block/SM', 'Blocks/SM') + '</th></tr></thead><tbody>' +
+      lims.map(l => '<tr class="' + (l[2] === blocks ? 'lim' : '') + '"><td>' + l[0] + '</td><td>' + l[1] + '</td><td class="num">' + (l[2] === Infinity ? '∞' : l[2]) + '</td></tr>').join('') + '</tbody>';
+    $('c-big').innerHTML = blocks + ' Block × ' + wpb + ' Warp = ' + warps + ' / 64 Warp → Occupancy ' + oc + '%';
+    $('c-meter').style.width = oc + '%';
+  };
+  ['c-gpu', 'c-t', 'c-r', 'c-s'].forEach(id => $(id).addEventListener('input', calc));
+  calc();
+}
+</script>
+</body>
+</html>

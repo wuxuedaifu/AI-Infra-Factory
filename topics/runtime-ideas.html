@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI Runtime 优化思想 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .ord{transform-origin:0 0;transition:transform .9s cubic-bezier(.4,.1,.2,1),opacity .5s}
+#a1 .fade{transition:opacity .5s}
+#a1 .zone{transition:stroke .4s,fill-opacity .4s}
+#a1 .hide{opacity:0}
+#a2 .calc{display:flex;flex-wrap:wrap;gap:10px 28px;padding:12px 16px;border-top:1px solid var(--line);background:var(--panel)}
+#a2 label{display:flex;align-items:center;gap:10px;font-size:15px}
+#a2 input[type=range]{width:220px;accent-color:#4338ca}
+#a2 output{font:600 15px var(--mono);min-width:5ch}
+</style>
+</head>
+<body data-topic="runtime-ideas">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">一座工厂光有快机床不够，还要有一套<b>管理系统</b>。总部（控制面）决定生产哪个型号、开几条线；调度室（数据面）在门口收订单、排队、决定先做谁、把相似订单拼成一车；车间（执行面）只管照着已备好的程序和料架飞快地干活。三层混在一个人身上，总部一个电话就能让车间停工。</p>
+    <p class="zh">墙上贴着几条厂规：<b>只算合格且按时交付的货</b>（Goodput）；<b>开门前把模具、程序、料架都备好</b>，上班时间不临时找工具（Cold / Hot Path）；<b>门口限流</b>，院子装不下就当场婉拒，别让所有卡车一起堵死（Admission Control）；<b>凑一车再发</b>能省运费，但别让第一位客户等太久（Batching）；<b>交接要签字</b>，不签字不许动别人的货（显式依赖的异步）；<b>料架提前分好格</b>，用完归还（内存池）；专用快线一定配<b>备用普通线</b>（Fallback）；最后，<b>只修关键路径</b>上的那段。</p>
+    <p class="en">A factory needs more than fast machines; it needs a <b>management system</b>. Headquarters (the control plane) decides which models to build and how many lines to run. The dispatch office (the data plane) takes orders at the gate, queues them, picks who goes next and packs similar orders into one truck. The shop floor (the execution plane) just runs fast with programs and shelves prepared in advance. Mix all three into one person and a single call from HQ stops the shop.</p>
+    <p class="en">The wall has a few rules: <b>count only good goods delivered on time</b> (goodput); <b>set up molds, programs and shelves before opening</b>, never hunt for tools during the shift (cold vs hot path); <b>limit entry at the gate</b>, turning trucks away politely when the yard is full instead of letting everyone jam (admission control); <b>fill a truck before shipping</b> to save cost, but don't make the first customer wait too long (batching); <b>hand-offs need a signature</b>, nobody touches goods that aren't signed over (async with explicit dependencies); <b>shelves are pre-divided and returned after use</b> (memory pools); every fast lane has a <b>regular backup lane</b> (fallback); and <b>fix only the critical path</b>.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>AI Runtime</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">总部</span><span class="en">Headquarters</span></td><td><span class="zh">控制面：模型版本、配置、路由、扩缩容、健康检查</span><span class="en">Control plane: versions, config, routing, scaling, health</span></td><td><span class="zh">低频，决定“运行什么”</span><span class="en">Low frequency: decides <i>what</i> runs</span></td></tr>
+      <tr><td><span class="zh">调度室</span><span class="en">Dispatch office</span></td><td><span class="zh">数据面：Gateway → Queue → Admission → Scheduler → Batcher</span><span class="en">Data plane: gateway → queue → admission → scheduler → batcher</span></td><td><span class="zh">高频，决定“何时运行谁”</span><span class="en">High frequency: decides <i>when</i> and <i>who</i></span></td></tr>
+      <tr><td><span class="zh">车间</span><span class="en">Shop floor</span></td><td><span class="zh">执行面：Executor、Plan/Graph Cache、Memory Pool、Stream</span><span class="en">Execution plane: executor, plan/graph cache, memory pool, streams</span></td><td><span class="zh">贴近设备，决定“怎么快”</span><span class="en">Close to the device: decides <i>how fast</i></span></td></tr>
+      <tr><td><span class="zh">合格且按时的货</span><span class="en">Good goods on time</span></td><td>Goodput</td><td><span class="zh">比 GPU 利用率更接近业务目标</span><span class="en">Closer to the business goal than GPU utilisation</span></td></tr>
+      <tr><td><span class="zh">开门前备好模具</span><span class="en">Setting up before opening</span></td><td>Cold path: load, compile, capture, allocate</td><td><span class="zh">能提前做的不进每请求路径</span><span class="en">Anything doable early stays off the per-request path</span></td></tr>
+      <tr><td><span class="zh">门口限流</span><span class="en">Limiting entry at the gate</span></td><td>Admission control / backpressure</td><td><span class="zh">快速失败好过全员超时</span><span class="en">Failing fast beats everyone timing out</span></td></tr>
+      <tr><td><span class="zh">凑一车再发</span><span class="en">Filling a truck</span></td><td>Dynamic batching, shape buckets</td><td><span class="zh">吞吐与等待的交换</span><span class="en">Trades waiting time for throughput</span></td></tr>
+      <tr><td><span class="zh">提前分好的料架</span><span class="en">Pre-divided shelves</span></td><td>Memory pool, ring buffers, paged blocks</td><td><span class="zh">热路径不分配、不碎片</span><span class="en">No allocation or fragmentation on the hot path</span></td></tr>
+      <tr><td><span class="zh">专用快线 + 备用线</span><span class="en">Fast lane + backup lane</span></td><td>Specialised path + fallback</td><td><span class="zh">只有 FastPath 不是生产系统</span><span class="en">FastPath-only isn't a production system</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 1：一张订单穿过工厂管理系统</span><span class="en">Animation 1: orders flowing through the management system</span></h2>
+  <p class="zh">小方块是订单，宽的是长请求、窄的是短请求。每一步对应一条厂规。</p>
+  <p class="en">Small blocks are orders: wide = long requests, narrow = short ones. Each step shows one rule.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 450" role="img" aria-label="AI runtime principles animation">
+      <g id="zones"></g>
+      <g id="ords"></g>
+      <g id="pipe"></g>
+      <g id="card"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>高性能 kernel 不等于高性能系统。</b>算子可以把 Tensor Core 吃满，用户请求却还在排队；GPU 瞬时利用率可以很高，干的却是 padding、重复计算或最终超时的无效请求。AI Runtime 是模型与硬件之间的“现场总指挥”：接收工作、管理状态与内存、选择执行计划、组批、投递到设备，并在过载时限流、降级和回退。</p>
+  <p class="en"><b>Fast kernels are not a fast system.</b> An operator can saturate the Tensor Cores while user requests still sit in a queue; the GPU can be busy computing padding, duplicate work or requests that will time out anyway. The AI runtime is the on-site commander between model and hardware: it takes work, manages state and memory, picks execution plans, batches, dispatches to devices, and throttles, degrades or falls back under overload.</p>
+  <div class="formula">Goodput = <span class="zh">满足正确性、SLO 和业务约束的完成工作 / 时间或资源成本</span><span class="en">work completed within correctness, SLO and business limits / time or cost</span></div>
+  <h3><span class="zh">核心组件与失败模式</span><span class="en">Core components and how they fail</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">组件</span><span class="en">Component</span></th><th><span class="zh">职责</span><span class="en">Job</span></th><th><span class="zh">常见失败</span><span class="en">Typical failure</span></th></tr></thead>
+    <tbody>
+      <tr><td>Admission Controller</td><td><span class="zh">限制并发与显存承诺</span><span class="en">Caps concurrency and memory commitments</span></td><td><span class="zh">无界接收 → OOM、P99 爆炸</span><span class="en">Unbounded intake → OOM, exploding P99</span></td></tr>
+      <tr><td>Scheduler</td><td><span class="zh">选下一批工作</span><span class="en">Picks the next work</span></td><td><span class="zh">饥饿、队头阻塞、不公平</span><span class="en">Starvation, head-of-line blocking, unfairness</span></td></tr>
+      <tr><td>Batcher</td><td><span class="zh">合并兼容请求</span><span class="en">Merges compatible requests</span></td><td><span class="zh">等太久、padding 浪费</span><span class="en">Waiting too long, padding waste</span></td></tr>
+      <tr><td>Executor</td><td><span class="zh">驱动设备执行</span><span class="en">Drives the device</span></td><td><span class="zh">同步过多、launch 碎片</span><span class="en">Too many syncs, fragmented launches</span></td></tr>
+      <tr><td>Memory Manager</td><td><span class="zh">分配、复用、驱逐</span><span class="en">Allocates, reuses, evicts</span></td><td><span class="zh">碎片、地址不稳、错误驱逐</span><span class="en">Fragmentation, unstable addresses, bad evictions</span></td></tr>
+      <tr><td>Plan / Graph Cache</td><td><span class="zh">复用编译和捕获结果</span><span class="en">Reuses compiled and captured plans</span></td><td><span class="zh">shape 爆炸、缓存污染</span><span class="en">Shape explosion, cache pollution</span></td></tr>
+      <tr><td>State Manager</td><td><span class="zh">KV、会话、随机状态</span><span class="en">KV, sessions, RNG state</span></td><td><span class="zh">泄漏、串扰、恢复错误</span><span class="en">Leaks, cross-talk, bad recovery</span></td></tr>
+      <tr><td>Telemetry</td><td><span class="zh">观测阶段、队列、资源</span><span class="en">Observes stages, queues, resources</span></td><td><span class="zh">只有平均值，解释不了 P99</span><span class="en">Averages only; can't explain P99</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">八条原则</span><span class="en">Eight principles</span></h3>
+  <ol class="zh">
+    <li><b>先定义有效工作：</b>大 batch 让请求超 SLO、取消的请求还在生成、padding 吃掉 FLOPs、低精度质量不达标、重试风暴——这些都提高 throughput 却不提高 goodput。</li>
+    <li><b>拆分 Cold / Hot Path：</b>加载权重、编译、Autotune、CUDA Graph capture、建 NCCL 通信器、大块内存池都在开门前做。热路径不分配大对象、不做 I/O 与日志格式化、不编译、不做非必要 <code>.item()</code>、不持粗粒度锁。</li>
+    <li><b>调度是性能功能：</b>FIFO、优先级、Deadline-aware、SJF（防饥饿）、Fair-share、Cache-aware、Topology-aware。到达率长期超服务率，再聪明的调度也救不了，要靠 Admission。取消必须一路传到 Executor。</li>
+    <li><b>Batching 是吞吐与等待的交换：</b>最优 batch 不是显存能装下的最大值，而是满足 SLO 时 goodput 最高的值。旋钮：<code>max_batch_size</code>、<code>max_wait</code>、兼容规则、优先级、队列上限。</li>
+    <li><b>异步是显式依赖，不是“不要同步”：</b>CPU 预处理、H2D、计算、通信、D2H、后处理形成流水；同步只留在真实数据依赖上，不用全局 <code>cudaDeviceSynchronize()</code> 阻塞无关请求。</li>
+    <li><b>内存是一等资源：</b>预分配后切分、size-class pool、paged/block、ring buffer / 双 buffer、取消时明确归还、水位触发 admission 或 eviction。驱逐不是免费空间。</li>
+    <li><b>专门化与安全回退并存：</b>每条快路径都要 capability 检测、正确性门槛、cache key、生命周期与淘汰、通用回退、升级后重验。</li>
+    <li><b>调优对象是关键路径：</b>如果 P99 主要花在排队上，kernel 快 2 倍也解决不了主要问题。</li>
+  </ol>
+  <ol class="en">
+    <li><b>Define useful work first:</b> huge batches that blow the SLO, cancelled requests still generating, padding eating FLOPs, low precision that fails quality, retry storms: all raise throughput without raising goodput.</li>
+    <li><b>Split the cold and hot paths:</b> loading weights, compiling, autotuning, CUDA Graph capture, NCCL communicators and big memory pools happen before opening. The hot path allocates nothing big, does no I/O or log formatting, never compiles, avoids needless <code>.item()</code> and coarse locks.</li>
+    <li><b>Scheduling is a performance feature:</b> FIFO, priority, deadline-aware, SJF (with anti-starvation), fair-share, cache-aware, topology-aware. If arrivals exceed service for long, no scheduler saves you; admission does. Cancellation must reach the executor.</li>
+    <li><b>Batching trades waiting for throughput:</b> the best batch is not the largest that fits in memory but the one with the highest goodput within the SLO. Knobs: <code>max_batch_size</code>, <code>max_wait</code>, compatibility rules, priority, queue limits.</li>
+    <li><b>Async means explicit dependencies, not “no syncs”:</b> CPU prep, H2D, compute, comms, D2H and post-processing form a pipeline; keep syncs only on real data dependencies and never block unrelated requests with a global <code>cudaDeviceSynchronize()</code>.</li>
+    <li><b>Memory is a first-class resource:</b> pre-allocate and slice, size-class pools, paged/block management, ring or double buffers, explicit return on cancel, watermarks that trigger admission or eviction. Eviction isn't free space.</li>
+    <li><b>Specialise, but keep a safe fallback:</b> every fast path needs capability checks, a correctness gate, a cache key, lifetime and eviction, a generic fallback, and re-validation after upgrades.</li>
+    <li><b>Tune the critical path:</b> if most of P99 is queueing, a 2× faster kernel won't fix the main problem.</li>
+  </ol>
+  <h3><span class="zh">四个公式</span><span class="en">Four formulas</span></h3>
+  <div class="formula">ρ = λ / (c · μ)　<span class="zh">ρ→1 排队延迟非线性上升；ρ&gt;1 系统不稳定</span><span class="en">ρ→1: queueing delay grows non-linearly; ρ&gt;1: unstable</span></div>
+  <div class="formula">T(B) = a + b·B　　T̄(B) = a/B + b</div>
+  <div class="formula">Padding Waste = 1 − Σ L_i / (B · max L_i)</div>
+  <div class="formula">M = M_weights + M_state/cache + M_act + M_workspace + M_graph + M_frag + M_reserve</div>
+  <h3><span class="zh">优化优先级</span><span class="en">Optimisation priority</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">层级</span><span class="en">Level</span></th><th><span class="zh">内容</span><span class="en">What</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">A 低侵入</span><span class="en">A low-intrusion</span></td><td><span class="zh">正确计时与阶段指标、删高频同步、<code>inference_mode</code>、Pinned Memory、异步 copy、调 batch/queue/worker、预热、常驻、预分配</span><span class="en">Correct timing and stage metrics, remove hot syncs, <code>inference_mode</code>, pinned memory, async copies, tune batch/queue/workers, warm-up, resident processes, pre-allocation</span></td></tr>
+      <tr><td><span class="zh">B 执行计划</span><span class="en">B execution plan</span></td><td><code>torch.compile</code>, shape buckets, CUDA Graph, fused ops, KV/workspace pools, compute-comm overlap</td></tr>
+      <tr><td><span class="zh">C 系统重构</span><span class="en">C system redesign</span></td><td>Continuous batching, prefill/decode disaggregation, paged KV cache, distributed executor, custom kernels/runtime, topology-aware routing</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 2：凑一车再发，等多久合适？</span><span class="en">Animation 2: how long should the truck wait?</span></h2>
+  <p class="zh">这是本页自设的示意模型：一批的服务时间 T(B) = a + b·B，固定开销 a = 2 ms，每件 b = 0.1 ms，SLO = 25 ms；平均凑批等待取 (B−1)/(2λ)，排队等待用 M/D/1 近似 ρ/(2(1−ρ))·T(B)。拖动滑块看 batch 和到达率的影响（粗略模型，用来建立直觉，不代替压测）。</p>
+  <p class="en">This is an illustrative model made up for this page: one batch takes T(B) = a + b·B, with fixed cost a = 2 ms, per item b = 0.1 ms and an SLO of 25 ms. The average wait to fill a batch is (B−1)/(2λ), and queueing uses the M/D/1 approximation ρ/(2(1−ρ))·T(B). Drag the sliders to see batch size and arrival rate interact (a rough model for intuition, not a load test).</p>
+  <div class="anim" id="a2"><div class="stage">
+    <svg viewBox="0 0 900 300" role="img" aria-label="batching calculator"><g id="calc"></g></svg>
+  </div>
+  <div class="calc">
+    <label>max batch B <input type="range" id="inB" min="1" max="64" value="16"><output id="oB">16</output></label>
+    <label><span class="zh">到达率 λ（rps）</span><span class="en">arrival λ (rps)</span> <input type="range" id="inL" min="50" max="3000" step="50" value="1500"><output id="oL">1500</output></label>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：组批省多少、等多少</span><span class="en">Example: what batching saves and costs</span></h2>
+  <p class="zh">沿用上面的示意模型 T(B) = 2 + 0.1·B（ms）：</p>
+  <p class="en">Using the same illustrative model T(B) = 2 + 0.1·B (ms):</p>
+  <div class="scroll"><table>
+    <thead><tr><th>B</th><th>T(B)</th><th><span class="zh">每件成本 a/B + b</span><span class="en">Per item a/B + b</span></th><th><span class="zh">单 worker 容量</span><span class="en">Capacity of one worker</span></th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td>2.1 ms</td><td>2.10 ms</td><td>≈ 476 rps</td></tr>
+      <tr><td>4</td><td>2.4 ms</td><td>0.60 ms</td><td>≈ 1,667 rps</td></tr>
+      <tr><td>16</td><td>3.6 ms</td><td>0.225 ms</td><td>≈ 4,444 rps</td></tr>
+      <tr><td>64</td><td>8.4 ms</td><td>0.131 ms</td><td>≈ 7,619 rps</td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">从 B=1 到 B=16，每件成本降到约 1/9（2.10 → 0.225 ms）；再到 64，每件成本还能降约 42%，但单批执行就要 8.4 ms（SLO 的三分之一），而且要排队的请求够多才凑得满。到达率只有 50 rps 时，凑满 16 件平均要等约 (16−1)/(2×50) s = 150 ms，远超 25 ms SLO——所以低流量时要靠 <code>max_wait</code> 截断，有多少发多少。若 padding 也存在：长度 [200, 700, 1200, 400] 混批，浪费 1 − 2500/(4×1200) ≈ 48%，按长度分桶能大幅降低。</p>
+  <p class="en">From B=1 to B=16 the per-item cost falls to about 1/9 (2.10 → 0.225 ms). Going on to 64 cuts it by another ~42%, but one batch then takes 8.4 ms (a third of the SLO), and only fills if enough requests are waiting. At just 50 rps, filling 16 slots takes on average (16−1)/(2×50) s = 150 ms, far beyond a 25 ms SLO, so at low traffic <code>max_wait</code> must cut the wait and ship what's there. Padding adds to this: mixing lengths [200, 700, 1200, 400] wastes 1 − 2500/(4×1200) ≈ 48%, which length buckets cut sharply.</p>
+  <pre><code># Three ways to serve the same N requests on one GPU (xs: tensor [N, ...] on the GPU)
+@torch.inference_mode()
+def blocking(xs):                 # sync after every request: the CPU waits for the GPU each time
+    outs = []
+    for x in xs:
+        outs.append(model(x.unsqueeze(0)))
+        torch.cuda.synchronize()
+    return torch.cat(outs)
+
+@torch.inference_mode()
+def queued(xs):                   # no per-request sync, but still N x (Python + launches)
+    return torch.cat([model(x.unsqueeze(0)) for x in xs])
+
+@torch.inference_mode()
+def batched(xs, max_b=16):        # fixed cost a is paid once per batch, not once per request
+    return torch.cat([model(xs[i:i + max_b]) for i in range(0, len(xs), max_b)])</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>GPU 利用率高就以为没问题。</b>P99 可能被 batch 等待、长短请求互扰、过载或“取消了还在算”拖垮。按 Queue / Batch / Service 拆开看。</li>
+    <li><b>batch 开到显存装满为止。</b>扫一遍 batch，画 latency–throughput–goodput 曲线，选 SLO 内 goodput 最高点。</li>
+    <li><b>“尽量不拒绝”。</b>ρ 逼近 1 时不限流，结果是所有人一起超时；快速失败对 goodput 更友好。</li>
+    <li><b>显存还剩很多却拒绝请求，以为是 bug。</b>Runtime 要为 workspace、graph pool、通信 buffer、碎片留安全余量，看承诺模型而不是 <code>nvidia-smi</code> 瞬时值。</li>
+    <li><b>只有平均延迟。</b>偶发尖峰常来自首次编译、graph capture、allocator 扩容、GC、模型切换、checkpoint；Cold Path 事件要单独打标。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>High GPU utilisation means all is well.</b> P99 may be wrecked by batch waits, long/short interference, overload, or cancelled work still running. Split latency into queue, batch and service.</li>
+    <li><b>Batching until memory is full.</b> Sweep batch sizes, plot latency–throughput–goodput, and pick the highest goodput within the SLO.</li>
+    <li><b>“Never reject anything.”</b> Without limits as ρ approaches 1, everyone times out together. Failing fast is kinder to goodput.</li>
+    <li><b>Rejecting with free memory looks like a bug.</b> The runtime reserves headroom for workspaces, graph pools, comm buffers and fragmentation. Look at the commitment model, not an instant <code>nvidia-smi</code> reading.</li>
+    <li><b>Only tracking averages.</b> Occasional spikes come from first compiles, graph capture, allocator growth, GC, model swaps or checkpoints. Tag cold-path events separately.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：为什么利用率接近 100% 时 P99 会快速恶化？</span><span class="en">Interview: why does P99 explode near 100% utilisation?</span></summary><div>
+    <p class="zh">系统没有余量吸收到达抖动，服务时间稍有波动就会积累队列；排队延迟在高利用区非线性增长（大致与 ρ/(1−ρ) 成正比）。</p>
+    <p class="en">There is no slack to absorb bursts, so small service-time variations pile up in the queue. Queueing delay grows non-linearly at high utilisation (roughly with ρ/(1−ρ)).</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：Hot Path 应避免哪些操作？</span><span class="en">Interview: what must the hot path avoid?</span></summary><div>
+    <p class="zh">模型加载、编译、Autotune、文件/网络 I/O、日志格式化、大对象分配、粗粒度锁和非必要设备同步。判断标准：能在请求到来前完成的，就不放进每请求路径。</p>
+    <p class="en">Model loading, compiling, autotuning, file/network I/O, log formatting, large allocations, coarse locks and needless device syncs. The test: if it can be done before the request arrives, it doesn't belong on the per-request path.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：Shape Bucket 的收益和代价？</span><span class="en">Interview: benefits and costs of shape buckets?</span></summary><div>
+    <p class="zh">收益：降低 padding，提高编译 plan、CUDA Graph 和 kernel 配置的复用。代价：队列被拆分、cache 数量增加，桶太细会降低合批率。</p>
+    <p class="en">Benefits: less padding, more reuse of compiled plans, CUDA Graphs and kernel configs. Costs: split queues and more cache entries; buckets that are too fine lower the batching rate.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">Runtime 管的是整条流水而不是一台机床：开门前备好模具（Cold Path），门口限流（Admission），凑车别让客户久等（Batching），只算按时交付的合格货（Goodput）。</p>
+  <p class="en">A runtime manages the whole flow, not one machine: set up molds before opening (cold path), limit entry at the gate (admission), fill trucks without making customers wait (batching), and count only good goods delivered on time (goodput).</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="cuda-graph,torch-compile,continuous-batching,paged-attention,metrics,bottleneck"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/2309.06180">Efficient Memory Management for Large Language Model Serving with PagedAttention</a> — Kwon et al., SOSP 2023</li><li>Orca: A Distributed Serving System for Transformer-Based Generative Models — Yu et al., OSDI 2022</li><li>Clipper: A Low-Latency Online Prediction Serving System — Crankshaw et al., NSDI 2017</li><li><a href="https://docs.pytorch.org/docs/stable/notes/cuda.html">CUDA semantics (streams, events, caching allocator, CUDA Graphs)</a> — PyTorch</li><li>PyTorch 2: Faster Machine Learning Through Dynamic Python Bytecode Transformation and Graph Compilation — Ansel et al., ASPLOS 2024</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const C = '#4338ca';
+  const $ = id => document.getElementById(id);
+  const zones = $('zones'), ordsG = $('ords'), pipe = $('pipe'), card = $('card');
+  // control plane strip
+  const zCtl = S('rect', { class: 'zone', x: 14, y: 12, width: 872, height: 36, rx: 8, fill: C, 'fill-opacity': .08, stroke: C, 'stroke-width': 1.5 }, zones);
+  const tCtl = S('text', { x: 28, y: 35, 'font-size': 13, 'font-weight': 700, fill: 'currentColor' }, zones);
+  // data plane
+  const zData = S('rect', { class: 'zone', x: 14, y: 60, width: 586, height: 220, rx: 10, fill: '#a5b4fc', 'fill-opacity': .06, stroke: '#9aa6b2', 'stroke-dasharray': '6 5' }, zones);
+  const tData = S('text', { x: 28, y: 80, 'font-size': 13, 'font-weight': 700, fill: 'currentColor' }, zones);
+  // gate & admission
+  S('text', { x: 28, y: 104, 'font-size': 12, fill: '#9aa6b2', text: 'Gateway' }, zones);
+  const gateBar = S('rect', { x: 212, y: 96, width: 8, height: 170, rx: 3, fill: '#22313f' }, zones);
+  S('text', { x: 230, y: 104, 'font-size': 12, fill: '#9aa6b2', text: 'Admission → Queue' }, zones);
+  S('text', { x: 430, y: 104, 'font-size': 12, fill: '#9aa6b2', text: 'Batcher' }, zones);
+  const truckS = S('rect', { class: 'fade', x: 426, y: 136, width: 160, height: 34, rx: 6, fill: 'none', stroke: C, 'stroke-width': 2 }, zones);
+  const truckL = S('rect', { class: 'fade', x: 426, y: 206, width: 160, height: 34, rx: 6, fill: 'none', stroke: C, 'stroke-width': 2 }, zones);
+  const tS = S('text', { class: 'fade', x: 430, y: 130, 'font-size': 11, fill: 'currentColor', text: 'bucket: short' }, zones);
+  const tL = S('text', { class: 'fade', x: 430, y: 200, 'font-size': 11, fill: 'currentColor', text: 'bucket: long' }, zones);
+  const rejBox = S('g', { class: 'fade' }, zones);
+  S('rect', { x: 230, y: 234, width: 150, height: 34, rx: 6, fill: '#d93a1f', 'fill-opacity': .1, stroke: '#d93a1f', 'stroke-dasharray': '4 3' }, rejBox);
+  S('text', { x: 240, y: 230, 'font-size': 11, 'font-weight': 700, fill: '#d93a1f', text: 'rejected fast (429)' }, rejBox);
+  // execution plane
+  const zExec = S('rect', { class: 'zone', x: 612, y: 60, width: 274, height: 220, rx: 10, fill: '#1d5fd6', 'fill-opacity': .05, stroke: '#9aa6b2', 'stroke-dasharray': '6 5' }, zones);
+  const tExec = S('text', { x: 626, y: 80, 'font-size': 13, 'font-weight': 700, fill: 'currentColor' }, zones);
+  S('rect', { x: 626, y: 126, width: 246, height: 54, rx: 8, fill: '#22313f', 'fill-opacity': .9 }, zones);
+  S('text', { x: 636, y: 122, 'font-size': 11, fill: '#9aa6b2', text: 'GPU' }, zones);
+  const prep = ['plan cache: graph[b=8]', 'memory pool: ■■■■■■', 'weights loaded', 'NCCL comm ready'];
+  const prepEls = prep.map((t, k) => S('text', { class: 'fade', x: 632, y: 202 + k * 19, 'font-size': 11, 'font-weight': 700, fill: '#15803d', text: '✓ ' + t }, zones));
+  const cancelX = S('text', { class: 'fade', x: 0, y: 0, 'font-size': 22, 'font-weight': 800, fill: '#d93a1f', text: '✕' }, zones);
+  // orders
+  const L = [0, 1, 0, 0, 1, 0, 1, 0, 0, 1];
+  const ords = L.map((l, k) => {
+    const g = S('g', { class: 'ord' }, ordsG);
+    S('rect', { x: 0, y: 0, width: l ? 40 : 20, height: 18, rx: 3, fill: l ? '#c2410c' : '#ffc400', stroke: '#1b2026', 'stroke-width': .8 }, g);
+    return g;
+  });
+  // pipeline lanes (step 5)
+  const lanesN = ['CPU prep', 'H2D', 'GPU run', 'D2H'];
+  const pipeEls = [];
+  lanesN.forEach((n, r) => {
+    pipeEls.push(S('text', { x: 28, y: 312 + r * 30, 'font-size': 12, 'font-weight': 700, fill: 'currentColor', text: n }, pipe));
+    for (let j = 0; j < 4; j++) {
+      const x0 = 110 + (j + r) * 108;
+      const w = r === 2 ? 104 : 64;
+      pipeEls.push(S('rect', { x: x0, y: 298 + r * 30, width: w, height: 20, rx: 3, fill: ['#a5b4fc', '#ffc400', '#1d5fd6', '#15803d'][r] }, pipe));
+      pipeEls.push(S('text', { x: x0 + 6, y: 312 + r * 30, 'font-size': 11, fill: r === 2 ? '#fff' : '#1b2026', text: 'N' + (j ? '+' + j : '') }, pipe));
+    }
+  });
+  pipe.classList.add('fade');
+  // rule card
+  const c1 = S('text', { x: 28, y: 318, 'font-size': 16, 'font-weight': 800, fill: C }, card);
+  const c2 = S('text', { x: 28, y: 348, 'font-size': 15, fill: 'currentColor' }, card);
+  const c3 = S('text', { x: 28, y: 376, 'font-size': 15, fill: 'currentColor' }, card);
+  const c4 = S('text', { x: 28, y: 410, 'font-size': 15, 'font-weight': 700, fill: '#15803d' }, card);
+  const gate = k => [28 + (k % 4) * 44, 116 + Math.floor(k / 4) * 30];
+  const queue = k => [234 + (k % 4) * 46, 120 + Math.floor(k / 4) * 30];
+  const shortIdx = [0, 2, 3, 5, 7], longIdx = [1, 4, 6];
+  const posAt = (k, i) => {
+    if (i < 2) return gate(k);
+    if (k >= 8) return [240 + (k - 8) * 50, 242];
+    if (i === 2) return queue(k);
+    const si = shortIdx.indexOf(k), li = longIdx.indexOf(k);
+    if (si >= 0) return i >= 4 ? [640 + si * 26, 144] : [434 + si * 26, 144];
+    return [434 + li * 46, 214];
+  };
+  const steps = [
+    { zh: '三层分工：总部（控制面）决定跑什么模型、几个副本；调度室（数据面）在门口收单、排队、组批；车间（执行面）只管快速执行。订单在门口等着。', en: 'Three layers: HQ (control plane) decides which model and how many replicas; the dispatch office (data plane) takes, queues and batches orders; the shop floor (execution plane) just executes fast. Orders wait at the gate.' },
+    { zh: '厂规 2：开门前备好一切（Cold Path）——加载权重、编译、捕获 CUDA Graph、建内存池和 NCCL 通信器。之后热路径里不再做这些。', en: 'Rule 2: prepare everything before opening (cold path): load weights, compile, capture CUDA Graphs, build memory pools and NCCL communicators. None of it happens on the hot path later.' },
+    { zh: '厂规 3：门口限流（Admission）。队列上限 8，后到的 2 单当场婉拒（快速失败），而不是让所有订单一起超时。ρ = λ/(cμ) 接近 1 时排队非线性变长。', en: 'Rule 3: limit entry (admission). Queue cap is 8; the last 2 orders are rejected at once (fail fast) instead of everyone timing out. As ρ = λ/(cμ) nears 1, queueing grows non-linearly.' },
+    { zh: '厂规 4：按长度分桶再组批（Shape Bucket + Dynamic Batching）。短单一车、长单一车，padding 少，还能复用同一张编译图 / CUDA Graph。', en: 'Rule 4: bucket by length, then batch (shape buckets + dynamic batching). Short orders in one truck, long ones in another: less padding, and the same compiled plan / CUDA Graph is reused.' },
+    { zh: '热路径：短单这一车进车间，直接用缓存好的 plan 和预分配的内存池，不分配、不编译、不做 I/O。长单车在等下一轮。', en: 'Hot path: the short-order truck enters the shop and uses the cached plan and pre-allocated pool. No allocation, no compile, no I/O. The long-order truck waits for the next round.' },
+    { zh: '厂规 5：异步流水 + 显式依赖。CPU 预处理 N+1、H2D 搬运、GPU 计算 N、D2H 回传同时进行；只在真实数据依赖处用 Event 同步。', en: 'Rule 5: an async pipeline with explicit dependencies. CPU prep of N+1, H2D, GPU compute of N and D2H all overlap; sync only on real data dependencies with events.' },
+    { zh: '厂规 1 和 8：客户取消的订单要一路通知到车间（否则 GPU 白算）；最终只数按 SLO 合格交付的货，并且只优化关键路径。', en: 'Rules 1 and 8: a cancelled order must be signalled all the way to the shop (or the GPU wastes work). In the end, count only goods delivered within the SLO, and optimise only the critical path.' }
+  ];
+  const cards = [
+    ['Control plane / Data plane / Execution plane', '控制面 = 运行什么　数据面 = 何时运行谁　执行面 = 怎么跑得快', 'what runs / when and who / how fast'],
+    ['Cold path ≠ hot path', '能在请求到来前完成的，就不放进每请求路径', 'If it can be done before the request arrives, keep it off the request path'],
+    ['Admission control: ρ = λ / (c·μ)', '“尽量不拒绝”常常变成“所有人都超时”', '“Never reject” often becomes “everyone times out”'],
+    ['Padding waste = 1 − ΣLᵢ / (B·max Lᵢ)', '分桶降低 padding；桶太细会减少可合批的请求', 'Buckets cut padding; too many buckets cut batching'],
+    ['Hot path: cached plan + memory pool', '无分配、无编译、无 I/O、无全局同步', 'No allocation, no compile, no I/O, no global sync'],
+    ['', '', ''],
+    ['Goodput, not utilisation', '取消必须传到 Executor；P99 主要在排队时，先修队列', 'Cancellation reaches the executor; if P99 is mostly queueing, fix the queue']
+  ];
+  function render(i) {
+    const en = FA.lang() === 'en';
+    tCtl.textContent = en ? 'Control plane (HQ): model version · config · routing · scaling · health · rollback' : '控制面（总部）：模型版本 · 配置 · 路由 · 扩缩容 · 健康检查 · 回滚';
+    tData.textContent = en ? 'Data plane (dispatch office)' : '数据面（调度室）';
+    tExec.textContent = en ? 'Execution plane (shop floor)' : '执行面（车间）';
+    zCtl.setAttribute('stroke-width', i === 0 ? 3 : 1.5);
+    zData.setAttribute('stroke', i >= 2 && i <= 3 ? C : '#9aa6b2');
+    zExec.setAttribute('stroke', i === 1 || i === 4 ? C : '#9aa6b2');
+    gateBar.setAttribute('fill', i === 2 ? '#d93a1f' : '#22313f');
+    ords.forEach((g, k) => {
+      const [px, py] = posAt(k, i);
+      g.style.transform = `translate(${px}px,${py}px)`;
+      g.classList.toggle('hide', (i === 6 && k === 3) || (k >= 8 && i >= 4));
+    });
+    [truckS, truckL, tS, tL].forEach(e => e.classList.toggle('hide', i < 3));
+    rejBox.classList.toggle('hide', !(i === 2 || i === 3));
+    prepEls.forEach((e, k) => { e.classList.toggle('hide', i < 1); e.style.transitionDelay = (i === 1 ? k * .3 : 0) + 's'; });
+    const [cx, cy] = posAt(3, 4);
+    cancelX.setAttribute('x', cx + 3); cancelX.setAttribute('y', cy + 17);
+    cancelX.classList.toggle('hide', i !== 6);
+    pipe.classList.toggle('hide', i !== 5);
+    card.classList.toggle('hide', i === 5);
+    card.querySelectorAll('text').forEach(t => t.classList.add('fade'));
+    const cd = cards[i];
+    c1.textContent = cd[0]; c2.textContent = en ? cd[2] : cd[1]; c3.textContent = '';
+    c4.textContent = i === 6 ? (en ? 'Goodput = 4 short orders within SLO / time (cancelled + rejected not counted)' : 'Goodput = SLO 内完成的 4 个短单 / 时间（取消、拒绝的不算）') : '';
+    if (i === 2) c3.textContent = en ? 'Queue cap 8 · 2 orders rejected in < 1 ms' : '队列上限 8 · 2 单在 1 ms 内被婉拒';
+    if (i === 3) c3.textContent = en ? 'Mixed batch [200, 700, 1200, 400] → 48% padding' : '混批 [200, 700, 1200, 400] → 48% padding';
+  }
+  FA.player('#a1', { steps, render, interval: 4300 });
+
+  // ---------- a2: batching calculator ----------
+  const g = $('calc'), inB = $('inB'), inL = $('inL'), oB = $('oB'), oL = $('oL');
+  const a = 2, b = 0.1, SLO = 25;
+  const rows = [['per item', 'a/B + b'], ['capacity', 'B / T(B)'], ['latency', 'fill + queue + T(B)']];
+  const bars = rows.map((r, k) => {
+    const y = 40 + k * 70;
+    const t1 = S('text', { x: 20, y: y + 18, 'font-size': 14, 'font-weight': 700, fill: 'currentColor' }, g);
+    S('text', { x: 20, y: y + 36, 'font-size': 12, fill: '#9aa6b2', text: r[1] }, g);
+    S('rect', { x: 190, y, width: 560, height: 28, rx: 4, fill: '#9aa6b2', opacity: .15 }, g);
+    const bar = S('rect', { x: 190, y, width: 0, height: 28, rx: 4, fill: C }, g);
+    const val = S('text', { x: 760, y: y + 20, 'font-size': 14, 'font-weight': 700, fill: 'currentColor' }, g);
+    return { t1, bar, val };
+  });
+  const sloLine = S('path', { d: '', stroke: '#d93a1f', 'stroke-width': 2, 'stroke-dasharray': '5 4' }, g);
+  const sloT = S('text', { x: 0, y: 252, 'font-size': 12, 'font-weight': 700, fill: '#d93a1f', text: 'SLO 25 ms' }, g);
+  const verdict = S('text', { x: 20, y: 286, 'font-size': 15, 'font-weight': 700, fill: 'currentColor' }, g);
+  function calc() {
+    const en = FA.lang() === 'en';
+    const B = +inB.value, lam = +inL.value; oB.value = B; oL.value = lam;
+    const T = a + b * B, per = a / B + b, cap = B / T * 1000;
+    const rho = lam / cap;
+    const fill = B > 1 ? (B - 1) / (2 * lam) * 1000 : 0;
+    const wq = rho < 1 ? rho / (2 * (1 - rho)) * T : Infinity;
+    const lat = fill + wq + T;
+    bars[0].t1.textContent = en ? 'cost per item' : '每件成本';
+    bars[1].t1.textContent = en ? 'capacity' : '容量';
+    bars[2].t1.textContent = en ? 'avg latency' : '平均延迟';
+    bars[0].bar.setAttribute('width', 560 * Math.min(1, per / 2.1)); bars[0].val.textContent = per.toFixed(2) + ' ms';
+    bars[1].bar.setAttribute('width', 560 * Math.min(1, cap / 8000)); bars[1].val.textContent = Math.round(cap) + ' rps';
+    bars[1].bar.setAttribute('fill', rho >= 1 ? '#d93a1f' : '#15803d');
+    const latW = isFinite(lat) ? Math.min(1, lat / 60) : 1;
+    bars[2].bar.setAttribute('width', 560 * latW);
+    bars[2].bar.setAttribute('fill', lat > SLO ? '#d93a1f' : '#15803d');
+    bars[2].val.textContent = isFinite(lat) ? lat.toFixed(1) + ' ms' : '∞';
+    const sx = 190 + 560 * SLO / 60; sloLine.setAttribute('d', `M${sx} 176 V240`); sloT.setAttribute('x', sx - 30);
+    verdict.setAttribute('fill', rho >= 1 || lat > SLO ? '#d93a1f' : '#15803d');
+    verdict.textContent = rho >= 1 ? (en ? `ρ = ${rho.toFixed(2)} ≥ 1: arrivals exceed capacity, the queue grows without bound` : `ρ = ${rho.toFixed(2)} ≥ 1：到达超过容量，队列无限增长`)
+      : lat > SLO ? (en ? `ρ = ${rho.toFixed(2)}: within capacity, but latency misses the SLO (lower B or add max_wait)` : `ρ = ${rho.toFixed(2)}：容量够，但延迟超 SLO（减小 B 或设 max_wait）`)
+      : (en ? `ρ = ${rho.toFixed(2)}: within SLO, every request counts toward goodput` : `ρ = ${rho.toFixed(2)}：满足 SLO，每个请求都算进 goodput`);
+  }
+  inB.addEventListener('input', calc); inL.addEventListener('input', calc);
+  document.addEventListener('fa-lang', calc);
+  calc();
+}
+</script>
+</body>
+</html>

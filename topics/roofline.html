@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Roofline 模型 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .dotg{transform-origin:0 0;transition:transform 1s cubic-bezier(.4,.1,.2,1),opacity .4s}
+#a1 .ghost,#a1 .roofpart,#a1 .lim{transition:opacity .5s}
+#a1 .belt{animation:rfbelt .6s linear infinite}
+#a1 .ram{transform-box:fill-box;transform-origin:center top;animation:rfram 1s ease-in-out infinite}
+#a1 .conv,#a1 .press{transition:stroke .4s,fill .4s}
+#a1 .hide{opacity:0}
+@keyframes rfbelt{to{stroke-dashoffset:-20}}
+@keyframes rfram{0%,100%{transform:translateY(0)}50%{transform:translateY(26px)}}
+@media (prefers-reduced-motion:reduce){#a1 .belt,#a1 .ram{animation:none}}
+</style>
+</head>
+<body data-topic="roofline">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">车间里新装了一台<b>冲压机（Tensor Core）</b>，铭牌写着每秒 312 万亿次冲压。可原料要从远处的<b>大仓库（HBM）</b>用<b>传送带</b>运过来，传送带每秒只能送 2 万亿字节。厂长算了一笔账：冲压机想不停，每送来一个字节的料，就得在上面冲 <b>156 下</b>。</p>
+    <p class="zh">有的工单（比如两堆零件逐个相加）每 6 个字节的料只冲 1 下：传送带拼命跑，冲压机却大部分时间在<b>空等</b>，这时它的速度根本不重要，决定产量的是<b>传送带</b>。有的工单（大矩阵乘）一块料要反复冲上千下，传送带早就够用，冲压机才是上限。</p>
+    <p class="zh">所以买更快的冲压机之前，先数一数<b>“每个字节冲几下”</b>（算术强度）。想让冲压机忙起来，办法不是加速机器，而是让每块料<b>多用几次</b>：料放在工作台上反复冲（Tiling）、半成品不送回仓库（算子融合）、一副模具同时给 256 张订单用（Batching）。代价是更占工作台、单张订单等得更久。</p>
+    <p class="en">The workshop installs a new <b>stamping press (Tensor Cores)</b> rated at 312 trillion hits per second. But material comes from the distant <b>warehouse (HBM)</b> on a <b>conveyor</b> that moves only 2 trillion bytes per second. The plant manager does the math: to keep the press busy, every byte that arrives must be hit about <b>156 times</b>.</p>
+    <p class="en">Some orders (say, adding two piles of parts one by one) need just 1 hit per 6 bytes. The conveyor runs flat out and the press mostly <b>waits</b>. Its speed doesn't matter; the <b>conveyor</b> sets output. Other orders (a big matrix multiply) hit each piece of material over a thousand times. Now the conveyor has slack and the press is the limit.</p>
+    <p class="en">So before buying a faster press, count <b>hits per byte</b> (arithmetic intensity). To keep the press busy, don't speed up the machine; make each piece of material <b>work harder</b>: keep it on the workbench and stamp it many times (tiling), don't send half-finished goods back to the warehouse (kernel fusion), let one mold serve 256 orders at once (batching). The price: more workbench space, and each single order may wait longer.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>GPU / Roofline</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">冲压机铭牌速度</span><span class="en">Press nameplate speed</span></td><td>Peak FLOPS <span class="zh">（A100 BF16 稠密 312 TFLOPS）</span><span class="en">(A100 BF16 dense 312 TFLOPS)</span></td><td><span class="zh">平的那段屋顶</span><span class="en">The flat part of the roof</span></td></tr>
+      <tr><td><span class="zh">传送带速度</span><span class="en">Conveyor speed</span></td><td><span class="zh">HBM 带宽（A100 80GB 约 2.0 TB/s）</span><span class="en">HBM bandwidth (A100 80GB ≈ 2.0 TB/s)</span></td><td><span class="zh">斜的那段屋顶</span><span class="en">The sloped part of the roof</span></td></tr>
+      <tr><td><span class="zh">每个字节冲几下</span><span class="en">Hits per byte of material</span></td><td><span class="zh">算术强度 AI = FLOPs / Bytes</span><span class="en">Arithmetic intensity AI = FLOPs / bytes</span></td><td><span class="zh">决定点落在图的哪里</span><span class="en">Decides where the kernel sits on the chart</span></td></tr>
+      <tr><td><span class="zh">冲压机刚好不等料的强度</span><span class="en">Intensity where the press just stops waiting</span></td><td>Ridge point = Peak / BW <span class="zh">≈ 156</span><span class="en">≈ 156</span></td><td><span class="zh">左边访存受限，右边计算受限</span><span class="en">Left: memory-bound. Right: compute-bound</span></td></tr>
+      <tr><td><span class="zh">冲压机空等料</span><span class="en">Press idle, waiting for material</span></td><td>Memory-bound</td><td><span class="zh">提速靠减少搬运，不靠加算力</span><span class="en">Fix by moving fewer bytes, not more FLOPS</span></td></tr>
+      <tr><td><span class="zh">传送带有富余</span><span class="en">Conveyor has slack</span></td><td>Compute-bound</td><td><span class="zh">看 Tensor Core、精度、矩阵形状</span><span class="en">Look at Tensor Cores, dtype, shapes</span></td></tr>
+      <tr><td><span class="zh">料留在工作台上反复冲</span><span class="en">Keep material on the workbench</span></td><td>Tiling / <span class="zh">数据复用（Shared Memory）</span><span class="en">data reuse (shared memory)</span></td><td><span class="zh">同样 FLOPs，更少 HBM 字节</span><span class="en">Same FLOPs, fewer HBM bytes</span></td></tr>
+      <tr><td><span class="zh">半成品不送回仓库</span><span class="en">Don't send WIP back to the warehouse</span></td><td>Kernel fusion</td><td><span class="zh">省掉中间张量的读写</span><span class="en">Removes intermediate reads and writes</span></td></tr>
+      <tr><td><span class="zh">一副模具同时接 256 张订单</span><span class="en">One mold serves 256 orders</span></td><td><span class="zh">增大 Batch（decode）</span><span class="en">Larger batch (decode)</span></td><td><span class="zh">权重读一次用 256 次，AI ≈ batch</span><span class="en">Weights read once, used 256 times; AI ≈ batch</span></td></tr>
+      <tr><td><span class="zh">把料箱做小</span><span class="en">Smaller crates</span></td><td>BF16 → FP8 / INT4</td><td><span class="zh">FP8 字节减半、INT4 再减半，AI 随之翻倍</span><span class="en">FP8 halves the bytes, INT4 halves them again; AI rises accordingly</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：一个点在屋顶下移动</span><span class="en">Animation: a dot moving under the roof</span></h2>
+  <p class="zh">左边是 A100（BF16 稠密）的 Roofline，双对数坐标；右边是同一时刻的车间：红框标出谁在拖后腿。数字是理想上限，标“约”的为粗略值。</p>
+  <p class="en">Left: the A100 (BF16 dense) roofline on log–log axes. Right: the same moment in the workshop; the red outline shows what is holding things back. Numbers are ideal upper bounds; "≈" marks rough figures.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 440" role="img" aria-label="Roofline model animation">
+      <g id="grid"></g>
+      <g id="roof"></g>
+      <g id="ghosts"></g>
+      <g id="extra"></g>
+      <g class="dotg" id="dot">
+        <circle r="9" fill="#e5482d" stroke="#fff" stroke-width="2"/>
+        <text id="dotT" x="14" y="-12" font-size="13" font-weight="700" fill="currentColor"></text>
+      </g>
+      <g id="inset"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>Roofline 模型</b>用两个硬件数字给一个 Kernel 的性能画上限：计算峰值 <i>P<sub>peak</sub></i> 和内存带宽 <i>BW</i>。Kernel 只用一个数字描述：<b>算术强度</b>，即每搬运 1 字节做多少次浮点运算。它的用途是<b>先判断方向</b>：该优化计算，还是该优化数据搬运。</p>
+  <p class="en">The <b>roofline model</b> bounds a kernel's performance with two hardware numbers: peak compute <i>P<sub>peak</sub></i> and memory bandwidth <i>BW</i>. The kernel is described by one number: <b>arithmetic intensity</b>, the FLOPs done per byte moved. Its job is to <b>pick a direction first</b>: optimize compute, or optimize data movement.</p>
+  <div class="formula">AI = FLOPs / Bytes transferred &nbsp;&nbsp;(FLOPs/Byte)</div>
+  <div class="formula">P_attainable ≤ min( P_peak , BW × AI )</div>
+  <div class="formula">AI_ridge = P_peak / BW</div>
+  <ul class="zh">
+    <li><b>Bytes 要算目标存储层级的真实流量。</b>研究 HBM Roofline 就用 HBM 与芯片之间实际搬的字节，不是把张量大小相加；Cache 命中、复用和重复加载都会改变它。</li>
+    <li>当 BW × AI &lt; P<sub>peak</sub>：点落在<b>斜坡</b>上，倾向 <b>Memory-Bound</b>；否则落在<b>平台</b>上，倾向 <b>Compute-Bound</b>。</li>
+    <li>举个整数例子：稠密峰值 100 TFLOP/s、HBM 1 TB/s，Ridge Point = 100 FLOPs/Byte。AI 明显低于 100 的 Kernel，靠“让计算单元更忙”到不了峰值，应先减少访存或增加复用。</li>
+    <li>A100 80GB SXM（HBM2e 2,039 GB/s）：312 / 约 2.0 ≈ <b>156</b>（A100 40GB 为 1,555 GB/s，Ridge ≈ 200）；H100 SXM：BF16 稠密约 989 TFLOPS、3.35 TB/s，Ridge ≈ <b>295</b>。新卡算力涨得比带宽快，Ridge 右移，更多算子变成访存受限。</li>
+    <li>同一张卡有<b>多层屋顶</b>：Tensor Core 峰值、CUDA Core 峰值（A100 FP32 19.5 TFLOPS）、L2 带宽、HBM 带宽、PCIe 带宽……逐元素算子不走 Tensor Core，应拿对应的那层屋顶比。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Bytes means real traffic at the memory level you study.</b> For an HBM roofline, count bytes actually moved between HBM and the chip, not the sum of tensor sizes. Cache hits, reuse and reloads all change it.</li>
+    <li>If BW × AI &lt; P<sub>peak</sub>, the point sits on the <b>slope</b> and tends to be <b>memory-bound</b>. Otherwise it sits on the <b>flat roof</b> and tends to be <b>compute-bound</b>.</li>
+    <li>A round-number example: a 100 TFLOP/s dense peak with 1 TB/s HBM gives a ridge point of 100 FLOPs/byte. A kernel well below 100 can't reach peak by keeping compute units busier; first cut memory traffic or add reuse.</li>
+    <li>A100 80GB SXM (HBM2e, 2,039 GB/s): 312 / ≈2.0 ≈ <b>156</b> (the A100 40GB has 1,555 GB/s, ridge ≈ 200). H100 SXM: ≈989 TFLOPS BF16 dense and 3.35 TB/s, ridge ≈ <b>295</b>. Compute grows faster than bandwidth on new GPUs, so the ridge moves right and more ops become memory-bound.</li>
+    <li>One GPU has <b>several roofs</b>: Tensor Core peak, CUDA-core peak (A100 FP32 19.5 TFLOPS), L2 bandwidth, HBM bandwidth, PCIe… Element-wise ops don't use Tensor Cores, so compare them with the matching roof.</li>
+  </ul>
+  <h3><span class="zh">常见算子大概落在哪（BF16/FP16，HBM 理想流量）</span><span class="en">Where common ops land (BF16/FP16, ideal HBM traffic)</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">算子</span><span class="en">Op</span></th><th>AI (FLOPs/B)</th><th><span class="zh">A100 上</span><span class="en">On A100</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">向量加 C = A + B</span><span class="en">Vector add C = A + B</span></td><td>1 / 6 ≈ 0.17</td><td>Memory-bound</td></tr>
+      <tr><td>ReLU / GELU / Dropout / add</td><td><span class="zh">约 0.25 – 2</span><span class="en">≈ 0.25 – 2</span></td><td>Memory-bound</td></tr>
+      <tr><td>LayerNorm / Softmax</td><td><span class="zh">约 1 – 3</span><span class="en">≈ 1 – 3</span></td><td>Memory-bound</td></tr>
+      <tr><td><span class="zh">Decode GEMV（batch 1，读一遍权重）</span><span class="en">Decode GEMV (batch 1, one pass over weights)</span></td><td>≈ 1</td><td>Memory-bound</td></tr>
+      <tr><td><span class="zh">Decode 小矩阵乘（batch b ≪ hidden）</span><span class="en">Decode GEMM (batch b ≪ hidden)</span></td><td>≈ b</td><td><span class="zh">b ≳ 156 才进平台</span><span class="en">Reaches the flat roof at b ≳ 156</span></td></tr>
+      <tr><td><span class="zh">方阵 GEMM n = 4096</span><span class="en">Square GEMM n = 4096</span></td><td>n / 3 ≈ 1365</td><td>Compute-bound</td></tr>
+      <tr><td><span class="zh">朴素 Attention（S 矩阵写回 HBM）</span><span class="en">Naive attention (S written to HBM)</span></td><td><span class="zh">低</span><span class="en">Low</span></td><td><span class="zh">FlashAttention 把 S 留在片上，AI 大幅提高</span><span class="en">FlashAttention keeps S on chip and raises AI a lot</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">怎么把点往右上挪</span><span class="en">How to move a point up and to the right</span></h3>
+  <ul class="zh">
+    <li><b>算子融合</b>：LayerNorm + GELU + add 三个 Kernel 合成一个，中间结果不落 HBM，字节可少到约 1/3（示意，取决于张量形状）。</li>
+    <li><b>Tiling / 复用</b>：GEMM 把块搬进 Shared Memory 与寄存器，一块数据参与多次乘加。</li>
+    <li><b>Batching</b>：decode 时权重读一次服务 b 个请求，AI ≈ b。</li>
+    <li><b>低精度</b>：BF16 → FP8，同样 FLOPs 字节减半；在支持 FP8 的卡上（如 H100，A100 不支持 FP8 Tensor Core），进入平台后还能换到更高的 FP8 屋顶。</li>
+    <li>点在屋顶<b>下面很远</b>，说明有屋顶没画出的损失：Launch 开销、Occupancy 不足、Warp Divergence、非合并访存、Bank Conflict、同步……这要用 Nsight Compute 查。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Kernel fusion</b>: merge LayerNorm + GELU + add into one kernel so intermediates never hit HBM; bytes can drop to roughly a third (illustrative; depends on shapes).</li>
+    <li><b>Tiling / reuse</b>: a GEMM moves tiles into shared memory and registers so each value takes part in many multiply-adds.</li>
+    <li><b>Batching</b>: in decode, read the weights once for b requests; AI ≈ b.</li>
+    <li><b>Lower precision</b>: BF16 → FP8 halves the bytes for the same FLOPs. On GPUs with FP8 Tensor Cores (e.g. H100; the A100 has none), a compute-bound kernel also gets the higher FP8 roof.</li>
+    <li>A point <b>far below</b> the roof has losses the roof doesn't model: launch overhead, low occupancy, warp divergence, uncoalesced access, bank conflicts, syncs… Find them with Nsight Compute.</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：两个 Kernel 的账</span><span class="en">Example: doing the math for two kernels</span></h2>
+  <pre><code>def roofline(flops, bytes_moved, peak=312e12, bw=2.0e12):
+    ai = flops / bytes_moved                      # FLOPs per byte
+    t_compute = flops / peak                      # press time
+    t_memory  = bytes_moved / bw                  # conveyor time
+    t_min = max(t_compute, t_memory)              # the slower one wins
+    bound = "compute" if t_compute &gt;= t_memory else "memory"
+    return ai, t_min, bound
+
+n = 4096                                          # BF16 GEMM, 2 bytes/elem
+print(roofline(2 * n**3, 3 * n * n * 2))          # read A, B, write C once
+# -&gt; AI ~ 1365, t_min ~ 0.44 ms, compute-bound
+
+N = 100_000_000                                   # FP16 vector add
+print(roofline(N, 3 * N * 2))                     # read A, B, write C
+# -&gt; AI ~ 0.17, t_min ~ 0.30 ms, memory-bound</code></pre>
+  <p class="zh"><b>GEMM 4096³（BF16）</b>：FLOPs = 2 × 4096³ ≈ 1.37 × 10¹¹；最少字节 = 3 × 4096² × 2 ≈ 1.0 × 10⁸（约 100 MB）；AI ≈ <b>1365</b>，远在 Ridge 156 右边。计算时间 1.37e11 / 312e12 ≈ 0.44 ms，搬运时间 1.0e8 / 2.0e12 ≈ 0.05 ms，<b>冲压机是上限</b>，最快约 0.44 ms。</p>
+  <p class="en"><b>GEMM 4096³ (BF16)</b>: FLOPs = 2 × 4096³ ≈ 1.37 × 10¹¹; minimum bytes = 3 × 4096² × 2 ≈ 1.0 × 10⁸ (about 100 MB); AI ≈ <b>1365</b>, far right of the 156 ridge. Compute time 1.37e11 / 312e12 ≈ 0.44 ms, memory time 1.0e8 / 2.0e12 ≈ 0.05 ms. <b>The press is the limit</b>: at best about 0.44 ms.</p>
+  <p class="zh"><b>向量加 1 亿个 FP16</b>：1 × 10⁸ FLOPs，6 × 10⁸ 字节，AI ≈ <b>0.17</b>。搬运要 0.3 ms，而算只要零点几微秒：可达性能 ≈ 2.0 TB/s × 0.17 ≈ <b>0.33 TFLOPS</b>，约为峰值的 0.1%。换成 H100（3.35 TB/s）也只快约 1.7 倍，而不是按算力的 3 倍。</p>
+  <p class="en"><b>Vector add of 100 M FP16 values</b>: 1 × 10⁸ FLOPs, 6 × 10⁸ bytes, AI ≈ <b>0.17</b>. Moving data takes 0.3 ms while the math needs well under a microsecond. Attainable ≈ 2.0 TB/s × 0.17 ≈ <b>0.33 TFLOPS</b>, about 0.1% of peak. On an H100 (3.35 TB/s) it is only about 1.7× faster, not the 3× the compute spec suggests.</p>
+  <p class="zh">注意：逻辑最小字节是理想值。GEMM 真实实现因分块会重复读 A、B，HBM 流量比 100 MB 多；严谨分析看 Nsight Compute 的 DRAM 字节计数。</p>
+  <p class="en">Note: minimum logical bytes are an ideal. A real tiled GEMM re-reads parts of A and B, so HBM traffic exceeds 100 MB. For rigor, read the DRAM byte counters in Nsight Compute.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>按张量逻辑大小算 Bytes。</b>真实 HBM 流量受 Cache、Tiling、重复加载、写回和中间张量影响，逻辑值只给理想上界。</li>
+    <li><b>分母用营销页最高数字。</b>A100 BF16 稀疏 624 TFLOPS、稠密 312 TFLOPS；要选与工作负载一致的精度和稀疏口径。</li>
+    <li><b>把 Roofline 当成性能预测。</b>它是上界：不含 Launch、同步、Occupancy、Divergence、非合并访存、通信与框架开销。</li>
+    <li><b>访存受限的 Kernel 去调计算。</b>点在斜坡上，加 Tensor Core 利用率没用；应看带宽利用率（达到 BW 的百分之几），并减少字节。</li>
+    <li><b>以为换更贵的卡一定快很多。</b>访存受限算子只随带宽涨，不随算力涨。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Counting bytes from logical tensor sizes.</b> Real HBM traffic depends on caches, tiling, reloads, write-backs and intermediates; logical bytes give only an ideal bound.</li>
+    <li><b>Using the marketing peak.</b> A100 BF16 is 624 TFLOPS sparse but 312 dense; pick the precision and sparsity that match the workload.</li>
+    <li><b>Treating the roofline as a prediction.</b> It's an upper bound with no launch, sync, occupancy, divergence, uncoalesced access, comm or framework overhead.</li>
+    <li><b>Tuning compute for a memory-bound kernel.</b> On the slope, more Tensor Core use doesn't help. Measure % of bandwidth and cut bytes.</li>
+    <li><b>Expecting a pricier GPU to be much faster.</b> Memory-bound ops scale with bandwidth, not with FLOPS.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：Roofline 如何判断 Memory-Bound？</span><span class="en">Interview: how does the roofline tell you a kernel is memory-bound?</span></summary><div>
+    <p class="zh">算 AI = FLOPs / Bytes 和 AI<sub>ridge</sub> = Peak / BW。若 AI &lt; AI<sub>ridge</sub>，带宽屋顶 BW × AI 低于计算峰值，倾向 Memory-Bound；否则倾向 Compute-Bound。然后用 Nsight Compute 的 DRAM throughput 和 SM throughput 验证。</p>
+    <p class="en">Compute AI = FLOPs / bytes and AI<sub>ridge</sub> = peak / BW. If AI &lt; AI<sub>ridge</sub>, the bandwidth roof BW × AI is below peak compute, so it tends to be memory-bound; otherwise compute-bound. Then confirm with DRAM and SM throughput in Nsight Compute.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：为什么 LLM decode 是访存受限，加大 batch 为什么有用？</span><span class="en">Interview: why is LLM decode memory-bound, and why does a bigger batch help?</span></summary><div>
+    <p class="zh">batch 1 时每个权重（2 字节）只做一次乘加（2 FLOPs），AI ≈ 1，远低于 Ridge，冲压机几乎全在等权重和 KV Cache。batch b 时权重读一次用 b 次，AI ≈ b，点沿斜坡往上爬；代价是每个用户的 TPOT 变长、KV Cache 占显存更多。</p>
+    <p class="en">At batch 1 each 2-byte weight does one multiply-add (2 FLOPs), so AI ≈ 1, far below the ridge; the press mostly waits for weights and KV cache. With batch b the weights are read once and used b times, AI ≈ b, and the point climbs the slope. The cost: longer TPOT per user and more KV-cache memory.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：GPU-Util 100% 而 MFU 只有 30%，矛盾吗？</span><span class="en">Interview: GPU-Util is 100% but MFU is 30%. Is that a contradiction?</span></summary><div>
+    <p class="zh">不矛盾。GPU-Util 只说明采样窗口里有 Kernel 在跑；如果这些 Kernel 在斜坡上（访存受限）或受形状、同步限制，有效 FLOPs 就远低于峰值。用 Roofline 判断方向，再用 Profiler 找根因。</p>
+    <p class="en">No. GPU-Util only says some kernel was running in the sample window. If those kernels sit on the slope (memory-bound) or are limited by shapes or syncs, useful FLOPs stay far below peak. Use the roofline for direction, then a profiler for the root cause.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">先数“每个字节冲几下”：低于 Ridge，传送带说了算，就少搬料；高于 Ridge，冲压机说了算，才去提算力。</p>
+  <p class="en">Count hits per byte first: below the ridge the conveyor rules, so move fewer bytes; above it the press rules, and only then chase FLOPS.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="mfu,bottleneck,memory-hierarchy,kernel-fusion,flash-attention,gemm,nsight-compute,tensor-core"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li>Roofline: An Insightful Visual Performance Model for Multicore Architectures — S. Williams, A. Waterman, D. Patterson, Communications of the ACM, 2009</li><li>NVIDIA A100 Tensor Core GPU Architecture (whitepaper) — NVIDIA, 2020</li><li><a href="https://docs.nvidia.com/nsight-compute/">Nsight Compute Documentation</a> — NVIDIA</li><li><a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/">CUDA C++ Best Practices Guide</a> — NVIDIA</li><li><a href="https://arxiv.org/abs/2205.14135">FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness</a> — T. Dao et al., 2022</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const PEAK = 312, BW = 2.0, RIDGE = PEAK / BW;
+  const X = ai => 60 + 108 * (Math.log10(ai) + 1);   // 0.1 .. 10000
+  const Y = p => 400 - 90 * (Math.log10(p) + 1);      // 0.1 .. 1000 TFLOPS
+  const roofP = ai => Math.min(PEAK, BW * ai);
+  const grid = document.getElementById('grid'), roof = document.getElementById('roof');
+  const ghosts = document.getElementById('ghosts'), extra = document.getElementById('extra');
+  const inset = document.getElementById('inset');
+  const dot = document.getElementById('dot'), dotT = document.getElementById('dotT');
+  // axes and grid
+  [0.1, 1, 10, 100, 1000, 10000].forEach(v => {
+    S('line', { x1: X(v), y1: 40, x2: X(v), y2: 400, stroke: '#9aa6b2', 'stroke-opacity': .3 }, grid);
+    S('text', { x: X(v), y: 418, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: v >= 1 ? String(v) : '0.1' }, grid);
+  });
+  [0.1, 1, 10, 100, 1000].forEach(v => {
+    S('line', { x1: 60, y1: Y(v), x2: 600, y2: Y(v), stroke: '#9aa6b2', 'stroke-opacity': .3 }, grid);
+    S('text', { x: 54, y: Y(v) + 4, 'text-anchor': 'end', 'font-size': 12, fill: 'currentColor', text: String(v) }, grid);
+  });
+  S('rect', { x: 60, y: 40, width: 540, height: 360, fill: 'none', stroke: 'currentColor', 'stroke-opacity': .5 }, grid);
+  const xLab = S('text', { x: 330, y: 436, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor' }, grid);
+  const yLab = S('text', { x: 14, y: 220, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', transform: 'rotate(-90 14 220)' }, grid);
+  // roof parts
+  const slope = S('line', { class: 'roofpart', x1: X(0.1), y1: Y(BW * 0.1), x2: X(RIDGE), y2: Y(PEAK), stroke: '#1d5fd6', 'stroke-width': 4 }, roof);
+  const flat = S('line', { class: 'roofpart', x1: X(RIDGE), y1: Y(PEAK), x2: X(10000), y2: Y(PEAK), stroke: '#e5482d', 'stroke-width': 4 }, roof);
+  const slopeT = S('text', { class: 'roofpart', x: 150, y: 0, 'font-size': 13, 'font-weight': 700, fill: '#1d5fd6', transform: '' }, roof);
+  const sx = X(2), sy = Y(4) - 10;
+  slopeT.setAttribute('x', sx); slopeT.setAttribute('y', sy);
+  slopeT.setAttribute('transform', `rotate(-39.8 ${sx} ${sy})`);
+  slopeT.textContent = 'HBM ≈2.0 TB/s × AI';
+  const flatT = S('text', { class: 'roofpart', x: X(RIDGE) + 10, y: Y(PEAK) - 10, 'font-size': 13, 'font-weight': 700, fill: '#e5482d', text: 'peak 312 TFLOPS' }, roof);
+  const ridgeL = S('line', { class: 'roofpart', x1: X(RIDGE), y1: Y(PEAK), x2: X(RIDGE), y2: 400, stroke: '#ffc400', 'stroke-width': 2.5, 'stroke-dasharray': '6 4' }, roof);
+  const ridgeT = S('text', { class: 'roofpart', x: X(RIDGE) + 6, y: 392, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'ridge ≈156' }, roof);
+  // kernels: [label, AI, achieved TFLOPS (null = roof)]
+  const K = [
+    null, null, null,
+    ['vector add', 1 / 6],
+    ['GEMV b=1', 1],
+    ['GEMM b=32', 32],
+    ['GEMM b=256', 256],
+    ['fused', 0.75],
+    ['GEMM 4096³', 1365, 250]
+  ];
+  const pos = k => { const ai = K[k][1], p = K[k][2] || roofP(ai); return [X(ai), Y(p), ai, p]; };
+  const gh = K.map((k, i) => k ? S('circle', { class: 'ghost hide', cx: pos(i)[0], cy: pos(i)[1], r: 5, fill: '#9aa6b2' }, ghosts) : null);
+  const ghT = K.map((k, i) => k ? S('text', { class: 'ghost hide', x: pos(i)[0] + 7, y: pos(i)[1] + 16, 'font-size': 11, fill: '#9aa6b2', text: i === 6 ? 'b=256' : k[0] }, ghosts) : null);
+  // extras: unfused point + arrow, measured gap line
+  const unf = S('g', { class: 'ghost hide' }, extra);
+  S('circle', { cx: X(0.25), cy: Y(0.5), r: 7, fill: 'none', stroke: '#e5482d', 'stroke-width': 2, 'stroke-dasharray': '3 2' }, unf);
+  S('text', { x: X(0.25) - 8, y: Y(0.5) + 22, 'font-size': 11, fill: 'currentColor', text: 'unfused AI≈0.25' }, unf);
+  S('path', { d: `M${X(0.25) + 9} ${Y(0.5) - 4} L${X(0.75) - 12} ${Y(1.5) + 6}`, stroke: '#e5482d', 'stroke-width': 2, fill: 'none' }, unf);
+  const gap = S('g', { class: 'ghost hide' }, extra);
+  S('line', { x1: X(1365), y1: Y(312), x2: X(1365), y2: Y(250), stroke: '#d93a1f', 'stroke-width': 2, 'stroke-dasharray': '3 3' }, gap);
+  // factory inset
+  S('rect', { x: 618, y: 40, width: 272, height: 380, rx: 12, fill: '#22313f', opacity: .06 }, inset);
+  const insT = S('text', { x: 754, y: 64, 'text-anchor': 'middle', 'font-size': 14, 'font-weight': 700, fill: 'currentColor' }, inset);
+  // warehouse
+  S('rect', { x: 630, y: 160, width: 44, height: 64, rx: 4, fill: '#22313f' }, inset);
+  S('text', { x: 652, y: 240, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: 'currentColor', text: 'HBM' }, inset);
+  // conveyor
+  const conv = S('rect', { class: 'conv', x: 676, y: 196, width: 120, height: 18, rx: 9, fill: '#9aa6b2', 'fill-opacity': .3, stroke: '#22313f', 'stroke-width': 2 }, inset);
+  S('line', { class: 'belt', x1: 684, y1: 205, x2: 790, y2: 205, stroke: '#22313f', 'stroke-width': 2, 'stroke-dasharray': '6 4' }, inset);
+  [690, 722, 754].forEach(x => S('rect', { x: x, y: 182, width: 14, height: 14, rx: 2, fill: '#ffc400', stroke: '#1b2026' }, inset));
+  S('text', { x: 736, y: 236, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: '≈2.0 TB/s' }, inset);
+  // press
+  const press = S('rect', { class: 'press', x: 800, y: 120, width: 76, height: 104, rx: 6, fill: '#e5482d', 'fill-opacity': .15, stroke: '#22313f', 'stroke-width': 2 }, inset);
+  S('rect', { class: 'ram', x: 818, y: 130, width: 40, height: 22, fill: '#22313f' }, inset);
+  S('rect', { x: 810, y: 196, width: 56, height: 10, fill: '#22313f' }, inset);
+  S('text', { x: 838, y: 112, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: '312 TFLOPS' }, inset);
+  const ram = inset.querySelector('.ram');
+  // limit tags
+  const limC = S('text', { class: 'lim hide', x: 736, y: 172, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#d93a1f' }, inset);
+  const limP = S('text', { class: 'lim hide', x: 838, y: 244, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#d93a1f' }, inset);
+  // readout
+  const rd = [0, 1, 2, 3].map(r => S('text', { x: 632, y: 290 + r * 26, 'font-size': 13, fill: 'currentColor', 'font-weight': r === 3 ? 700 : 400 }, inset));
+  const fmt = v => v >= 10 ? Math.round(v).toString() : v >= 1 ? v.toFixed(1) : v.toFixed(2);
+
+  const steps = [
+    { zh: '两个硬件数字定上限：冲压机铭牌（A100 BF16 稠密 312 TFLOPS）和传送带速度（HBM 约 2.0 TB/s）。横轴是“每字节冲几下”（算术强度），纵轴是能达到的 TFLOPS，都是对数刻度。', en: 'Two hardware numbers set the limits: the press nameplate (A100 BF16 dense 312 TFLOPS) and the conveyor (HBM ≈2.0 TB/s). The x-axis is hits per byte (arithmetic intensity), the y-axis attainable TFLOPS, both on log scales.' },
+    { zh: '斜坡屋顶 = 传送带：每秒送 2.0 万亿字节，每字节冲 AI 下，最多 2.0 × AI TFLOPS。AI 翻 10 倍，上限也翻 10 倍。', en: 'The sloped roof is the conveyor: 2.0 trillion bytes/s, AI hits per byte, so at most 2.0 × AI TFLOPS. Ten times the AI, ten times the ceiling.' },
+    { zh: '平屋顶 = 冲压机铭牌 312 TFLOPS。两段相交在 Ridge Point = 312 / 2.0 ≈ 156 FLOPs/Byte：每字节至少冲 156 下，冲压机才不等料。', en: 'The flat roof is the press: 312 TFLOPS. They meet at the ridge point 312 / 2.0 ≈ 156 FLOPs/byte: only above 156 hits per byte does the press stop waiting.' },
+    { zh: '向量加：每 6 字节（读 A、B，写 C，FP16）只做 1 次加法，AI ≈ 0.17，上限约 0.33 TFLOPS，约为峰值的 0.1%。传送带是瓶颈，冲压机在空等。', en: 'Vector add: 1 add per 6 bytes (read A and B, write C, FP16), AI ≈ 0.17, ceiling ≈ 0.33 TFLOPS, about 0.1% of peak. The conveyor is the bottleneck; the press sits idle.' },
+    { zh: 'LLM decode，batch = 1：每个 BF16 权重（2 字节）只做一次乘加（2 FLOPs），AI ≈ 1，上限约 2 TFLOPS，不到峰值 1%。这就是 decode 慢的根源。', en: 'LLM decode at batch 1: each BF16 weight (2 bytes) gets one multiply-add (2 FLOPs), AI ≈ 1, ceiling ≈ 2 TFLOPS, under 1% of peak. This is why decode is slow.' },
+    { zh: 'batch = 32：一副模具（权重）读一次给 32 张订单用，AI ≈ 32，上限约 64 TFLOPS。点沿斜坡往上爬，但仍是传送带说了算。', en: 'Batch 32: one mold (the weights) is read once and used for 32 orders, AI ≈ 32, ceiling ≈ 64 TFLOPS. The point climbs the slope, but the conveyor still rules.' },
+    { zh: 'batch = 256：AI ≈ 256 > 156，越过 Ridge 进入平台，上限变成 312 TFLOPS。现在冲压机是瓶颈，再加 batch 也不会更快，只会让每个用户等更久。', en: 'Batch 256: AI ≈ 256 > 156, past the ridge onto the flat roof; the ceiling is now 312 TFLOPS. The press is the bottleneck; more batch won\'t help, it only makes each user wait longer.' },
+    { zh: '算子融合（示意）：LayerNorm + GELU + add 原本三个 Kernel 各自读写 HBM（AI ≈ 0.25）；融成一个后中间结果不回仓库，字节约少 3 倍，AI ≈ 0.75，上限提高约 3 倍，但仍在斜坡上。', en: 'Kernel fusion (illustrative): LayerNorm + GELU + add as three kernels each read and write HBM (AI ≈ 0.25). Fused, intermediates never go back to the warehouse: about 3× fewer bytes, AI ≈ 0.75, about 3× higher ceiling, still on the slope.' },
+    { zh: '大 GEMM 4096³：AI ≈ 1365，屋顶 312，实测约 250 TFLOPS（示意）。屋顶是上限，不是保证；点和屋顶之间的差距要用 Nsight Compute 去查。', en: 'Big GEMM 4096³: AI ≈ 1365, roof 312, measured around 250 TFLOPS (illustrative). The roof is a bound, not a promise; use Nsight Compute to explain the gap between point and roof.' }
+  ];
+  const render = i => {
+    const zh = FA.lang() === 'zh';
+    xLab.textContent = zh ? '算术强度 AI（FLOPs / Byte，对数）' : 'Arithmetic intensity (FLOPs / byte, log)';
+    yLab.textContent = zh ? '可达性能 TFLOPS（对数）' : 'Attainable TFLOPS (log)';
+    insT.textContent = zh ? '车间视角' : 'Workshop view';
+    limC.textContent = zh ? '瓶颈：传送带' : 'limit: conveyor';
+    limP.textContent = zh ? '瓶颈：冲压机' : 'limit: press';
+    slope.classList.toggle('hide', i < 1); slopeT.classList.toggle('hide', i < 1);
+    [flat, flatT, ridgeL, ridgeT].forEach(e => e.classList.toggle('hide', i < 2));
+    gh.forEach((g, k) => { if (g) { const on = k < i && k !== 7 && i !== 7; g.classList.toggle('hide', !on); ghT[k].classList.toggle('hide', !on); } });
+    unf.classList.toggle('hide', i !== 7);
+    gap.classList.toggle('hide', i !== 8);
+    const has = !!K[i];
+    dot.classList.toggle('hide', !has);
+    rd.forEach(t => t.textContent = '');
+    if (!has) {
+      dot.style.transform = `translate(${X(1)}px,${Y(2)}px)`;
+      conv.setAttribute('stroke', '#22313f'); press.setAttribute('stroke', '#22313f');
+      limC.classList.add('hide'); limP.classList.add('hide');
+      ram.style.animationDuration = '1s';
+      if (i >= 1) rd[0].textContent = zh ? '斜坡：P = BW × AI' : 'Slope: P = BW × AI';
+      if (i >= 2) { rd[1].textContent = zh ? '平台：P = 312 TFLOPS' : 'Flat: P = 312 TFLOPS'; rd[2].textContent = 'ridge = 312 / 2.0 ≈ 156'; }
+      return;
+    }
+    const [px, py, ai, p] = pos(i);
+    dot.style.transform = `translate(${px}px,${py}px)`;
+    const right = px > 420;
+    dotT.setAttribute('text-anchor', right ? 'end' : 'start');
+    dotT.setAttribute('x', right ? -14 : 14);
+    dotT.setAttribute('y', i === 8 ? 26 : -12);
+    dotT.textContent = K[i][0];
+    const mem = ai < RIDGE;
+    conv.setAttribute('stroke', mem ? '#d93a1f' : '#22313f'); conv.setAttribute('stroke-width', mem ? 4 : 2);
+    press.setAttribute('stroke', mem ? '#22313f' : '#d93a1f'); press.setAttribute('stroke-width', mem ? 2 : 4);
+    limC.classList.toggle('hide', !mem); limP.classList.toggle('hide', mem);
+    ram.style.animationDuration = mem ? (ai < 2 ? '6s' : '2.6s') : '.5s';
+    rd[0].textContent = 'AI ≈ ' + fmt(ai) + ' FLOPs/B';
+    rd[1].textContent = (zh ? '屋顶 ≈ ' : 'roof ≈ ') + fmt(roofP(ai)) + ' TFLOPS' + (K[i][2] ? (zh ? '，实测≈' : ', got ≈') + K[i][2] : '');
+    rd[2].textContent = (zh ? '≈ 峰值的 ' : '≈ ') + (p / PEAK * 100 < 1 ? (p / PEAK * 100).toFixed(1) : Math.round(p / PEAK * 100)) + (zh ? '%' : '% of peak');
+    rd[3].textContent = mem ? (zh ? '访存受限 Memory-bound' : 'Memory-bound') : (zh ? '计算受限 Compute-bound' : 'Compute-bound');
+    rd[3].setAttribute('fill', mem ? '#1d5fd6' : '#e5482d');
+  };
+  FA.player('#a1', { steps, render, interval: 3200 });
+}
+</script>
+</body>
+</html>

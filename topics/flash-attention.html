@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FlashAttention · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .mv{transform-origin:0 0;transition:transform .9s cubic-bezier(.4,.1,.2,1),opacity .5s}
+#a1 .fade{transition:opacity .5s}
+#a1 .cell{transition:fill .5s,fill-opacity .5s,stroke .4s}
+#a1 .hide{opacity:0}
+#calc{display:grid;gap:10px}
+#calc input{width:100%}
+#calc .row{display:grid;grid-template-columns:150px 1fr 120px;gap:10px;align-items:center}
+#calc .bar{height:18px;border-radius:4px}
+#calc .num{font-weight:700;text-align:right}
+</style>
+</head>
+<body data-topic="flash-attention">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">质检部要给每张订单（Query）算一份“和所有历史订单的相似度打分表”，再按分数加权汇总（Attention）。老办法是先在大仓库里<b>摊开一整张 N×N 的打分大表</b> S 写进去，再把它读出来做归一化（Softmax）得到 P，又写回仓库，最后再读 P 去汇总。N = 8192、FP32 时，这张表一个头就要 256 MiB，叉车来回三趟，机器大部分时间在等表。</p>
+    <p class="zh">FlashAttention 的班组换了个干法：<b>从不摊开大表</b>。班组把自己那一小叠订单（Q 分块）放在工作台上，然后让 K、V 分块<b>一小块一小块轮流送上工作台</b>。每来一块，就在工作台上算出这一小块分数，<b>马上用掉</b>，只在小本子上记三样东西：目前见过的最高分 m、指数和 l、加权累计 O。如果新来的块里出现了更高的分，就把小本子上的旧账<b>按比例缩一下（乘 e^(m旧−m新)）</b>再接着记。全部看完，O ÷ l 就是答案，和摊开大表算的<b>一模一样</b>，只是大表从没进过仓库。</p>
+    <p class="en">The inspection department must score each order (query) against every past order, then take a score-weighted summary (attention). The old way <b>spreads out a whole N×N score sheet</b> S in the warehouse, reads it back to normalize it (softmax) into P, writes P back, and reads P again to summarize. At N = 8192 in FP32 that sheet is 256 MiB per head, the forklift makes three round trips, and the machines mostly wait for paperwork.</p>
+    <p class="en">The FlashAttention crew works differently: <b>the big sheet is never spread out</b>. The crew keeps its small stack of orders (a Q tile) on the workbench and has the K and V tiles <b>brought to the bench one by one</b>. For each tile it computes that small block of scores and <b>uses it right away</b>, keeping only three notes: the highest score so far m, the exponent sum l, and the weighted running total O. If a new tile contains a higher score, the old notes are <b>scaled down by e^(m_old − m_new)</b> before adding. At the end O ÷ l is the answer, <b>exactly</b> what the big sheet would give, but the sheet never touched the warehouse.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">技术</span><span class="en">Tech</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">N×N 打分大表</span><span class="en">The N×N score sheet</span></td><td>S = QKᵀ/√d, P = softmax(S)</td><td><span class="zh">标准实现要物化，O(N²) 显存</span><span class="en">Materialized by the standard version: O(N²) memory</span></td></tr>
+      <tr><td><span class="zh">叉车来回三趟</span><span class="en">Three forklift round trips</span></td><td><span class="zh">写 S、读 S 写 P、读 P</span><span class="en">Write S, read S/write P, read P</span></td><td><span class="zh">瓶颈是 HBM 读写，不是计算</span><span class="en">The bottleneck is HBM traffic, not math</span></td></tr>
+      <tr><td><span class="zh">工作台上的一叠订单</span><span class="en">A stack of orders on the bench</span></td><td><span class="zh">Q 分块（Br 行）放进 SRAM</span><span class="en">Q tile (Br rows) in SRAM</span></td><td><span class="zh">一个 Block 负责一个 Q 分块</span><span class="en">One block per Q tile</span></td></tr>
+      <tr><td><span class="zh">轮流送上来的料</span><span class="en">Material brought in turn</span></td><td><span class="zh">K_j、V_j 分块（Bc 行）</span><span class="en">K_j, V_j tiles (Bc rows)</span></td><td><span class="zh">Br·d + 2·Bc·d + Br·Bc 要装得下</span><span class="en">Br·d + 2·Bc·d + Br·Bc must fit</span></td></tr>
+      <tr><td><span class="zh">小本子：最高分、指数和、累计</span><span class="en">Notebook: max, sum, running total</span></td><td>m, l, O <span class="zh">（Online Softmax）</span><span class="en">(online softmax)</span></td><td><span class="zh">每行只需 O(1) 额外状态</span><span class="en">O(1) extra state per row</span></td></tr>
+      <tr><td><span class="zh">旧账按比例缩</span><span class="en">Rescale the old notes</span></td><td>correction = e^(m_old − m_new)</td><td><span class="zh">结果精确，不是近似</span><span class="en">Exact, not an approximation</span></td></tr>
+      <tr><td><span class="zh">三道工序一个工位</span><span class="en">Three operations at one station</span></td><td><span class="zh">QKᵀ、softmax、PV 融合为一个 kernel</span><span class="en">QKᵀ, softmax, PV fused into one kernel</span></td><td><span class="zh">算法级融合（IO-aware）</span><span class="en">Algorithmic, IO-aware fusion</span></td></tr>
+      <tr><td><span class="zh">搬运班 / 加工班分工</span><span class="en">Separate carrying and machining crews</span></td><td>FA-3: warp specialization, TMA, WGMMA</td><td><span class="zh">论文报告 H100 上 FP16 约 75% 利用率</span><span class="en">About 75% utilization in FP16 on H100 (per the paper)</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：一个 Q 分块走过所有 K/V 分块</span><span class="en">Animation: one Q tile visits every K/V tile</span></h2>
+  <p class="zh">简化：序列切成 4 个分块，我们只跟踪 Q 分块 1 里的一行，每个 K 分块给它 2 个分数（真实 Bc 常为 64–128）。分数用的是简单整数，方便手算。</p>
+  <p class="en">Simplified: the sequence is cut into 4 tiles; we follow one row of Q tile 1, and each K tile gives it 2 scores (real Bc is usually 64–128). The scores are small integers so you can check by hand.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 440" role="img" aria-label="FlashAttention tiling and online softmax animation">
+      <defs>
+        <marker id="faah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#15803d"/></marker>
+      </defs>
+      <rect x="20" y="20" width="285" height="400" rx="12" fill="#22313f" opacity=".08"/>
+      <text x="32" y="42" font-size="14" font-weight="700" fill="currentColor">HBM</text>
+      <rect x="320" y="20" width="560" height="400" rx="12" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="6 5" opacity=".5"/>
+      <text id="fasram" x="334" y="42" font-size="14" font-weight="700" fill="currentColor"></text>
+      <rect x="334" y="56" width="532" height="140" rx="8" fill="#7a3fd1" opacity=".08"/>
+      <g id="fahbm"></g>
+      <g id="faS"></g>
+      <g id="fabench"></g>
+      <g id="fafly"></g>
+      <g id="fatape"></g>
+      <g id="fanote"></g>
+      <path id="faout" class="fade" d="M372 200 C 330 240, 290 150, 268 114" stroke="#15803d" stroke-width="3" fill="none" marker-end="url(#faah)"/>
+      <text id="fabig1" x="30" y="300" font-size="13" font-weight="700" fill="#d93a1f"></text>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">小计算器：那张大表有多大？</span><span class="en">Calculator: how big is the sheet?</span></h2>
+  <p class="zh">每个 (batch, head) 都有一张 N×N 的分数表。拖动序列长度看看（FP16，2 字节/元素）。</p>
+  <p class="en">Every (batch, head) pair has its own N×N score sheet. Drag the sequence length (FP16, 2 bytes per element).</p>
+  <div class="callout" id="calc">
+    <div><b><span class="zh">序列长度 N = </span><span class="en">Sequence length N = </span><span id="cN"></span></b></div>
+    <input id="cR" type="range" min="10" max="17" step="1" value="13" aria-label="sequence length">
+    <div class="row"><span><span class="zh">标准：S 矩阵</span><span class="en">Standard: S matrix</span></span><div class="bar" id="cB1" style="background:#d93a1f"></div><span class="num" id="cV1"></span></div>
+    <div class="row"><span><span class="zh">FlashAttention：m、l</span><span class="en">FlashAttention: m, l</span></span><div class="bar" id="cB2" style="background:#15803d"></div><span class="num" id="cV2"></span></div>
+    <div class="row"><span><span class="zh">× 32 头 × batch 8</span><span class="en">× 32 heads × batch 8</span></span><div></div><span class="num" id="cV3"></span></div>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>FlashAttention</b>（Dao 等，2022）是 IO 感知的<b>精确</b>注意力算法。它的出发点：标准 Attention 慢不是因为算得多，而是 HBM 读写太多。标准实现三次 HBM 往返：写 S（N×N）→ 读 S、写 P（N×N）→ 读 P、V 写 O。FlashAttention 用三件事把它变成一个 kernel：</p>
+  <p class="en"><b>FlashAttention</b> (Dao et al., 2022) is an IO-aware <b>exact</b> attention algorithm. Its starting point: standard attention is slow not because of the math but because of HBM traffic. The standard version makes three HBM round trips: write S (N×N) → read S, write P (N×N) → read P and V, write O. FlashAttention turns it into one kernel with three ideas:</p>
+  <ol class="zh">
+    <li><b>Tiling：</b>Q 切成 Br 行的块，K、V 切成 Bc 行的块，搬到 SRAM 里算，S_ij 只以 Br×Bc 的小块存在于片上。</li>
+    <li><b>Online Softmax：</b>Softmax 需要整行最大值，分块时还不知道全局最大值，所以维护运行统计量 m、l，遇到新最大值就用 correction 缩放旧的 l 和 O。</li>
+    <li><b>Kernel 融合：</b>QKᵀ、缩放、mask、softmax、PV 在一个 kernel 内完成，只把最终 O（N×d）写回 HBM。反向传播时不存 P，而是用保存的 m、l（logsumexp）重算 —— 用少量计算换大量访存。</li>
+  </ol>
+  <ol class="en">
+    <li><b>Tiling:</b> split Q into tiles of Br rows and K, V into tiles of Bc rows, and compute in SRAM; S_ij exists only as a Br×Bc block on chip.</li>
+    <li><b>Online softmax:</b> softmax needs the row maximum, which you don't know while streaming tiles, so keep running stats m and l and rescale the old l and O with a correction factor whenever a new maximum appears.</li>
+    <li><b>Kernel fusion:</b> QKᵀ, scaling, masking, softmax and PV all happen in one kernel; only the final O (N×d) is written to HBM. The backward pass doesn't store P; it recomputes it from the saved m and l (logsumexp), trading a little compute for a lot of memory traffic.</li>
+  </ol>
+  <div class="formula">m_new = max(m, rowmax(S_ij))　c = e^(m − m_new)<br>l_new = c·l + Σ e^(S_ij − m_new)　O_new = c·O + e^(S_ij − m_new)·V_j<br>O_final = O / l</div>
+
+  <h3><span class="zh">复杂度与版本</span><span class="en">Complexity and versions</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th></th><th><span class="zh">HBM 访问</span><span class="en">HBM accesses</span></th><th><span class="zh">额外显存</span><span class="en">Extra memory</span></th><th><span class="zh">论文报告的效果</span><span class="en">Reported in the papers</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">标准 Attention</span><span class="en">Standard attention</span></td><td>Θ(N·d + N²)</td><td>O(N²)</td><td>1×</td></tr>
+      <tr><td>FlashAttention-1</td><td>Θ(N²·d² / M)<span class="zh">（M 为 SRAM 大小）</span><span class="en"> (M = SRAM size)</span></td><td>O(N)</td><td><span class="zh">GPT-2（N = 1K）训练约 3×，BERT-large（N = 512）端到端快 15%</span><span class="en">About 3× on GPT-2 training (N = 1K); 15% faster end-to-end on BERT-large (N = 512)</span></td></tr>
+      <tr><td>FlashAttention-2</td><td><span class="zh">同上</span><span class="en">same</span></td><td>O(N)</td><td><span class="zh">更好的并行划分、减少非 matmul FLOPs，约 2× FA-1，A100 上达到理论峰值的 50–73%</span><span class="en">Better work partitioning, fewer non-matmul FLOPs, about 2× FA-1, reaching 50–73% of theoretical peak on A100</span></td></tr>
+      <tr><td>FlashAttention-3</td><td><span class="zh">同上</span><span class="en">same</span></td><td>O(N)</td><td><span class="zh">Hopper：TMA + WGMMA + Warp 特化 + FP8，比 FA-2 快 1.5–2×；H100 上 FP16 最高约 740 TFLOPS（约 75% 利用率），FP8 接近 1.2 PFLOPS</span><span class="en">Hopper: TMA + WGMMA + warp specialization + FP8, 1.5–2× faster than FA-2; on H100 up to about 740 TFLOPS in FP16 (about 75% utilization) and close to 1.2 PFLOPS in FP8</span></td></tr>
+    </tbody>
+  </table></div>
+  <ul class="zh">
+    <li>Br、Bc 的选择：Q 块 Br·d、K/V 块 2·Bc·d、分数块 Br·Bc 要装进片上存储（Shared Memory 每 SM：A100 最多 164 KB，H100 最多 228 KB；O 累加器通常放寄存器）；常用 64–128。块越大复用越高，但受 SRAM 和寄存器限制。</li>
+    <li>Kernel 启动网格：<code>grid(N/Br, num_heads, batch)</code>，每个 Block 处理一个 Q 分块并遍历所有 K/V 分块。</li>
+    <li>用 Nsight Compute 对比标准实现和融合实现，预期的变化方向是：DRAM 字节数大幅下降，SM / Tensor Core 利用率上升，等待全局内存的 Long Scoreboard stall 减少。</li>
+    <li>工程上优先用 <code>flash-attn</code> 库或 <code>torch.nn.functional.scaled_dot_product_attention</code>；HF 用 <code>attn_implementation="flash_attention_2"</code>；vLLM 在支持的 GPU 上默认用 FlashAttention 后端。不用 Tensor Core 的手写教学版离峰值很远，只适合理解算法。</li>
+  </ul>
+  <ul class="en">
+    <li>Choosing Br and Bc: the Q tile Br·d, the K/V tiles 2·Bc·d and the score block Br·Bc must fit on chip (shared memory per SM: up to 164 KB on A100, 228 KB on H100; the O accumulator usually lives in registers); 64–128 is typical. Bigger tiles mean more reuse, limited by SRAM and registers.</li>
+    <li>Launch grid: <code>grid(N/Br, num_heads, batch)</code>; each block owns one Q tile and loops over all K/V tiles.</li>
+    <li>Comparing the standard and fused versions in Nsight Compute, expect DRAM bytes to drop sharply, SM / Tensor Core utilization to rise, and fewer long-scoreboard stalls (waits on global memory).</li>
+    <li>In practice use the <code>flash-attn</code> library or <code>torch.nn.functional.scaled_dot_product_attention</code>; in HF set <code>attn_implementation="flash_attention_2"</code>; vLLM defaults to a FlashAttention backend on supported GPUs. A hand-written teaching kernel without Tensor Cores is far from peak and is for understanding the algorithm only.</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：手算一次 Online Softmax</span><span class="en">Example: online softmax by hand</span></h2>
+  <p class="zh">一行 8 个分数，分成 4 块：[1, 3]、[2, 5]、[0, 4]、[6, 1]（就是动画里的数）。</p>
+  <p class="en">One row of 8 scores in 4 tiles: [1, 3], [2, 5], [0, 4], [6, 1] (the numbers in the animation).</p>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">分块</span><span class="en">Tile</span></th><th>m_new</th><th>c = e^(m − m_new)</th><th>l_new = c·l + Σe^(s − m_new)</th></tr></thead>
+    <tbody>
+      <tr><td>[1, 3]</td><td>3</td><td>—</td><td class="num">e⁻² + e⁰ = 0.135 + 1 = 1.135</td></tr>
+      <tr><td>[2, 5]</td><td>5</td><td>e⁻² = 0.135</td><td class="num">1.135×0.135 + e⁻³ + e⁰ = 0.154 + 0.050 + 1 = 1.203</td></tr>
+      <tr><td>[0, 4]</td><td>5</td><td>1</td><td class="num">1.203 + e⁻⁵ + e⁻¹ = 1.203 + 0.007 + 0.368 = 1.578</td></tr>
+      <tr><td>[6, 1]</td><td>6</td><td>e⁻¹ = 0.368</td><td class="num">1.578×0.368 + e⁰ + e⁻⁵ = 0.581 + 1 + 0.007 = 1.587</td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">检验：直接用全局最大值 6 算 Σe^(s−6) = e⁻⁵+e⁻³+e⁻⁴+e⁻¹+e⁻⁶+e⁻²+e⁰+e⁻⁵ = <b>1.587</b>，完全一致。O 累加器也乘同样的 c，所以最终 O/l 与标准 softmax·V 相同。数值稳定：所有指数都是 s − m ≤ 0，不会溢出。</p>
+  <p class="en">Check: using the global max 6 directly, Σe^(s−6) = e⁻⁵+e⁻³+e⁻⁴+e⁻¹+e⁻⁶+e⁻²+e⁰+e⁻⁵ = <b>1.587</b>, the same. The O accumulator is scaled by the same c, so the final O/l equals standard softmax·V. It's numerically stable because every exponent is s − m ≤ 0, so nothing overflows.</p>
+  <pre><code># FlashAttention-2 forward, one Q tile (pseudo-code)
+Qi = load(Q[i*Br:(i+1)*Br])                 # to SRAM, stays for the whole loop
+O, l, m = zeros(Br, d), zeros(Br), full(Br, -inf)
+for j in range(N // Bc):
+    Kj, Vj = load(K[j*Bc:...]), load(V[j*Bc:...])
+    S  = Qi @ Kj.T / sqrt(d)                # Br x Bc, lives on chip only
+    m_new = maximum(m, S.max(axis=1))
+    P  = exp(S - m_new[:, None])
+    c  = exp(m - m_new)                     # rescale old notes
+    l  = c * l + P.sum(axis=1)
+    O  = c[:, None] * O + P @ Vj
+    m  = m_new
+store(O / l[:, None])                       # the only big write to HBM</code></pre>
+  <p class="zh"><b>显存账：</b>N = 8192、FP32 时一张 S 是 8192² × 4 B = <b>256 MiB</b>（每个 batch×head 一张）；N = 4096 为 64 MiB。FlashAttention 每行只多存 m、l 两个数：2 × 8192 × 4 B = 64 KiB。</p>
+  <p class="en"><b>Memory math:</b> at N = 8192 in FP32, one S is 8192² × 4 B = <b>256 MiB</b> (one per batch × head); at N = 4096 it's 64 MiB. FlashAttention stores only m and l per row: 2 × 8192 × 4 B = 64 KiB.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>以为 FlashAttention 是近似算法。</b>它是精确的，只改变计算顺序和数据流（浮点舍入顺序略有不同）。</li>
+    <li><b>以为它减少了 FLOPs。</b>没有，反向还多了重算；它减少的是 HBM 读写，FLOPs 仍是 O(N²·d)。</li>
+    <li><b>忘了缩放 O。</b>只缩放 l 不缩放 O（或反过来），结果会错；两者必须乘同一个 correction。</li>
+    <li><b>Br、Bc 设得越大越好。</b>超过 SRAM / 寄存器容量会降 Occupancy 或直接启动失败。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Thinking FlashAttention is approximate.</b> It's exact; it only changes the order of work and the data flow (floating-point rounding order differs slightly).</li>
+    <li><b>Thinking it reduces FLOPs.</b> It doesn't, and the backward pass even recomputes; it reduces HBM traffic, while FLOPs stay O(N²·d).</li>
+    <li><b>Forgetting to rescale O.</b> Rescaling l but not O (or the reverse) gives wrong results; both take the same correction.</li>
+    <li><b>Making Br and Bc as large as possible.</b> Exceed SRAM / register capacity and occupancy drops or the launch fails.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：标准 Softmax 为什么不能直接分块？Online Softmax 怎么解决？</span><span class="en">Interview: why can't plain softmax be tiled, and how does online softmax fix it?</span></summary><div>
+    <p class="zh">标准 Softmax 要两遍：先求整行最大值 m，再求 Σe^(x−m)。分块时第一遍还没走完就不知道全局 m。Online Softmax 维护运行最大值和运行和，新块到来时 m_new = max(m, max(x))，把旧的和与输出乘以 e^(m−m_new) 统一到新基准，再加上新块贡献。一遍完成，结果精确，且指数参数恒 ≤ 0，数值稳定。</p>
+    <p class="en">Plain softmax needs two passes: find the row max m, then Σe^(x−m). While streaming tiles you don't know the global m yet. Online softmax keeps a running max and sum; for a new tile m_new = max(m, max(x)), the old sum and output are multiplied by e^(m−m_new) to move them onto the new baseline, then the new tile is added. One pass, exact, and every exponent is ≤ 0, so it's stable.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：FlashAttention 的 Br、Bc 怎么选？</span><span class="en">Interview: how do you choose Br and Bc?</span></summary><div>
+    <p class="zh">在 SRAM 容量和计算效率之间权衡：Br·d + 2·Bc·d + Br·Bc 要装进每个 SM 的 Shared Memory，同时考虑寄存器和 Occupancy。通常 Br、Bc 取 64–128，并随 head_dim、数据类型和 GPU 架构调整；更大的块复用更高。</p>
+    <p class="en">Trade SRAM capacity against efficiency: Br·d + 2·Bc·d + Br·Bc must fit in each SM's shared memory, while also watching registers and occupancy. Typically 64–128, tuned for head_dim, dtype and GPU; bigger tiles give more reuse.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：手写 FlashAttention 能到多少性能？生产版多做了什么？</span><span class="en">Interview: how fast is a hand-written FlashAttention, and what does production add?</span></summary><div>
+    <p class="zh">教学版（FP32、无 Tensor Core、靠 <code>__syncthreads</code> 同步）只能用到 CUDA Core 的算力，离 Tensor Core 峰值差一个数量级以上。FA-3 用 FP16/BF16/FP8、WGMMA、TMA 异步搬运、Producer/Consumer Warp 特化，论文报告 H100 上 FP16 约 75% 利用率。项目中应优先用 flash-attn 或 SDPA。</p>
+    <p class="en">A teaching version (FP32, no Tensor Cores, synchronized with <code>__syncthreads</code>) can only use CUDA-core throughput, more than an order of magnitude below the Tensor Core peak. FA-3 uses FP16/BF16/FP8, WGMMA, TMA async copies and producer/consumer warp specialization; the paper reports about 75% utilization in FP16 on H100. In real projects use flash-attn or SDPA.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">FlashAttention 从不摊开那张 N×N 大表：K/V 分块轮流上工作台，小本子记住最高分 m 和总和 l，遇到更高分就把旧账按 e^(m旧−m新) 缩一缩。</p>
+  <p class="en">FlashAttention never spreads out the N×N sheet: K/V tiles take turns on the workbench, a notebook keeps the max m and sum l, and a new high score just rescales the old notes by e^(m_old − m_new).</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="kernel-fusion,shared-memory,gemm,triton,kv-cache,paged-attention,sequence-parallel"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/2205.14135">FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness</a> — Dao, Fu, Ermon, Rudra, Ré, 2022</li><li><a href="https://arxiv.org/abs/2307.08691">FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning</a> — Dao, 2023</li><li><a href="https://arxiv.org/abs/2407.08608">FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-precision</a> — Shah et al., 2024</li><li><a href="https://arxiv.org/abs/1805.02867">Online normalizer calculation for softmax</a> — Milakov, Gimelshein, 2018</li><li><a href="https://github.com/Dao-AILab/flash-attention">flash-attention</a> (code) — Dao-AILab</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const $ = id => document.getElementById(id);
+  const zh = () => FA.lang() !== 'en';
+  const L = (a, b) => zh() ? a : b;
+  const RED = '#d93a1f', GRN = '#15803d', BLUE = '#1d5fd6', PUR = '#7a3fd1', YEL = '#ffc400';
+  const hbm = $('fahbm'), sG = $('faS'), bench = $('fabench'), fly = $('fafly'), tape = $('fatape'), note = $('fanote');
+  // HBM strips Q K V O: 4 tiles each
+  const strips = { Q: [40, BLUE], K: [100, '#0f8a8a'], V: [160, PUR], O: [220, GRN] };
+  const tl = {};
+  Object.entries(strips).forEach(([n, [x, c]]) => {
+    S('text', { x: x + 22, y: 66, 'text-anchor': 'middle', 'font-size': 14, 'font-weight': 700, fill: c, text: n }, hbm);
+    tl[n] = [0, 1, 2, 3].map(k => S('rect', { class: 'cell', x, y: 74 + k * 46, width: 44, height: 42, rx: 3, fill: c, 'fill-opacity': n === 'O' ? .08 : .3, stroke: '#9aa6b2' }, hbm));
+  });
+  // ghost S matrix 4x4
+  const sLab = S('text', { x: 40, y: 290, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: '' }, sG);
+  const sc = [];
+  for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++)
+    sc.push(S('rect', { class: 'cell', x: 40 + c * 30, y: 300 + r * 28, width: 28, height: 26, rx: 2, fill: RED, 'fill-opacity': 0, stroke: '#9aa6b2', 'stroke-dasharray': '3 3' }, sG));
+  const sNote = [S('text', { x: 168, y: 330, 'font-size': 12, fill: 'currentColor', text: '' }, sG), S('text', { x: 168, y: 348, 'font-size': 12, fill: 'currentColor', text: '' }, sG), S('text', { x: 168, y: 366, 'font-size': 12, fill: 'currentColor', text: '' }, sG), S('text', { x: 168, y: 384, 'font-size': 12, fill: 'currentColor', text: '' }, sG)];
+  // bench slots
+  const slots = { Q: [350, 'Q₁'], K: [420, 'K_j'], V: [490, 'V_j'] };
+  Object.entries(slots).forEach(([n, [x, t]]) => {
+    S('rect', { x, y: 70, width: 56, height: 84, rx: 4, fill: 'none', stroke: '#9aa6b2', 'stroke-dasharray': '4 3' }, bench);
+    S('text', { x: x + 28, y: 172, 'text-anchor': 'middle', 'font-size': 13, fill: 'currentColor', text: t }, bench);
+  });
+  // S_ij tile on bench
+  S('rect', { x: 570, y: 70, width: 110, height: 84, rx: 4, fill: RED, 'fill-opacity': .08, stroke: RED, 'stroke-dasharray': '4 3' }, bench);
+  S('text', { x: 625, y: 172, 'text-anchor': 'middle', 'font-size': 13, fill: 'currentColor', text: 'S_ij (Br×Bc)' }, bench);
+  const sv = [S('text', { x: 600, y: 120, 'text-anchor': 'middle', 'font-size': 22, 'font-weight': 700, fill: RED, text: '' }, bench), S('text', { x: 650, y: 120, 'text-anchor': 'middle', 'font-size': 22, 'font-weight': 700, fill: RED, text: '' }, bench)];
+  // notebook m l O
+  S('rect', { x: 700, y: 66, width: 158, height: 120, rx: 6, fill: '#fff8d6', stroke: '#1b2026' }, note);
+  const nb = [0, 1, 2, 3].map(k => S('text', { x: 712, y: 92 + k * 26, 'font-size': 15, fill: '#1b2026', 'font-weight': k === 3 ? 400 : 700, text: '' }, note));
+  // flying tiles
+  const mk = c => S('rect', { class: 'mv', x: 0, y: 0, width: 44, height: 42, rx: 3, fill: c, 'fill-opacity': .6, stroke: c }, fly);
+  const fQ = mk(BLUE), fK = mk('#0f8a8a'), fV = mk(PUR), fO = mk(GRN);
+  const put = (el, x, y, sx, sy, show) => { el.style.transform = `translate(${x}px,${y}px) scale(${sx},${sy})`; el.classList.toggle('hide', !show); };
+  const onBench = (el, x) => put(el, x, 70, 56 / 44, 84 / 42, true);
+  const glide = (el, fx, fy, tx) => {
+    el.style.transition = 'none'; put(el, fx, fy, 1, 1, true); el.getBoundingClientRect();
+    el.style.transition = ''; requestAnimationFrame(() => onBench(el, tx));
+  };
+  // score tape
+  const scores = [[1, 3], [2, 5], [0, 4], [6, 1]];
+  const tapeT = S('text', { x: 350, y: 232, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: '' }, tape);
+  const tc = [], tt = [];
+  for (let k = 0; k < 8; k++) {
+    const x = 350 + k * 48 + Math.floor(k / 2) * 14;
+    tc.push(S('rect', { class: 'cell', x, y: 244, width: 44, height: 34, rx: 4, fill: '#ffffff', stroke: '#9aa6b2' }, tape));
+    tt.push(S('text', { x: x + 22, y: 267, 'text-anchor': 'middle', 'font-size': 15, 'font-weight': 700, fill: '#1b2026', text: '' }, tape));
+  }
+  const cor = S('text', { x: 350, y: 312, 'font-size': 14, 'font-weight': 700, fill: RED, text: '' }, tape);
+  const cor2 = S('text', { x: 350, y: 334, 'font-size': 13, fill: 'currentColor', text: '' }, tape);
+  const cor3 = S('text', { x: 350, y: 360, 'font-size': 13, fill: 'currentColor', text: '' }, tape);
+  const cor4 = S('text', { x: 350, y: 384, 'font-size': 13, fill: 'currentColor', text: '' }, tape);
+  const crews = S('g', { class: 'fade hide' }, tape);
+  ['₀', '₁', '₂', '₃'].forEach((sub, k) => {
+    S('rect', { x: 350 + k * 128, y: 370, width: 118, height: 40, rx: 8, fill: '#7a3fd1', 'fill-opacity': .15, stroke: '#7a3fd1' }, crews);
+    S('circle', { cx: 370 + k * 128, cy: 390, r: 10, fill: '#ffc400', stroke: '#22313f', 'stroke-width': 1.5 }, crews);
+    S('text', { x: 388 + k * 128, y: 395, 'font-size': 13, fill: 'currentColor', text: 'Q' + sub + ' → SM ' + k }, crews);
+  });
+  const state = [null, [-Infinity, 0], [3, 1.135], [5, 1.203], [5, 1.578], [6, 1.587], [6, 1.587], [6, 1.587]];
+  const corr = [null, null, '—', 'c = e^(3−5) = 0.135', 'c = e^(5−5) = 1', 'c = e^(5−6) = 0.368', '', ''];
+
+  const steps = [
+    { zh: '标准 Attention：先把整张 N×N 分数表 S 写进大仓库，再读出来做 softmax 写成 P，再读 P 乘 V —— 三次 HBM 往返。N = 8192、FP32 时每个头一张表 256 MiB。', en: 'Standard attention: write the whole N×N score sheet S to the warehouse, read it back for softmax and write P, then read P to multiply by V: three HBM round trips. At N = 8192 in FP32 that\'s 256 MiB per head.' },
+    { zh: 'FlashAttention：一个班组（Block）把 Q 分块 1 搬上工作台（SRAM），在小本子上记 m = −∞、l = 0、O = 0。大表格子全是虚线：它不会被写进仓库。', en: 'FlashAttention: one crew (block) brings Q tile 1 onto the workbench (SRAM) and writes m = −∞, l = 0, O = 0 in its notebook. The sheet cells stay dashed: it will never be written to the warehouse.' },
+    { zh: 'K₀、V₀ 上工作台，算出这一小块分数 [1, 3]。m = 3，l = e^(1−3) + e^(3−3) = 1.135；O += P·V₀。这块分数用完就扔。', en: 'K₀ and V₀ come to the bench; this tile\'s scores are [1, 3]. m = 3, l = e^(1−3) + e^(3−3) = 1.135; O += P·V₀. The scores are discarded after use.' },
+    { zh: 'K₁、V₁：分数 [2, 5]，出现更高分 5！旧账先缩：c = e^(3−5) = 0.135，l = 1.135×0.135 + e^(−3) + e^0 = 1.203，O 也乘 0.135 再加新贡献。', en: 'K₁, V₁: scores [2, 5], a new high of 5! Rescale the old notes first: c = e^(3−5) = 0.135, l = 1.135×0.135 + e^(−3) + e^0 = 1.203; O is also multiplied by 0.135 before adding the new part.' },
+    { zh: 'K₂、V₂：分数 [0, 4]，最高分没变（5），c = 1，直接累加：l = 1.578。', en: 'K₂, V₂: scores [0, 4]; the max stays 5, so c = 1 and we just add: l = 1.578.' },
+    { zh: 'K₃、V₃：分数 [6, 1]，新最高分 6，c = e^(5−6) = 0.368，l = 1.587。和直接用全局最大值算的 Σe^(s−6) = 1.587 完全一致 —— 精确，不是近似。', en: 'K₃, V₃: scores [6, 1], new max 6, c = e^(5−6) = 0.368, l = 1.587. Exactly what Σe^(s−6) with the global max gives: exact, not approximate.' },
+    { zh: '全部 K/V 走完：O₁ = O / l，只把这个 Br×d 的结果写回仓库一次。整个过程只多记了每行的 m、l（O(N)），N×N 的表从没进过 HBM。', en: 'All K/V tiles done: O₁ = O / l, and only this Br×d result is written to the warehouse, once. The only extra state is m and l per row (O(N)); the N×N sheet never touched HBM.' },
+    { zh: '所有 Q 分块由不同班组在不同车间同时干：grid = (N/Br, heads, batch)。整张表的每一格都被算过，但只在片上短暂存在。FA-3 还让搬运班（TMA）和加工班（WGMMA）分工流水。', en: 'Every Q tile is handled by its own crew on its own SM at the same time: grid = (N/Br, heads, batch). Every cell of the sheet gets computed, but only lives briefly on chip. FA-3 also splits crews into carriers (TMA) and machinists (WGMMA) in a pipeline.' }
+  ];
+  const render = i => {
+    $('fasram').textContent = L('SM · 工作台 = SRAM / Shared Memory', 'SM · workbench = SRAM / shared memory');
+    sLab.textContent = L('S = QKᵀ（N×N）', 'S = QKᵀ (N×N)');
+    // S grid state
+    sc.forEach((r, k) => {
+      const row = Math.floor(k / 4), col = k % 4;
+      let op = 0, dash = '3 3', st = '#9aa6b2';
+      if (i === 0) { op = .7; dash = ''; }
+      if (i >= 2 && i <= 5 && row === 1 && col === i - 2) { op = .55; st = YEL; }
+      if (i === 7) { op = .18; }
+      r.setAttribute('fill-opacity', op); r.setAttribute('stroke-dasharray', dash); r.setAttribute('stroke', st);
+    });
+    const big = i === 0;
+    sNote[0].textContent = big ? L('物化在 HBM', 'materialized in HBM') : (i >= 1 ? L('从不写入 HBM', 'never written to HBM') : '');
+    sNote[1].textContent = big ? 'N = 8192, FP32' : (i >= 1 ? L('只在片上短暂存在', 'lives briefly on chip') : '');
+    sNote[2].textContent = big ? L('= 256 MiB / 头', '= 256 MiB / head') : '';
+    sNote[3].textContent = big ? L('写S·读S写P·读P', 'write S, S→P, read P') : '';
+    sNote[0].setAttribute('fill', big ? RED : GRN); sNote[0].setAttribute('font-weight', 700);
+    // HBM strip highlights
+    Object.values(tl).flat().forEach(r => { r.setAttribute('stroke', '#9aa6b2'); r.setAttribute('stroke-width', 1); });
+    if (i >= 1 && i <= 6) { tl.Q[1].setAttribute('stroke', YEL); tl.Q[1].setAttribute('stroke-width', 3); }
+    const j = i - 2;
+    if (j >= 0 && j <= 3) [tl.K[j], tl.V[j]].forEach(r => { r.setAttribute('stroke', RED); r.setAttribute('stroke-width', 3); });
+    tl.O.forEach((r, k) => r.setAttribute('fill-opacity', (i >= 6 && k === 1) || i === 7 ? .7 : .08));
+    // flying tiles
+    if (i === 0) { put(fQ, 40, 120, 1, 1, false); put(fK, 100, 74, 1, 1, false); put(fV, 160, 74, 1, 1, false); }
+    else if (i === 1) { glide(fQ, 40, 120, 350); put(fK, 100, 74, 1, 1, false); put(fV, 160, 74, 1, 1, false); }
+    else { onBench(fQ, 350); }
+    if (j >= 0 && j <= 3) { glide(fK, 100, 74 + j * 46, 420); glide(fV, 160, 74 + j * 46, 490); }
+    else if (i >= 6) { onBench(fK, 420); onBench(fV, 490); }
+    if (i === 6) { put(fO, 220, 120, 1, 1, true); } else { put(fO, 220, 120, 1, 1, false); }
+    $('faout').classList.toggle('hide', i !== 6);
+    // bench numbers
+    sv.forEach((t, k) => t.textContent = (j >= 0 && j <= 3) ? scores[j][k] : '');
+    // notebook
+    const s = state[i];
+    if (!s) { nb.forEach(t => t.textContent = ''); }
+    else {
+      nb[0].textContent = 'm = ' + (s[0] === -Infinity ? '−∞' : s[0]);
+      nb[1].textContent = 'l = ' + (s[1] === 0 ? '0' : s[1].toFixed(3));
+      nb[2].textContent = i >= 6 ? 'O₁ = O / l' : (i === 1 ? 'O = 0' : 'O = c·O + P·V');
+      nb[3].textContent = L('小本子（寄存器）', 'notebook (registers)');
+    }
+    // tape
+    tapeT.textContent = i === 0 ? '' : L('Q₁ 第一行见过的分数：', 'scores seen by row 0 of Q₁:');
+    tc.forEach((r, k) => {
+      const t = Math.floor(k / 2), seen = i >= 2 && t <= Math.min(j, 3) && i <= 7;
+      const cur = t === j;
+      r.setAttribute('fill', i === 0 ? '#ffffff' : (cur ? YEL : (seen ? '#e8e2f6' : '#ffffff')));
+      r.classList.toggle('hide', i === 0);
+      tt[k].textContent = seen || (i >= 6) ? scores[t][k % 2] : '';
+    });
+    cor.textContent = corr[i] || '';
+    cor2.textContent = (i >= 3 && i <= 5) ? L('l ← c·l + Σe^(s − m新)', 'l ← c·l + Σe^(s − m_new)') : (i === 6 ? L('检验：Σe^(s−6) = 1.587 ✓', 'check: Σe^(s−6) = 1.587 ✓') : (i === 7 ? 'grid = (N/Br, heads, batch)' : ''));
+    cor3.textContent = (i >= 3 && i <= 5) ? L('O ← c·O + e^(s − m新)·V', 'O ← c·O + e^(s − m_new)·V') : (i === 6 ? L('额外显存：每行 m、l → O(N)', 'extra memory: m, l per row → O(N)') : (i === 7 ? L('每个 Q 分块一个班组 / Block', 'one crew (block) per Q tile') : ''));
+    cor4.textContent = i === 1 ? L('等待 K/V 分块…', 'waiting for K/V tiles…') : '';
+    $('fabig1').textContent = '';
+    crews.classList.toggle('hide', i !== 7);
+  };
+  FA.player('#a1', { steps, render, interval: 3600 });
+}
+{
+  const $ = id => document.getElementById(id);
+  const fmt = b => b >= 2 ** 30 ? (b / 2 ** 30).toFixed(b >= 10 * 2 ** 30 ? 0 : 1) + ' GiB' : b >= 2 ** 20 ? (b / 2 ** 20).toFixed(0) + ' MiB' : (b / 2 ** 10).toFixed(0) + ' KiB';
+  const upd = () => {
+    const N = 2 ** +$('cR').value;
+    const s = N * N * 2, f = 2 * N * 4;
+    $('cN').textContent = N.toLocaleString('en-US');
+    $('cV1').textContent = fmt(s); $('cV2').textContent = fmt(f);
+    $('cV3').textContent = fmt(s * 256) + ' vs ' + fmt(f * 256);
+    const lg = b => Math.max(2, (Math.log2(b) - 12) / (Math.log2(2 ** 35) - 12) * 100);
+    $('cB1').style.width = lg(s) + '%'; $('cB2').style.width = lg(f) + '%';
+  };
+  $('cR').addEventListener('input', upd); upd();
+}
+</script>
+</body>
+</html>

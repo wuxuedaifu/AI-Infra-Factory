@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Checkpoint 保存与加载 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .bar,#a1 .fade{transition:opacity .3s}
+#a1 .hide{opacity:0}
+#a2 .calc{display:flex;flex-wrap:wrap;gap:10px 26px;padding:12px 16px;border-top:1px solid var(--line);background:var(--panel)}
+#a2 label{display:flex;align-items:center;gap:8px;font-size:14px}
+#a2 input[type=range]{width:150px;accent-color:#a16207}
+#a2 output{font:600 14px var(--mono);min-width:6ch}
+</style>
+</head>
+<body data-topic="checkpoint">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">一个万卡工厂的生产要连跑几个月，中途停电、掉卡、断网是<b>常态</b>。所以每隔一段时间要给生产进度<b>拍一张快照存档</b>：全部图纸（模型参数）、比图纸还厚的工艺账本（Adam 的一阶、二阶动量，往往是最大的一块）、以及生产计数器（step、学习率、随机数状态、读到第几批原料）。出事时回到最近一张快照，从那里重做。</p>
+    <p class="zh">两难在于：传统拍照要<b>全线停机</b>，复印完整套几百 GB～几 TB 的资料才能复工——拍得太勤，停机时间吃掉产能；拍得太少，一次事故就要<b>返工几十分钟甚至几小时</b>。解法有三：<b>异步</b>（先飞快复印到车间旁的桌子上，也就是 GPU → CPU 内存，产线立刻复工，再由文员慢慢送进档案馆）；<b>分片</b>（每个分厂只拍自己手里那几页，大家并行写，换了分厂数量还能重新拼）；以及<b>选对拍照间隔</b>，让“停机损失”和“返工损失”之和最小。</p>
+    <p class="zh">还有一条铁律：快照必须<b>写完整才算数</b>。先写到临时文件，写完再改名（原子保存），不然断电时留下一张拍了一半的照片，恢复时比没拍还糟。</p>
+    <p class="en">A ten-thousand-GPU factory runs for months, and power cuts, dead GPUs and network drops are <b>routine</b>. So every so often it <b>takes a snapshot of production progress</b>: all blueprints (model parameters), the process ledgers that are even thicker than the blueprints (Adam's first and second moments, often the biggest part), and the production counters (step, learning rate, RNG state, which batch of material comes next). When something breaks, you go back to the latest snapshot and redo the work since.</p>
+    <p class="en">The dilemma: a classic snapshot <b>stops the whole line</b> until hundreds of GB to several TB are copied. Snap too often and stoppages eat capacity; too rarely and one incident means <b>tens of minutes or hours of rework</b>. Three fixes: <b>async</b> (photocopy quickly onto a desk beside the line, i.e. GPU → CPU memory, restart the line at once, and let a clerk carry it to the archive), <b>sharding</b> (each branch plant photographs only its own pages, all in parallel, and they can be reassembled for a different number of plants), and <b>the right interval</b>, minimising stoppage loss plus rework loss.</p>
+    <p class="en">One hard rule: a snapshot <b>only counts once it's complete</b>. Write to a temporary file and rename when done (atomic save); otherwise a power cut leaves a half-taken photo that is worse than none.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>Checkpointing</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">进度快照</span><span class="en">Progress snapshot</span></td><td>Checkpoint</td><td><span class="zh">稳定性保障的最后一道防线</span><span class="en">The last line of defence</span></td></tr>
+      <tr><td><span class="zh">图纸 / 工艺账本</span><span class="en">Blueprints / ledgers</span></td><td><span class="zh">模型参数 / 优化器状态</span><span class="en">Model params / optimizer state</span></td><td><span class="zh">混合精度 Adam 约 14 B/参数，账本占大头</span><span class="en">~14 B/param with mixed-precision Adam; ledgers dominate</span></td></tr>
+      <tr><td><span class="zh">生产计数器</span><span class="en">Production counters</span></td><td>step, LR scheduler, RNG, dataloader position</td><td><span class="zh">漏存就无法“无缝续训”</span><span class="en">Miss these and resume isn't seamless</span></td></tr>
+      <tr><td><span class="zh">全线停机复印</span><span class="en">Line stops to photocopy</span></td><td><span class="zh">同步（阻塞）保存</span><span class="en">Synchronous (blocking) save</span></td><td><span class="zh">停机时间 = 大小 / 写带宽</span><span class="en">Stall = size / write bandwidth</span></td></tr>
+      <tr><td><span class="zh">先放车间旁桌子，再送档案馆</span><span class="en">Desk first, archive later</span></td><td><span class="zh">异步保存（GPU→CPU 快照 + 后台持久化）</span><span class="en">Async save (GPU→CPU snapshot + background persist)</span></td><td><span class="zh">停机只剩拷到内存那一下</span><span class="en">Only the copy to RAM stalls</span></td></tr>
+      <tr><td><span class="zh">每个分厂拍自己那几页</span><span class="en">Each plant shoots its own pages</span></td><td><span class="zh">分片保存（DCP / ZeRO 分片）</span><span class="en">Sharded save (DCP / ZeRO shards)</span></td><td><span class="zh">并行写；可 reshard 到不同卡数</span><span class="en">Parallel writes; reshard to a new GPU count</span></td></tr>
+      <tr><td><span class="zh">返工</span><span class="en">Rework</span></td><td><span class="zh">故障后丢失的进度 + 重启时间</span><span class="en">Lost progress + restart time after a failure</span></td><td><span class="zh">平均丢半个间隔</span><span class="en">On average half an interval is lost</span></td></tr>
+      <tr><td><span class="zh">拍完再改名</span><span class="en">Rename only when finished</span></td><td><span class="zh">原子保存（tmp → rename）</span><span class="en">Atomic save (tmp → rename)</span></td><td><span class="zh">杜绝半截快照</span><span class="en">No half-written checkpoints</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 1：快照频率、故障与返工</span><span class="en">Animation 1: snapshot frequency, failures and rework</span></h2>
+  <p class="zh">时间轴 0～120 分钟。绿色 = 有效生产，红色 = 为存档停机，斜线 = 故障后要返工的进度，深色 = 重启。数字为示意。</p>
+  <p class="en">Timeline 0–120 minutes. Green = useful work, red = stalled for saving, hatched = progress lost to a failure, dark = restart. Illustrative numbers.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 430" role="img" aria-label="checkpoint timeline animation">
+      <defs><pattern id="lost" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="8" height="8" fill="#d93a1f" fill-opacity=".15"/><path d="M0 0 V8" stroke="#d93a1f" stroke-width="3"/></pattern></defs>
+      <text id="cfg" x="20" y="30" font-size="14" font-weight="700" fill="currentColor"></text>
+      <g id="lanes"></g>
+      <g id="bars"></g>
+      <g id="info"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <h3><span class="zh">一个完整 checkpoint 存什么</span><span class="en">What a complete checkpoint holds</span></h3>
+  <ol class="zh">
+    <li><b>模型参数：</b>所有层的权重与偏置。</li>
+    <li><b>优化器状态：</b>Adam 的动量与方差（以及混合精度下的 fp32 主权重），通常是最大的一块。</li>
+    <li><b>训练元数据：</b>epoch、step、学习率调度器、各 rank 的随机数状态、数据加载位置（采样器状态）、GradScaler。</li>
+    <li><b>分布式状态：</b>ZeRO / FSDP 下各分片的参数与优化器状态。</li>
+  </ol>
+  <ol class="en">
+    <li><b>Model parameters:</b> every layer's weights and biases.</li>
+    <li><b>Optimizer state:</b> Adam's moments and variances (plus fp32 master weights under mixed precision), usually the largest part.</li>
+    <li><b>Training metadata:</b> epoch, step, LR scheduler, every rank's RNG state, data position (sampler state), GradScaler.</li>
+    <li><b>Distributed state:</b> each shard's parameters and optimizer state under ZeRO / FSDP.</li>
+  </ol>
+  <div class="formula"><span class="zh">大小 ≈ P × (2 bf16 权重 + 4 fp32 主权重 + 4 m + 4 v) = 14 B × P</span><span class="en">Size ≈ P × (2 bf16 weights + 4 fp32 master + 4 m + 4 v) = 14 B × P</span></div>
+  <h3><span class="zh">保存间隔的权衡</span><span class="en">The interval trade-off</span></h3>
+  <p class="zh">设保存造成的停机为 C，间隔为 T，平均无故障时间为 MTBF，重启耗时为 R。浪费比例约为：</p>
+  <p class="en">Let C be the stall per save, T the interval, MTBF the mean time between failures and R the restart time. The wasted fraction is roughly:</p>
+  <div class="formula">waste ≈ C / T + (T / 2 + R) / MTBF</div>
+  <div class="formula">T* ≈ √(2 · C · MTBF)　<span class="zh">（Young 近似，C ≪ MTBF 时成立）</span><span class="en">(Young's approximation, valid when C ≪ MTBF)</span></div>
+  <p class="zh">第一项随 T 下降，第二项随 T 上升，最优点在两者相等附近。<b>降低 C（异步、分片、更快存储）会把最优间隔变短、总浪费变小</b>——这就是异步快照、内存级分层 checkpoint 这类方案追求“近零停机”的原因。</p>
+  <p class="en">The first term falls with T, the second rises; the optimum sits where they're about equal. <b>Lowering C (async, sharding, faster storage) shortens the best interval and shrinks total waste</b>, which is why async snapshots and in-memory tiered checkpoints aim for near-zero stall.</p>
+  <h3><span class="zh">工具与技术</span><span class="en">Tools and techniques</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">技术</span><span class="en">Technique</span></th><th><span class="zh">做什么</span><span class="en">What it does</span></th></tr></thead>
+    <tbody>
+      <tr><td><code>torch.save</code> / <code>load</code></td><td><span class="zh">单卡：一个字典装 model / optimizer / epoch / loss</span><span class="en">Single GPU: one dict with model / optimizer / epoch / loss</span></td></tr>
+      <tr><td>PyTorch DCP (Distributed Checkpoint)</td><td><span class="zh">每个 rank 只存自己的分片、按需加载；恢复时 GPU 数可与保存时不同；支持 <code>async_save</code></span><span class="en">Each rank saves its own shard and loads on demand; GPU count may differ at restore; supports <code>async_save</code></span></td></tr>
+      <tr><td>DeepSpeed Universal Checkpoint</td><td><span class="zh">把 ZeRO 分片转成与并行策略无关的格式，恢复时可以换 GPU 数或并行配置</span><span class="en">Converts ZeRO shards to a parallelism-agnostic format so a resume can change GPU count or parallel layout</span></td></tr>
+      <tr><td><span class="zh">按需 / 即时保存</span><span class="en">On-demand / just-in-time saves</span></td><td><span class="zh">检测到故障或收到抢占信号（如 Spot 回收前的 SIGTERM）时立即保存，缩小“两次快照之间”的返工窗口</span><span class="en">Save as soon as a failure is detected or a preemption signal arrives (e.g. SIGTERM before a spot reclaim), shrinking the rework window between snapshots</span></td></tr>
+      <tr><td><span class="zh">分层 / 内存 checkpoint</span><span class="en">Tiered / in-memory checkpoints</span></td><td><span class="zh">先快照到本机或邻居机器的 CPU 内存，再后台落盘；故障后优先从内存恢复（如 CheckFreq 等研究）</span><span class="en">Snapshot to local or peer CPU memory first and persist in the background; recover from memory when possible (e.g. research such as CheckFreq)</span></td></tr>
+      <tr><td><span class="zh">弹性 / 热迁移</span><span class="en">Elastic / live migration</span></td><td><span class="zh">torchrun（TorchElastic）在故障后重启 worker，但训练脚本必须自己实现 save/load；热备机可以把重启时间 R 进一步压短</span><span class="en">torchrun (TorchElastic) restarts workers after a failure, but the training script must implement save/load itself; hot-standby nodes cut the restart time R further</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">工程最佳实践</span><span class="en">Engineering best practice</span></h3>
+  <ul class="zh">
+    <li>频率：先用下面的 T* 估算，再对齐到整数步数；小任务也可以每个 epoch 结束存一次。</li>
+    <li>位置：本地 + 远端（如 S3）双写，防单点故障。</li>
+    <li>清理：只保留最近 N 个，防止磁盘写满。</li>
+    <li>原子：先写临时文件，完成后改名。</li>
+    <li>Loss spike 恢复也靠它：PaLM 论文报告 540B 训练中出现约 20 次 spike，做法是回到 spike 前约 100 步的 checkpoint，并跳过约 200～500 个 batch。</li>
+  </ul>
+  <ul class="en">
+    <li>Frequency: estimate with T* below, then round to a whole number of steps; small jobs can also save at each epoch end.</li>
+    <li>Location: write locally and to remote storage (e.g. S3) to avoid a single point of failure.</li>
+    <li>Retention: keep only the latest N to avoid filling the disk.</li>
+    <li>Atomicity: write to a temp file, rename when complete.</li>
+    <li>Loss-spike recovery depends on it too: the PaLM paper reports about 20 spikes while training the 540B model, handled by restarting from a checkpoint ~100 steps before the spike and skipping roughly 200–500 batches.</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 2：存档间隔计算器</span><span class="en">Animation 2: checkpoint interval calculator</span></h2>
+  <p class="zh">拖动滑块。曲线是不同间隔下的浪费比例，红点是当前间隔，绿点是最优间隔 T*。粗略模型：异步时假设停机只占完整写入时间的 10%（示意）。</p>
+  <p class="en">Drag the sliders. The curve is the wasted fraction at each interval; red dot = current interval, green dot = optimum T*. Rough model: with async, assume the stall is 10% of the full write time (illustrative).</p>
+  <div class="anim" id="a2"><div class="stage">
+    <svg viewBox="0 0 900 320" role="img" aria-label="checkpoint calculator"><g id="calc"></g></svg>
+  </div>
+  <div class="calc">
+    <label><span class="zh">参数量（B）</span><span class="en">params (B)</span><input type="range" id="iP" min="1" max="700" value="70"><output id="oP"></output></label>
+    <label><span class="zh">写带宽 GB/s</span><span class="en">write GB/s</span><input type="range" id="iW" min="1" max="100" value="10"><output id="oW"></output></label>
+    <label>MTBF (h)<input type="range" id="iM" min="0.5" max="24" step="0.5" value="3"><output id="oM"></output></label>
+    <label><span class="zh">重启（分钟）</span><span class="en">restart (min)</span><input type="range" id="iR" min="1" max="60" value="10"><output id="oR"></output></label>
+    <label><span class="zh">间隔（分钟）</span><span class="en">interval (min)</span><input type="range" id="iT" min="2" max="180" value="30"><output id="oT"></output></label>
+    <label><input type="checkbox" id="iA"> <span class="zh">异步保存</span><span class="en">async save</span></label>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：70B 模型多久存一次</span><span class="en">Example: how often to checkpoint a 70B model</span></h2>
+  <p class="zh">示意：70B 参数 × 14 B ≈ <b>980 GB</b>（约 1 TB）。若集群聚合写带宽 10 GB/s，阻塞保存 C ≈ 98 s ≈ 1.6 分钟。故障频率参考：Llama 3 论文报告 16,384 张 H100 训练的 54 天里有 419 次意外中断，约 <b>每 3 小时一次</b>（54 × 24 / 419 ≈ 3.1 h）。取 MTBF = 180 分钟、重启 R = 10 分钟：</p>
+  <p class="en">Illustrative: 70B params × 14 B ≈ <b>980 GB</b> (about 1 TB). With 10 GB/s aggregate write bandwidth, a blocking save costs C ≈ 98 s ≈ 1.6 minutes. For failure rates, the Llama 3 paper reports 419 unexpected interruptions in 54 days on 16,384 H100s, roughly <b>one every 3 hours</b> (54 × 24 / 419 ≈ 3.1 h). Take MTBF = 180 min and restart R = 10 min:</p>
+  <div class="formula">T* = √(2 × 1.6 × 180) ≈ 24 min　waste ≈ 1.6/24 + (12 + 10)/180 ≈ 6.7% + 12.2% ≈ 19%</div>
+  <div class="formula"><span class="zh">异步（停机 ≈ 0.16 分钟）</span><span class="en">Async (stall ≈ 0.16 min)</span>: T* ≈ √(2 × 0.16 × 180) ≈ 7.6 min　waste ≈ 2.1% + (3.8 + 10)/180 ≈ 9.8%</div>
+  <p class="zh">同样的硬件，异步把浪费从约 19% 降到约 10%；剩下的大头是<b>重启时间 R</b>：R = 10 分钟就占了 10/180 ≈ 5.6%。这正是快速故障检测、热备机和弹性训练要解决的——“恢复链路”和“拍照”一样重要。Llama 3 论文也报告，靠大量自动化恢复，尽管中断频繁，有效训练时间仍超过 90%。</p>
+  <p class="en">Same hardware: async cuts waste from ~19% to ~10%. What remains is mostly <b>restart time R</b>: R = 10 min alone is 10/180 ≈ 5.6%. That's what fast fault detection, hot-standby nodes and elastic training attack; the recovery path matters as much as the snapshot. The Llama 3 paper likewise reports more than 90% effective training time despite frequent interruptions, thanks largely to automated recovery.</p>
+  <pre><code>import torch.distributed.checkpoint as dcp
+from torch.distributed.checkpoint.state_dict import get_state_dict, set_state_dict
+
+def save(step):
+    model_sd, optim_sd = get_state_dict(model, optimizer)      # sharded under FSDP
+    state = {"model": model_sd, "optim": optim_sd,
+             "step": step, "sched": scheduler.state_dict(),
+             "rng": torch.cuda.get_rng_state(),
+             "data": train_loader.state_dict()}  # e.g. torchdata StatefulDataLoader
+    # each rank writes only its shard; returns a Future once the GPU-&gt;CPU copy is staged.
+    # Wait on the previous Future before starting the next save.
+    return dcp.async_save(state, checkpoint_id=f"/ckpt/step_{step:07d}")
+
+def load(path):
+    model_sd, optim_sd = get_state_dict(model, optimizer)
+    state = {"model": model_sd, "optim": optim_sd}
+    dcp.load(state, checkpoint_id=path)                          # can reshard to new world size
+    set_state_dict(model, optimizer, model_state_dict=state["model"],
+                   optim_state_dict=state["optim"])</code></pre>
+  <p class="zh">（<code>"rng"</code>、<code>"data"</code> 这类状态实际工程中常按 rank 单独保存；示例只示意要存哪些东西。）</p>
+  <p class="en">(State like <code>"rng"</code> and <code>"data"</code> is often saved per rank in practice; the example only shows what needs saving.)</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>只存模型不存优化器。</b>恢复后 Adam 动量清零，loss 会跳一下甚至发散；也不是“断点续训”。</li>
+    <li><b>忘了 RNG 和数据位置。</b>恢复后重复喂同一批数据或跳过数据，dropout 序列也变了，实验不可复现。</li>
+    <li><b>直接覆盖写同一个文件。</b>写到一半挂掉，旧的也没了。用 tmp + rename，保留最近 N 个。</li>
+    <li><b>以为存得越勤越安全。</b>阻塞保存时，频率过高本身就是吞吐杀手；按 √(2·C·MTBF) 估算再微调。</li>
+    <li><b>只在 rank 0 汇总后保存超大模型。</b>rank 0 内存和带宽成瓶颈；用分片保存，各 rank 并行写。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Saving the model but not the optimizer.</b> Adam's moments reset on resume, the loss jumps or diverges, and it isn't a real resume.</li>
+    <li><b>Forgetting RNG and data position.</b> You re-feed or skip data after resume, dropout sequences change, and runs stop being reproducible.</li>
+    <li><b>Overwriting the same file in place.</b> Crash mid-write and you lose both copies. Use tmp + rename and keep the last N.</li>
+    <li><b>“More frequent is always safer.”</b> With blocking saves, high frequency kills throughput. Estimate with √(2·C·MTBF), then tune.</li>
+    <li><b>Gathering a huge model on rank 0 to save it.</b> Rank 0's memory and bandwidth become the bottleneck. Use sharded saves written in parallel by every rank.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：checkpoint 频率怎么定？</span><span class="en">Interview: how do you choose the checkpoint frequency?</span></summary><div>
+    <p class="zh">权衡保存开销和故障返工：浪费 ≈ C/T + (T/2 + R)/MTBF，最优约 T* = √(2·C·MTBF)。C 由大小与写带宽决定（异步、分片可大幅降低），MTBF 随集群规模下降。工程上再对齐到整数步数，并结合存储成本和保留策略。</p>
+    <p class="en">Balance save cost against rework: waste ≈ C/T + (T/2 + R)/MTBF, optimum about T* = √(2·C·MTBF). C comes from size and write bandwidth (async and sharding cut it sharply); MTBF falls as clusters grow. In practice round it to whole steps and factor in storage cost and retention.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：异步 checkpoint 怎么保证一致性？</span><span class="en">Interview: how does async checkpointing stay consistent?</span></summary><div>
+    <p class="zh">在 step 边界（optimizer.step 之后、下一次修改参数之前）把 GPU 上的状态拷到 CPU 内存（或锁页缓冲）形成一致快照，这一步阻塞但很短；之后后台线程/进程把 CPU 副本写到存储，训练继续修改 GPU 上的参数也不影响快照。代价是多占一份主机内存，且下一次快照前要确认上一次已写完。</p>
+    <p class="en">At a step boundary (after optimizer.step, before parameters change again) copy GPU state into CPU (or pinned) memory to form a consistent snapshot; this blocks but is short. A background thread or process then writes the CPU copy to storage while training keeps changing GPU parameters. The cost is an extra copy in host RAM, and the next snapshot must wait until the previous write has finished.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">定期给生产拍快照：拍得勤停机多，拍得少返工多，间隔取 √(2·C·MTBF)；异步先放桌上再归档、分片各厂各拍，停机就短了。</p>
+  <p class="en">Snapshot production regularly: too often means stoppages, too rarely means rework, so pick about √(2·C·MTBF). Put it on the desk first and archive later (async), and let each plant shoot its own pages (sharded), and the stoppage shrinks.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="high-availability,training-stability,fsdp,zero,memory-breakdown,data-format"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/2407.21783">The Llama 3 Herd of Models</a> — Llama Team, Meta, 2024 (interruption statistics)</li><li><a href="https://docs.pytorch.org/docs/stable/distributed.checkpoint.html">torch.distributed.checkpoint (DCP)</a> — PyTorch</li><li>A first order approximation to the optimum checkpoint interval — J. W. Young, Communications of the ACM, 1974</li><li><a href="https://arxiv.org/abs/2204.02311">PaLM: Scaling Language Modeling with Pathways</a> — Chowdhery et al., 2022</li><li>CheckFreq: Frequent, Fine-Grained DNN Checkpointing — Mohan et al., FAST 2021</li><li><a href="https://arxiv.org/abs/1910.02054">ZeRO: Memory Optimizations Toward Training Trillion Parameter Models</a> — Rajbhandari et al., 2019</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const $ = id => document.getElementById(id);
+  const D = '#a16207';
+  // ---------- a1 ----------
+  const svg = document.querySelector('#a1 svg'), lanes = $('lanes'), barsG = $('bars'), info = $('info'), cfg = $('cfg');
+  const X0 = 150, K = 6, x = t => X0 + t * K, TM = 120;
+  const LY = { train: 70, store: 132, r0: 186, r1: 210, r2: 234, r3: 258 };
+  const lbl = {};
+  [['train', 'training', 40], ['store', 'storage', 30], ['r0', 'rank 0', 18], ['r1', 'rank 1', 18], ['r2', 'rank 2', 18], ['r3', 'rank 3', 18]].forEach(([k, n, h]) => {
+    const g = S('g', { class: 'fade' }, lanes);
+    S('rect', { x: X0, y: LY[k], width: 720, height: h, rx: 3, fill: '#9aa6b2', opacity: .12 }, g);
+    S('text', { x: 20, y: LY[k] + h / 2 + 5, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: n }, g);
+    lbl[k] = g;
+  });
+  S('path', { d: `M${X0} 290 H${x(120)}`, stroke: '#9aa6b2' }, lanes);
+  for (let t = 0; t <= 120; t += 20) {
+    S('path', { d: `M${x(t)} 286 v8`, stroke: '#9aa6b2' }, lanes);
+    S('text', { x: x(t), y: 310, 'text-anchor': 'middle', 'font-size': 12, fill: '#9aa6b2', text: t + ' min' }, lanes);
+  }
+  const st1 = S('text', { x: 20, y: 346, 'font-size': 16, 'font-weight': 800, fill: 'currentColor' }, info);
+  const st2 = S('text', { x: 20, y: 374, 'font-size': 14, fill: 'currentColor' }, info);
+  const st3 = S('text', { x: 20, y: 400, 'font-size': 14, fill: '#9aa6b2' }, info);
+  const pool = [];
+  const bar = (a, b, y, h, fill, txt, tc) => {
+    if (a >= TM) return; b = Math.min(b, TM);
+    let r = pool.find(p => !p.used);
+    if (!r) { const g = S('g', { class: 'bar hide' }, barsG); r = { g, rect: S('rect', { rx: 2 }, g), t: S('text', { 'font-size': 11, 'font-weight': 700, 'text-anchor': 'middle' }, g) }; pool.push(r); }
+    r.used = true;
+    Object.entries({ x: x(a), y, width: Math.max(2, (b - a) * K - 1), height: h, fill }).forEach(([k, v]) => r.rect.setAttribute(k, v));
+    r.t.setAttribute('x', x((a + b) / 2)); r.t.setAttribute('y', y + h / 2 + 4); r.t.setAttribute('fill', tc || '#fff');
+    r.t.textContent = txt && (b - a) * K > 40 ? txt : '';
+    r.g.style.transitionDelay = Math.min(1.5, a / 80) + 's';
+  };
+  // simulate: interval T, stall C, async upload U, failure times, restart R, sharded
+  function sim(o) {
+    const out = { train: [], store: [], ranks: [] };
+    let t = 0, work = 0, lastCkpt = 0, nextSave = o.T, stall = 0, lost = 0, restart = 0;
+    const fails = (o.fail || []).slice();
+    while (t < TM) {
+      const nf = fails.length ? fails[0] : Infinity;
+      const segEnd = Math.min(t + (nextSave - work), nf, TM);
+      if (segEnd > t) { out.train.push(['g', t, segEnd]); work += segEnd - t; t = segEnd; }
+      if (t >= TM) break;
+      if (t === nf) {
+        fails.shift();
+        const lostW = work - lastCkpt;
+        out.train.push(['lost', t - lostW, t]);
+        lost += lostW;
+        out.train.push(['restart', t, t + o.R]); restart += o.R;
+        t += o.R; work = lastCkpt; nextSave = lastCkpt + o.T;
+        continue;
+      }
+      // save
+      out.train.push(['save', t, t + o.C]); stall += o.C;
+      if (o.sharded) for (let r = 0; r < 4; r++) out.ranks.push([r, t, t + o.U]);
+      else out.store.push([t, t + o.U]);
+      t += o.C; lastCkpt = work; nextSave = work + o.T;
+    }
+    return { out, stall, lost, restart };
+  }
+  const sc = [
+    { T: 30, C: 4, U: 4 },
+    { T: 30, C: 4, U: 4, fail: [88], R: 8 },
+    { T: 10, C: 4, U: 4, fail: [88], R: 8 },
+    { T: 60, C: 4, U: 4, fail: [110], R: 8 },
+    { T: 15, C: 0.6, U: 4, fail: [88], R: 8, async: true },
+    { T: 15, C: 0.4, U: 1.2, fail: [88], R: 8, async: true, sharded: true }
+  ];
+  const cfgs = ['every 30 min · blocking save 4 min', 'every 30 min · blocking · failure at 88 min', 'every 10 min · blocking · failure at 88 min', 'every 60 min · blocking · failure at 110 min', 'every 15 min · async (stall ≈ 0.6 min, upload 4 min in background)', 'every 15 min · async + sharded over 4 ranks (each writes 1/4)'];
+  const cfgsZh = ['每 30 分钟 · 阻塞保存 4 分钟', '每 30 分钟 · 阻塞 · 第 88 分钟故障', '每 10 分钟 · 阻塞 · 第 88 分钟故障', '每 60 分钟 · 阻塞 · 第 110 分钟故障', '每 15 分钟 · 异步（停机约 0.6 分钟，后台写 4 分钟）', '每 15 分钟 · 异步 + 4 个 rank 分片（各写 1/4）'];
+  const steps = [
+    { zh: '基线：每 30 分钟存一次，阻塞保存——全线停 4 分钟把参数和优化器状态写到存储。快照（红）期间不生产。', en: 'Baseline: save every 30 minutes, blocking. The whole line stops for 4 minutes to write params and optimizer state. No production during the red snapshots.' },
+    { zh: '第 88 分钟一台机器掉卡：最近完整的快照在第 68 分钟写完（对应 60 分钟进度），之后的 20 分钟成果作废（斜线），再加 8 分钟重启，从快照处重做。', en: 'At 88 minutes a GPU dies. The latest complete snapshot finished writing at minute 68 (60 minutes of progress); the 20 minutes after it are lost (hatched), plus an 8-minute restart, and work resumes from the snapshot.' },
+    { zh: '拍得太勤（每 10 分钟）：返工少了，但红色停机密密麻麻，光存档就吃掉约 28% 的时间。', en: 'Too frequent (every 10 minutes): little rework, but red stalls everywhere; saving alone eats about 28% of the time.' },
+    { zh: '拍得太少（每 60 分钟）：停机少，可故障发生在第 110 分钟时，最近快照还停在 60 分钟进度，近 46 分钟白干。最优间隔在两者之间：T* ≈ √(2·C·MTBF)。', en: 'Too rare (every 60 minutes): few stalls, but a failure at 110 minutes falls back to the 60-minute snapshot, wasting ~46 minutes. The optimum lies between: T* ≈ √(2·C·MTBF).' },
+    { zh: '异步保存：只在 step 边界把状态拷到 CPU 内存（停 ~0.6 分钟），存储上的 4 分钟写入在后台与训练重叠。停机变短，于是可以拍得更勤，返工也更少。', en: 'Async save: only the copy to CPU memory at a step boundary stalls (~0.6 min); the 4-minute write to storage runs in the background, overlapped with training. Shorter stalls allow more frequent snapshots and less rework.' },
+    { zh: '再加分片（DCP）：4 个 rank 各写自己那 1/4，并行写入，每次后台写入也缩短。恢复时各自读回分片，并恢复 step、LR、RNG、数据位置——卡数变了还可 reshard。', en: 'Add sharding (DCP): 4 ranks each write their own quarter in parallel, so background writes shrink too. On resume each rank reads its shard back and restores step, LR, RNG and data position; it can even reshard to a new GPU count.' }
+  ];
+  function render(i) {
+    const en = FA.lang() === 'en';
+    pool.forEach(p => { p.used = false; p.g.style.transition = 'none'; p.g.classList.add('hide'); });
+    void svg.getBoundingClientRect();
+    pool.forEach(p => p.g.style.transition = '');
+    const o = sc[i], s = sim(o);
+    cfg.textContent = en ? cfgs[i] : cfgsZh[i];
+    ['r0', 'r1', 'r2', 'r3'].forEach(k => lbl[k].classList.toggle('hide', !o.sharded));
+    lbl.store.classList.toggle('hide', !!o.sharded);
+    s.out.train.forEach(([k, a, b]) => {
+      if (k === 'g') bar(a, b, LY.train + 4, 32, '#15803d', en ? 'training' : '生产');
+      if (k === 'save') bar(a, b, LY.train, 40, '#d93a1f', 'save');
+      if (k === 'lost') bar(a, b, LY.train, 40, 'url(#lost)', en ? 'lost' : '作废', '#d93a1f');
+      if (k === 'restart') bar(a, b, LY.train, 40, '#22313f', en ? 'restart' : '重启');
+    });
+    s.out.store.forEach(([a, b]) => bar(a, b, LY.store + 3, 24, D, o.async ? 'bg write' : 'write'));
+    s.out.ranks.forEach(([r, a, b]) => bar(a, b, LY['r' + r] + 2, 14, D));
+    const useful = TM - s.stall - s.lost - s.restart;
+    st1.setAttribute('fill', useful / TM > .85 ? '#15803d' : '#d93a1f');
+    st1.textContent = en ? `useful work ≈ ${Math.round(useful / TM * 100)}% of 120 min` : `有效生产 ≈ 120 分钟的 ${Math.round(useful / TM * 100)}%`;
+    st2.textContent = en ? `stalled for saves ${s.stall.toFixed(1)} min · lost work ${s.lost.toFixed(0)} min · restart ${s.restart} min`
+      : `存档停机 ${s.stall.toFixed(1)} 分钟 · 作废 ${s.lost.toFixed(0)} 分钟 · 重启 ${s.restart} 分钟`;
+    st3.textContent = i === 5 ? (en ? 'Resume restores: params · optimizer · step · LR scheduler · RNG · sampler position' : '恢复内容：参数 · 优化器 · step · 学习率调度 · RNG · 数据位置')
+      : 'waste ≈ C/T + (T/2 + R)/MTBF';
+    requestAnimationFrame(() => pool.forEach(p => { if (p.used) p.g.classList.remove('hide'); }));
+  }
+  FA.player('#a1', { steps, render, interval: 4500 });
+
+  // ---------- a2 ----------
+  const g = $('calc');
+  const ids = ['P', 'W', 'M', 'R', 'T'], inp = {}, out = {};
+  ids.forEach(k => { inp[k] = $('i' + k); out[k] = $('o' + k); inp[k].addEventListener('input', calc); });
+  const iA = $('iA'); iA.addEventListener('change', calc);
+  const t = [];
+  for (let k = 0; k < 6; k++) t.push(S('text', { x: 20, y: 40 + k * 34, 'font-size': k === 5 ? 16 : 14, 'font-weight': k === 0 || k === 5 ? 800 : 400, fill: 'currentColor' }, g));
+  const CX = 420, CY = 30, CW = 450, CH = 230;
+  S('rect', { x: CX, y: CY, width: CW, height: CH, fill: '#9aa6b2', opacity: .08 }, g);
+  S('path', { d: `M${CX} ${CY + CH} H${CX + CW} M${CX} ${CY} V${CY + CH}`, stroke: '#9aa6b2' }, g);
+  S('text', { x: CX + CW, y: CY + CH + 20, 'text-anchor': 'end', 'font-size': 12, fill: '#9aa6b2', text: 'interval T (min), 0–180' }, g);
+  const yLbl = S('text', { x: CX + CW - 8, y: CY + 18, 'text-anchor': 'end', 'font-size': 12, fill: '#9aa6b2' }, g);
+  const curve = S('path', { d: '', fill: 'none', stroke: D, 'stroke-width': 3 }, g);
+  const dotT = S('circle', { r: 7, fill: '#d93a1f' }, g);
+  const dotO = S('circle', { r: 7, fill: '#15803d' }, g);
+  const oLbl = S('text', { 'font-size': 12, 'font-weight': 700, fill: '#15803d' }, g);
+  function calc() {
+    const en = FA.lang() === 'en';
+    const P = +inp.P.value, W = +inp.W.value, M = +inp.M.value * 60, R = +inp.R.value, T = +inp.T.value, A = iA.checked;
+    out.P.value = P + 'B'; out.W.value = W; out.M.value = (+inp.M.value).toFixed(1); out.R.value = R; out.T.value = T;
+    const GB = P * 14, Cfull = GB / W / 60, C = A ? Cfull * 0.1 : Cfull;
+    const waste = tt => C / tt + (tt / 2 + R) / M;
+    const Topt = Math.sqrt(2 * C * M);
+    const wT = waste(T), wO = waste(Math.max(1, Topt));
+    t[0].textContent = en ? `checkpoint ≈ ${GB >= 1000 ? (GB / 1000).toFixed(2) + ' TB' : GB.toFixed(0) + ' GB'}  (14 B × params)` : `checkpoint ≈ ${GB >= 1000 ? (GB / 1000).toFixed(2) + ' TB' : GB.toFixed(0) + ' GB'}（14 B × 参数）`;
+    t[1].textContent = en ? `full write = ${(Cfull * 60).toFixed(0)} s;  stall C = ${(C * 60).toFixed(1)} s` : `完整写入 ${(Cfull * 60).toFixed(0)} 秒；停机 C = ${(C * 60).toFixed(1)} 秒`;
+    t[2].textContent = en ? `save overhead C/T = ${(C / T * 100).toFixed(1)}%` : `存档开销 C/T = ${(C / T * 100).toFixed(1)}%`;
+    t[3].textContent = en ? `rework (T/2 + R)/MTBF = ${((T / 2 + R) / M * 100).toFixed(1)}%` : `返工 (T/2 + R)/MTBF = ${((T / 2 + R) / M * 100).toFixed(1)}%`;
+    t[4].textContent = en ? `best T* = √(2·C·MTBF) ≈ ${Topt.toFixed(1)} min → ${(wO * 100).toFixed(1)}%` : `最优 T* = √(2·C·MTBF) ≈ ${Topt.toFixed(1)} 分钟 → ${(wO * 100).toFixed(1)}%`;
+    t[5].textContent = en ? `waste at T = ${T} min ≈ ${(wT * 100).toFixed(1)}%` : `当前间隔 ${T} 分钟浪费 ≈ ${(wT * 100).toFixed(1)}%`;
+    t[5].setAttribute('fill', wT > wO * 1.25 ? '#d93a1f' : '#15803d');
+    const ymax = Math.min(1, Math.max(0.1, waste(180), waste(5), wT) * 1.08);
+    yLbl.textContent = en ? `waste (0–${Math.round(ymax * 100)}%)` : `浪费比例（0–${Math.round(ymax * 100)}%）`;
+    const px = tt => CX + tt / 180 * CW, py = w => CY + CH - Math.min(1, w / ymax) * CH;
+    let d = '';
+    for (let tt = 1; tt <= 180; tt += 1) d += (tt === 1 ? 'M' : 'L') + px(tt).toFixed(1) + ' ' + py(waste(tt)).toFixed(1) + ' ';
+    curve.setAttribute('d', d);
+    dotT.setAttribute('cx', px(T)); dotT.setAttribute('cy', py(wT));
+    const To = Math.min(180, Math.max(1, Topt));
+    dotO.setAttribute('cx', px(To)); dotO.setAttribute('cy', py(waste(To)));
+    oLbl.setAttribute('x', px(To) + 10); oLbl.setAttribute('y', py(waste(To)) + 22); oLbl.textContent = 'T*';
+  }
+  document.addEventListener('fa-lang', calc);
+  calc();
+}
+</script>
+</body>
+</html>

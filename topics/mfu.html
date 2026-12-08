@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MFU 算力利用率 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .seg{transition:fill .6s,opacity .5s}
+#a1 .lamp{transition:fill .5s}
+#a1 .lbl,#a1 .brk,#a1 .icon{transition:opacity .5s}
+#a1 .hide{opacity:0}
+</style>
+</head>
+<body data-topic="mfu">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">厂里买了 8 台冲压机（8 张 A100），铭牌上写着每台每秒能冲 312 万亿下（312 TFLOPS，BF16 稠密）。厂长看监控：8 盏“运行灯”几乎一直亮着（GPU-Util 98%），心里很美。</p>
+    <p class="zh">精益顾问不看灯，看<b>设备综合效率 OEE</b>：一天下来，按图纸<b>真正需要</b>的冲压次数，除以 8 台机器满速一天能冲的次数。结果只有 41%。损失去哪了？等原料（数据加载）、等货车（没被重叠的通信）、换模具的空档（Kernel 启动间隙、小 Kernel）、机器开着但传送带送料慢（访存受限的算子），还有 13% 是把扔掉的半成品<b>重新冲一遍</b>（激活重计算）——机器确实在忙，但这部分不算产出。</p>
+    <p class="zh">这个“按图纸算的有效冲压 ÷ 铭牌产能”就是 <b>MFU</b>；把重冲也算进去的叫 <b>HFU</b>。运行灯只告诉你“机器开着”，MFU 才告诉你“开得值不值”。</p>
+    <p class="en">The plant bought 8 stamping presses (8 A100s). Each nameplate says 312 trillion strokes per second (312 TFLOPS, dense BF16). The manager checks the monitor: all 8 "running" lights are almost always on (GPU-Util 98%). He's happy.</p>
+    <p class="en">A lean consultant ignores the lights and measures <b>OEE (overall equipment effectiveness)</b>: the strokes the blueprint <b>actually needs</b>, divided by what 8 presses could do running flat out. The answer is 41%. Where did the rest go? Waiting for material (data loading), waiting for trucks (communication that isn't overlapped), changeover gaps (kernel launch gaps, tiny kernels), presses running while the conveyor feeds too slowly (memory-bound ops), and 13% spent <b>re-stamping parts that were thrown away</b> (activation recomputation). The press was busy, but that isn't output.</p>
+    <p class="en">"Useful strokes by the blueprint ÷ nameplate capacity" is <b>MFU</b>. Count the re-stamping too and you get <b>HFU</b>. The running light says the machine is on; MFU says whether it was worth it.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">训练指标</span><span class="en">Training metric</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">冲压机铭牌产能</span><span class="en">Press nameplate rate</span></td><td>Peak FLOPS <span class="zh">（对应精度、稠密）</span><span class="en">(matching dtype, dense)</span></td><td><span class="zh">A100 BF16 稠密 312 TFLOPS</span><span class="en">A100 dense BF16: 312 TFLOPS</span></td></tr>
+      <tr><td><span class="zh">图纸要求的冲压次数</span><span class="en">Strokes the blueprint needs</span></td><td>Model FLOPs ≈ 6·N <span class="zh">每 token</span><span class="en">per token</span></td><td><span class="zh">前向 2N + 反向 4N</span><span class="en">2N forward + 4N backward</span></td></tr>
+      <tr><td><span class="zh">设备综合效率 OEE</span><span class="en">OEE</span></td><td>MFU</td><td><span class="zh">有效产出 ÷ 理论产能</span><span class="en">Useful output ÷ theoretical capacity</span></td></tr>
+      <tr><td><span class="zh">连重冲也算上的开机率</span><span class="en">Utilization incl. re-stamping</span></td><td>HFU</td><td><span class="zh">HFU ≥ MFU</span><span class="en">HFU ≥ MFU</span></td></tr>
+      <tr><td><span class="zh">重冲扔掉的半成品</span><span class="en">Re-stamping discarded WIP</span></td><td>Activation recomputation</td><td><span class="zh">省仓库（显存），多花机时</span><span class="en">Saves storage (memory), costs machine time</span></td></tr>
+      <tr><td><span class="zh">运行灯亮着</span><span class="en">Running light on</span></td><td>nvidia-smi GPU-Util</td><td><span class="zh">只说明采样窗口里有 Kernel 在跑</span><span class="en">Only says some kernel ran in the sample window</span></td></tr>
+      <tr><td><span class="zh">等原料 / 等货车</span><span class="en">Waiting for material / trucks</span></td><td><span class="zh">数据等待 / 未重叠通信</span><span class="en">Data wait / exposed communication</span></td><td><span class="zh">把 MFU 拉低，但不是 Kernel 的错</span><span class="en">Lowers MFU without any kernel being slow</span></td></tr>
+      <tr><td><span class="zh">只有部分工位真开工的大机器</span><span class="en">A big machine with few active stations</span></td><td><span class="zh">MoE 的激活参数</span><span class="en">MoE activated parameters</span></td><td><span class="zh">按每 token 实际激活的参数算，不按总参数</span><span class="en">Count activated params per token, not total</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：把 100% 产能一层层剥开</span><span class="en">Animation: peeling 100% capacity layer by layer</span></h2>
+  <p class="zh">8×A100 训练一个 step，长条代表“8 台机器 × 满速 × step 时间”的全部产能。各项损失比例为示意值。</p>
+  <p class="en">One training step on 8×A100. The bar is the full capacity: 8 machines × peak rate × step time. The loss percentages are illustrative.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 420" role="img" aria-label="MFU loss waterfall animation">
+      <g id="presses"></g>
+      <text id="m-cap" x="450" y="154" text-anchor="middle" font-size="15" font-weight="700" fill="currentColor"></text>
+      <g id="bar"></g>
+      <g id="lbls"></g>
+      <g id="brks"></g>
+      <text id="m-r1" x="60" y="380" font-size="16" font-weight="700" fill="currentColor"></text>
+      <text id="m-r2" x="60" y="404" font-size="14" fill="currentColor"></text>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>MFU（Model FLOPs Utilization）</b>由 Google 在 PaLM 论文中提出：按模型算法完成这些 token <b>本应</b>需要的 FLOPs，占硬件在该精度下理论峰值的比例。它回答的不是“GPU 忙不忙”，而是“GPU 忙得有没有价值”。</p>
+  <p class="en"><b>MFU (model FLOPs utilization)</b> was introduced in Google's PaLM paper: the FLOPs the model algorithm <b>needs</b> for the tokens processed, as a share of the hardware's theoretical peak at that precision. It doesn't ask "is the GPU busy?" but "is the busy time worth anything?".</p>
+  <div class="formula">MFU = (F<sub>model/token</sub> × tokens/s) / (N<sub>device</sub> × Peak FLOPS<sub>device</sub>) &nbsp;&nbsp; F<sub>model/token</sub> ≈ 6·N</div>
+  <h3><span class="zh">为什么是 6</span><span class="en">Why 6</span></h3>
+  <p class="zh">每个参数对每个 token 做一次乘加 = 2 FLOPs（前向 2N）。反向要算两份梯度：对激活的梯度（2N，往前传）和对权重的梯度（2N，给优化器）——合计 4N。所以训练每 token ≈ <b>6N</b>，整次训练 ≈ <b>6·N·T</b>（T 为 token 总数）。更精确的 Decoder-only 公式（Megatron-LM 论文，Narayanan et al. 2021）把 Attention 和词表输出层也算上：</p>
+  <p class="en">Each parameter does one multiply-add per token = 2 FLOPs (forward: 2N). Backward computes two gradients: w.r.t. activations (2N, passed backwards) and w.r.t. weights (2N, for the optimizer), so 4N. Training costs ≈ <b>6N</b> per token and ≈ <b>6·N·T</b> for a whole run (T = total tokens). A more exact decoder-only formula (Megatron-LM paper, Narayanan et al. 2021) adds the attention and vocabulary-projection terms:</p>
+  <div class="formula">FLOPs/iter = 72·B·s·l·h²·(1 + s/(6h) + V/(12·l·h)) ≈ 6·N·(B·s)·(1 + s/(6h) + V/(12·l·h)) &nbsp;&nbsp; B=batch, s=seq len, l=layers, h=hidden, V=vocab</div>
+  <p class="zh">这里用了 N ≈ 12·l·h²（每层 Attention 4h² + MLP 8h²）。s/(6h) 按完整的 s×s 注意力矩阵计数；只算因果掩码下半三角的口径会减半。论文原式是 96·B·s·l·h²·(1 + s/(6h) + V/(16·l·h))：系数 96 而不是 72，因为它把全量激活重计算（多一次前向，8N）也算进去了——那其实是 HFU 口径；输出层不重算，所以词表项相应变成 V/(16·l·h)。</p>
+  <p class="en">This uses N ≈ 12·l·h² (4h² attention + 8h² MLP per layer). The s/(6h) term counts the full s×s attention matrix; counting only the causal lower triangle halves it. The paper's own form is 96·B·s·l·h²·(1 + s/(6h) + V/(16·l·h)): the coefficient is 96, not 72, because it includes full activation recomputation (one extra forward, 8N), and since the output layer is not recomputed its vocabulary term becomes V/(16·l·h) — strictly an HFU-style count.</p>
+  <h3><span class="zh">HFU：硬件实际执行的</span><span class="en">HFU: what the hardware actually ran</span></h3>
+  <div class="formula">HFU = actual executed FLOPs/s / (N<sub>device</sub> × Peak) &nbsp;&nbsp; full recompute: 8N per token → HFU ≈ 8/6 × MFU</div>
+  <ul class="zh">
+    <li>激活重计算在反向时再跑一遍前向（+2N），硬件更忙，但模型“需要”的 FLOPs 不变，所以 <b>HFU ≥ MFU</b>。</li>
+    <li>MFU、HFU 都低（&lt;30%）：硬件没吃饱，查数据加载、通信、并行策略。</li>
+    <li>HFU 明显高于 MFU（如 40% vs 53%，正好是全量重算的 8/6 倍）：相当一部分算力花在重计算等额外工作上。</li>
+    <li>都高（50–60%）：已经相当充分。HFU 高不一定好——无效重算也能让机器很忙。</li>
+  </ul>
+  <ul class="en">
+    <li>Activation recomputation reruns the forward pass during backward (+2N). The hardware is busier but the FLOPs the model needs are unchanged, so <b>HFU ≥ MFU</b>.</li>
+    <li>Both low (&lt;30%): the hardware is starved; check data loading, communication, parallel strategy.</li>
+    <li>HFU clearly above MFU (e.g. 40% vs 53%, exactly the 8/6 ratio of full recompute): a good share of compute goes to extra work such as recomputation.</li>
+    <li>Both high (50–60%): utilization is already good. High HFU isn't automatically good: useless recomputation also keeps machines busy.</li>
+  </ul>
+  <h3><span class="zh">分母要选对</span><span class="en">Pick the right denominator</span></h3>
+  <ul class="zh">
+    <li>峰值必须对应<b>实际主要精度</b>，并且<b>稠密 vs 稀疏</b>口径一致。A100 BF16：稠密 312 / 稀疏 624 TFLOPS。H100 SXM BF16 稠密约 989 TFLOPS；规格表上常见的“~1,979 TFLOPS”是带 2:4 结构化稀疏的数字，算稠密训练的 MFU 不能用。</li>
+    <li>MoE 不能用总参数：DeepSeek-V3 总 671B，每 token 激活约 37B，应按激活参数（+ 路由、共享专家）算。</li>
+    <li>tokens/s 必须是端到端稳态吞吐，包含数据、通信、优化器时间；TP/PP 不能重复乘进 token 数。</li>
+    <li><b>MFU &gt; 100% 不是突破物理极限</b>，而是口径错了：精度/稀疏峰值选错、设备数少算、tokens/s 重复乘 DP、MoE 用了总参数、FMA 计 1 还是 2 FLOPs 不一致。</li>
+  </ul>
+  <ul class="en">
+    <li>The peak must match the <b>dtype you actually use</b> and be consistently <b>dense or sparse</b>. A100 BF16: 312 dense / 624 sparse TFLOPS. H100 SXM dense BF16 is about 989 TFLOPS; the "~1,979 TFLOPS" often seen on spec sheets assumes 2:4 structured sparsity, so don't use it for dense-training MFU.</li>
+    <li>For MoE, don't use total parameters: DeepSeek-V3 has 671B total but about 37B activated per token. Count activated params (plus router and shared experts).</li>
+    <li>tokens/s must be steady-state end-to-end throughput, including data, communication and optimizer time. Don't multiply TP/PP into the token count.</li>
+    <li><b>MFU above 100% doesn't break physics</b>; the definitions are wrong: wrong dtype or sparse peak, too few devices counted, tokens/s multiplied by DP twice, MoE total params, or inconsistent FMA = 1 vs 2 FLOPs.</li>
+  </ul>
+  <h3><span class="zh">公开报告的参考水平</span><span class="en">Publicly reported reference points</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">训练</span><span class="en">Training run</span></th><th><span class="zh">硬件</span><span class="en">Hardware</span></th><th><span class="zh">利用率</span><span class="en">Utilization</span></th></tr></thead>
+    <tbody>
+      <tr><td>GPT-3 175B</td><td>V100</td><td>MFU 21.3%</td></tr>
+      <tr><td>Gopher 280B</td><td>TPU v3</td><td>MFU 32.5%</td></tr>
+      <tr><td>Megatron-Turing NLG 530B</td><td>A100</td><td>MFU 29.7%</td></tr>
+      <tr><td>PaLM 540B</td><td>TPU v4</td><td>MFU 46.2% <span class="zh">（HFU 57.8%）</span><span class="en">(HFU 57.8%)</span></td></tr>
+      <tr><td><span class="zh">Megatron-LM 1T 参数</span><span class="en">Megatron-LM, 1T params</span></td><td>3072 × A100</td><td><span class="zh">峰值的 52%（含重计算 FLOPs，偏 HFU 口径）</span><span class="en">52% of peak (counts recompute FLOPs, HFU-style)</span></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">前四行来自 PaLM 论文的对比表，最后一行来自 Megatron-LM（PTD-P）论文。它们的年代、硬件和口径各不相同，只能当量级参考：大规模稠密训练的 MFU 落在 20%–50% 区间很常见，单卡小模型通常更高。</p>
+  <p class="en">The first four rows come from the comparison table in the PaLM paper, the last from the Megatron-LM (PTD-P) paper. Years, hardware and accounting differ, so treat them as orders of magnitude: large dense runs commonly land at 20–50% MFU, small single-GPU jobs usually higher.</p>
+  <h3><span class="zh">别把这些指标混为一谈</span><span class="en">Don't mix these up</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">指标</span><span class="en">Metric</span></th><th><span class="zh">看什么</span><span class="en">Observes</span></th><th><span class="zh">不能说明</span><span class="en">Cannot tell you</span></th></tr></thead>
+    <tbody>
+      <tr><td>GPU-Util</td><td><span class="zh">采样窗口内有没有 Kernel</span><span class="en">Whether any kernel ran in the window</span></td><td><span class="zh">Kernel 是否高效、是否有用</span><span class="en">Whether kernels are efficient or useful</span></td></tr>
+      <tr><td>SM Active</td><td><span class="zh">SM 活跃周期</span><span class="en">SM active cycles</span></td><td><span class="zh">指令是否接近峰值吞吐</span><span class="en">Whether instructions reach peak rate</span></td></tr>
+      <tr><td>Occupancy</td><td><span class="zh">活跃 Warp / 理论上限</span><span class="en">Active warps / max</span></td><td><span class="zh">更高是否更快</span><span class="en">Whether higher is faster</span></td></tr>
+      <tr><td>MFU</td><td><span class="zh">有效模型 FLOPs / 峰值</span><span class="en">Useful model FLOPs / peak</span></td><td><span class="zh">瓶颈具体在哪</span><span class="en">Where the bottleneck is</span></td></tr>
+      <tr><td>HFU</td><td><span class="zh">实际执行 FLOPs / 峰值</span><span class="en">Executed FLOPs / peak</span></td><td><span class="zh">额外 FLOPs 是否有价值</span><span class="en">Whether extra FLOPs are worth it</span></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">MFU 只告诉你“离峰值多远”，不告诉你“为什么远”。更要紧的一点：MFU 是<b>结果</b>而不是目标——真正要做的是在显存、通信、计算之间找平衡，再用 Profiler 找根因。</p>
+  <p class="en">MFU tells you how far you are from peak, not why. More importantly, MFU is a <b>result</b>, not a target. The real job is balancing memory, communication and compute, then using a profiler to find the root cause.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：动手算 MFU</span><span class="en">Example: compute MFU by hand</span></h2>
+  <p class="zh"><b>(a) Llama-2-7B 在 8×A100 上。</b>N ≈ 6.7×10⁹，BF16 稠密峰值 312 TFLOPS。假设实测端到端吞吐 24,000 tokens/s（8 卡合计）：</p>
+  <p class="en"><b>(a) Llama-2-7B on 8×A100.</b> N ≈ 6.7×10⁹, dense BF16 peak 312 TFLOPS. Suppose the measured end-to-end throughput is 24,000 tokens/s across all 8 GPUs:</p>
+  <div class="formula">MFU = 6 × 6.7e9 × 24,000 / (8 × 312e12) = 9.65e14 / 2.50e15 ≈ 38.7%</div>
+  <p class="zh">如果开了全量激活重计算，硬件每 token 实际做 8N：HFU ≈ 8/6 × 38.7% ≈ <b>51.5%</b>。同一份训练，两个数都对，只是回答的问题不同。</p>
+  <p class="en">With full activation recomputation the hardware actually does 8N per token: HFU ≈ 8/6 × 38.7% ≈ <b>51.5%</b>. Same run, both numbers correct; they answer different questions.</p>
+  <p class="zh"><b>(b) GPT-3 要算多久？</b>175B 参数、约 3000 亿训练 token：6 × 175e9 × 300e9 ≈ <b>3.15×10²³ FLOPs</b>（GPT-3 论文给出 3.14×10²³，约 3640 PF-days）。用 1024 张 A100、MFU 50%：3.15e23 / (1024 × 312e12 × 0.5) ≈ 1.97×10⁶ s ≈ <b>23 天</b>。MFU 掉到 25%，就要 46 天——MFU 直接就是钱和时间。</p>
+  <p class="en"><b>(b) How long does GPT-3 take?</b> 175B params, about 300B training tokens: 6 × 175e9 × 300e9 ≈ <b>3.15×10²³ FLOPs</b> (the GPT-3 paper reports 3.14×10²³, about 3640 PF-days). On 1024 A100s at 50% MFU: 3.15e23 / (1024 × 312e12 × 0.5) ≈ 1.97×10⁶ s ≈ <b>23 days</b>. At 25% MFU it's 46 days. MFU is literally money and time.</p>
+  <pre><code>def mfu(n_params, tokens_per_s, n_gpu, peak_flops, recompute=False):
+    model = 6 * n_params * tokens_per_s          # useful model FLOPs/s
+    hw = (8 if recompute else 6) * n_params * tokens_per_s
+    peak = n_gpu * peak_flops                    # dense peak, same dtype!
+    return model / peak, hw / peak               # (MFU, approx HFU)
+
+# tokens/s = global_batch * seq_len / step_time   (measured, after warmup)
+print(mfu(6.7e9, 24_000, 8, 312e12, recompute=True))   # (0.387, 0.515)</code></pre>
+  <p class="zh"><b>(c) MFU = Kernel 效率 × 计算占比（示意）。</b>还是 7B、8×A100，每步全局 batch 32 条 × 4096 token = 131,072 token。模型 FLOPs = 6 × 6.7e9 × 131,072 ≈ 5.27×10¹⁵。假设 GEMM 等计算平均跑到峰值的 55%，纯计算时间 = 5.27e15 / (2.496e15 × 0.55) ≈ 3.84 s。再假设每步有 1.6 s 没被盖住的通信和数据等待：step = 5.44 s，MFU = 0.55 × 3.84 / 5.44 ≈ <b>38.8%</b>（≈ 24,100 tokens/s，和 (a) 吻合）。把通信和反向重叠、只剩 0.4 s 露在外面：step = 4.24 s，MFU = 0.55 × 3.84 / 4.24 ≈ <b>49.8%</b>。一行 Kernel 都没改，MFU 提升 11 个百分点。</p>
+  <p class="en"><b>(c) MFU = kernel efficiency × compute share (illustrative).</b> Same 7B on 8×A100, global batch 32 sequences × 4096 tokens = 131,072 tokens per step. Model FLOPs = 6 × 6.7e9 × 131,072 ≈ 5.27×10¹⁵. Assume GEMMs and friends average 55% of peak: pure compute time = 5.27e15 / (2.496e15 × 0.55) ≈ 3.84 s. Add 1.6 s per step of exposed communication and data wait: step = 5.44 s, MFU = 0.55 × 3.84 / 5.44 ≈ <b>38.8%</b> (≈ 24,100 tokens/s, matching (a)). Overlap communication with backward so only 0.4 s stays exposed: step = 4.24 s, MFU = 0.55 × 3.84 / 4.24 ≈ <b>49.8%</b>. Not one kernel changed, yet MFU rose 11 points.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>用营销页最高数字当分母。</b>规格表同时列稀疏/稠密、TF32/BF16/FP8、Boost 频率，必须选与实际计算路径一致的那个并注明。</li>
+    <li><b>把 HFU 当 MFU。</b>用 Profiler 统计的实际 FLOPs（含重算）算出来的是 HFU；用 6N × tokens/s 算的才是近似 MFU。</li>
+    <li><b>MoE 用总参数算。</b>6 × 671B 会把 DeepSeek-V3 的有效 FLOPs 高估约 18 倍。</li>
+    <li><b>以为 MFU 低就是 Kernel 慢。</b>数据等待、通信、Pipeline Bubble、Checkpoint、日志计入窗口，都会拉低 MFU。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Using the biggest marketing number as the denominator.</b> Spec sheets list sparse/dense, TF32/BF16/FP8 and boost clocks. Pick the one matching your real compute path and say which.</li>
+    <li><b>Calling HFU “MFU”.</b> Executed FLOPs from a profiler (including recompute) give HFU; 6N × tokens/s gives approximate MFU.</li>
+    <li><b>Using total params for MoE.</b> 6 × 671B overstates DeepSeek-V3's useful FLOPs by about 18×.</li>
+    <li><b>Assuming low MFU means slow kernels.</b> Data waits, communication, pipeline bubbles, checkpoints and logging inside the window all lower MFU.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：为什么 MFU 比 GPU 利用率更重要？</span><span class="en">Interview: why does MFU matter more than GPU utilization?</span></summary><div>
+    <p class="zh">GPU-Util 只表示采样窗口内有 Kernel 在跑，忙碌可能是低效访存或等待。GPU-Util 100% 而 MFU 30% 并不矛盾。MFU 直接衡量有效计算占理论峰值的比例，更能反映训练的真实效率，也能直接换算成训练时间和成本。</p>
+    <p class="en">GPU-Util only says a kernel was running during the sample window; that time may be inefficient memory access or waiting. 100% GPU-Util with 30% MFU is not a contradiction. MFU measures useful compute as a share of peak, so it reflects real training efficiency and converts directly into time and cost.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：为什么 Activation Checkpointing 会让 HFU 高于 MFU？</span><span class="en">Interview: why does activation checkpointing make HFU exceed MFU?</span></summary><div>
+    <p class="zh">它在反向时重算部分前向，硬件实际执行的 FLOPs 增加；而模型完成一个 token 所需的有效算法 FLOPs 定义不变。分子不同，所以 HFU &gt; MFU。全量重算时约为 8N vs 6N。</p>
+    <p class="en">It reruns part of the forward pass during backward, so executed FLOPs go up, while the algorithmic FLOPs a token needs stay the same. Different numerators, so HFU &gt; MFU. With full recompute it's roughly 8N vs 6N.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：MoE 的 MFU 为什么容易算错？</span><span class="en">Interview: why is MoE MFU easy to get wrong?</span></summary><div>
+    <p class="zh">总参数不等于每 token 激活参数。直接用 6 × 总参数会大幅高估有效 FLOPs，甚至算出超过 100% 的 MFU。应计算共享层、路由和激活专家的实际 FLOPs，并公开口径。</p>
+    <p class="en">Total parameters aren't the parameters each token activates. Using 6 × total params hugely overstates useful FLOPs and can even give MFU above 100%. Compute the FLOPs of shared layers, the router and the activated experts, and publish the formula.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">运行灯亮不等于在出活：MFU 是冲压机的 OEE——按图纸该冲的 6N 次，占铭牌产能的几成。</p>
+  <p class="en">A lit running light isn't output: MFU is the press's OEE, the 6N strokes the blueprint needs as a share of nameplate capacity.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="metrics,roofline,bottleneck,recompute,tensor-core,low-precision,optimization-method"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/2204.02311">PaLM: Scaling Language Modeling with Pathways</a> — Chowdhery et al., Google, 2022</li><li><a href="https://arxiv.org/abs/2104.04473">Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM</a> — Narayanan et al., 2021</li><li><a href="https://arxiv.org/abs/2205.05198">Reducing Activation Recomputation in Large Transformer Models</a> — Korthikanti et al., 2022</li><li><a href="https://arxiv.org/abs/2005.14165">Language Models are Few-Shot Learners (GPT-3)</a> — Brown et al., OpenAI, 2020</li><li><a href="https://arxiv.org/abs/2001.08361">Scaling Laws for Neural Language Models</a> — Kaplan et al., OpenAI, 2020</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const zh = () => FA.lang() !== 'en';
+  // eight presses
+  const pg = document.getElementById('presses'), lamps = [];
+  for (let k = 0; k < 8; k++) {
+    const x = 62 + k * 100;
+    S('rect', { x: x, y: 52, width: 76, height: 58, rx: 6, fill: '#22313f' }, pg);
+    S('rect', { x: x + 14, y: 70, width: 48, height: 14, fill: '#9aa6b2' }, pg);
+    S('rect', { x: x + 30, y: 84, width: 16, height: 16, fill: '#ffc400' }, pg);
+    S('text', { x: x + 38, y: 66, 'text-anchor': 'middle', 'font-size': 11, 'font-weight': 700, fill: '#ffc400', text: 'GPU ' + k }, pg);
+    S('text', { x: x + 38, y: 126, 'text-anchor': 'middle', 'font-size': 11, fill: 'currentColor', text: '312 TFLOPS' }, pg);
+    lamps.push(S('circle', { class: 'lamp', cx: x + 38, cy: 36, r: 9, fill: '#15803d', stroke: '#1b2026' }, pg));
+  }
+  // bar: useful | recompute | membound | launch | comm | data  (percent)
+  const segs = [
+    { k: 'useful', p: 41, col: '#15803d', zh: '有效模型 FLOPs', en: 'useful model FLOPs' },
+    { k: 'rec', p: 13, col: '#c2410c', zh: '重计算 13%', en: 'recompute 13%' },
+    { k: 'mem', p: 20, col: '#1d5fd6', zh: '访存受限 20%', en: 'memory-bound 20%' },
+    { k: 'gap', p: 6, col: '#7a3fd1', zh: '启动空档 6%', en: 'launch gaps 6%' },
+    { k: 'comm', p: 12, col: '#d93a1f', zh: '通信未重叠 12%', en: 'exposed comm 12%' },
+    { k: 'data', p: 8, col: '#b08900', zh: '等数据 8%', en: 'data wait 8%' }
+  ];
+  const X0 = 60, W = 780, Y = 222, H = 46;
+  let acc = X0;
+  segs.forEach((s, i) => {
+    s.x = acc; s.w = W * s.p / 100; acc += s.w;
+    s.r = S('rect', { class: 'seg', x: s.x, y: Y, width: s.w, height: H, fill: '#9aa6b2', stroke: '#fff', 'stroke-width': 1 }, document.getElementById('bar'));
+    const g = S('g', { class: 'lbl' }, document.getElementById('lbls'));
+    const ly = i % 2 ? 324 : 300, cx = s.x + s.w / 2;
+    S('line', { x1: cx, y1: Y + H, x2: cx, y2: ly - 13, stroke: s.col, 'stroke-width': 1.5 }, g);
+    s.t = S('text', { x: cx, y: ly, 'text-anchor': 'middle', 'font-size': 12.5, 'font-weight': 700, fill: s.col }, g);
+    s.g = g;
+  });
+  // order of losses revealed: data, comm, gap, mem, rec
+  const order = ['data', 'comm', 'gap', 'mem', 'rec'];
+  const find = k => segs.find(s => s.k === k);
+  const bg = document.getElementById('brks');
+  const mkB = (x1, x2, y, col) => {
+    const g = S('g', { class: 'brk' }, bg);
+    S('path', { d: `M${x1} ${y + 8}V${y}H${x2}V${y + 8}`, fill: 'none', stroke: col, 'stroke-width': 2.5 }, g);
+    const t = S('text', { x: (x1 + x2) / 2, y: y - 6, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: col }, g);
+    return { g, t };
+  };
+  const u = find('useful'), rc = find('rec');
+  const bM = mkB(u.x, u.x + u.w, 206, '#15803d'), bH = mkB(u.x, rc.x + rc.w, 190, '#c2410c');
+  const cap = document.getElementById('m-cap'), r1 = document.getElementById('m-r1'), r2 = document.getElementById('m-r2');
+  const lampCol = ['#15803d', '#9aa6b2', '#d93a1f', '#7a3fd1', '#1d5fd6', '#c2410c', '#15803d'];
+  const steps = [
+    { zh: '8 台冲压机（8×A100），铭牌每台 312 TFLOPS（BF16 稠密）。整条长条 = 8 × 312 × step 时间 = 理论产能 100%。', en: '8 presses (8×A100), each rated 312 TFLOPS (dense BF16). The whole bar = 8 × 312 × step time = 100% theoretical capacity.' },
+    { zh: '损失 1：等原料。DataLoader 没跟上，机器空转等数据（约 8%）。', en: 'Loss 1: waiting for material. The DataLoader can\'t keep up and presses idle (about 8%).' },
+    { zh: '损失 2：等货车。梯度 All-Reduce 没被反向计算盖住，全厂停下等通信（约 12%）。', en: 'Loss 2: waiting for trucks. Gradient All-Reduce isn\'t hidden behind backward compute, so everyone waits (about 12%).' },
+    { zh: '损失 3：换模具空档。Python 下单慢、大量小 Kernel，Kernel 之间留空洞（约 6%）。', en: 'Loss 3: changeover gaps. Slow Python dispatch and many tiny kernels leave holes between kernels (about 6%).' },
+    { zh: '损失 4：机器开着，但传送带送料慢。LayerNorm、Softmax 等访存受限算子远达不到峰值（约 20%）。', en: 'Loss 4: the press runs but the conveyor is slow. Memory-bound ops like LayerNorm and Softmax are far from peak (about 20%).' },
+    { zh: '损失 5：重冲扔掉的半成品。激活重计算让机器真的在忙——计入 HFU（54%），但不算模型有效产出。', en: 'Loss 5: re-stamping discarded parts. Activation recompute keeps presses truly busy, so it counts in HFU (54%), but not as useful model output.' },
+    { zh: '结论：运行灯几乎一直亮（GPU-Util ≈ 98%），但 MFU 只有 41%。灯说“开着”，MFU 说“值不值”。', en: 'Result: the running lights are almost always on (GPU-Util ≈ 98%), yet MFU is only 41%. The light says "on"; MFU says "worth it?".' }
+  ];
+  const render = i => {
+    const shown = order.slice(0, Math.min(i, 5));
+    segs.forEach(s => {
+      const on = s.k === 'useful' ? i >= 6 : shown.includes(s.k);
+      s.r.setAttribute('fill', on ? s.col : '#9aa6b2');
+      s.g.classList.toggle('hide', !on);
+      s.t.textContent = s.k === 'useful' ? (zh() ? '有效 41%' : 'useful 41%') : (zh() ? s.zh : s.en);
+    });
+    if (i >= 5) find('useful').r.setAttribute('fill', i >= 6 ? '#15803d' : '#4b9e6a');
+    lamps.forEach((l, k) => l.setAttribute('fill', i === 0 || i === 6 ? '#15803d' : (k < 2 + i ? lampCol[i] : '#15803d')));
+    bH.g.classList.toggle('hide', i < 5); bH.t.textContent = 'HFU ≈ 54%';
+    bM.g.classList.toggle('hide', i < 6); bM.t.textContent = '';
+    cap.textContent = zh() ? '理论产能：8 × 312 = 2,496 TFLOPS × step 时间' : 'Capacity: 8 × 312 = 2,496 TFLOPS × step time';
+    const lost = shown.reduce((a, k) => a + find(k).p, 0);
+    r1.textContent = i < 6
+      ? (zh() ? `已剥掉的损失：${lost}% · 剩余：${100 - lost}%` : `Losses peeled: ${lost}% · remaining: ${100 - lost}%`)
+      : 'MFU ≈ 41% · HFU ≈ 54% · GPU-Util ≈ 98%';
+    r2.textContent = i < 6 ? (zh() ? '各项比例为示意值；真实数字要用 Profiler 测' : 'Percentages are illustrative; measure real ones with a profiler')
+      : (zh() ? 'MFU = 6N × tokens/s ÷ (8 × 312 TFLOPS)' : 'MFU = 6N × tokens/s ÷ (8 × 312 TFLOPS)');
+  };
+  FA.player('#a1', { steps, render, interval: 2800 });
+}
+</script>
+</body>
+</html>

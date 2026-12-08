@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PD 分离 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .mv{transform-origin:0 0;transition:transform 1s cubic-bezier(.4,.1,.2,1),opacity .5s}
+#a1 .fd{transition:opacity .5s}
+#a1 .hide{opacity:0}
+</style>
+</head>
+<body data-topic="pd-disaggregation">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">交付中心原来只有一栋楼：同一批机器既负责<b>读订单</b>（Prefill：大块、吃算力），又负责<b>一件一件出货</b>（Decode：小步、吃传送带）。每当一张超长订单进门，机器整轮去读它，正在出货的几十个客户就<b>集体卡住</b>（ITL 尖峰）。为了保出货节奏，只好限制读单速度，读单又变慢（TTFT 变差）。两种活的脾气不同，却必须用同一套排班、同一种机器、同一种并行方式。</p>
+    <p class="zh">新方案：盖<b>两栋楼</b>。接单楼（Prefill Pool）配算力强的机器、大批量读订单；生产楼（Decode Pool）配显存大、带宽高的机器，专心连续出货。接单楼读完一张订单，把这张订单的<b>笔记本（KV Cache）装上卡车</b>，经高速公路（RDMA / NVLink）送到生产楼，生产楼接着往下出货。</p>
+    <p class="zh">代价：多了一趟卡车（KV 传输时间进入 TTFT）、多一次排队、多一套调度和故障处理，两栋楼都要放一套模具（权重）。只有当“两种活互不干扰 + 各自独立扩容”的收益<b>大于</b>运输与管理成本时，分楼才划算；短订单直接在生产楼本地读单反而更快。</p>
+    <p class="en">The center used to have one building: the same machines both <b>read orders</b> (prefill: big chunks, compute-hungry) and <b>shipped items one by one</b> (decode: small steps, conveyor-hungry). Whenever a very long order came in, the machines spent a whole round on it and dozens of customers mid-delivery <b>froze together</b> (ITL spikes). To protect the shipping rhythm you had to throttle order reading, which slowed TTFT. Two kinds of work with different tempers had to share one shift plan, one machine type and one parallel layout.</p>
+    <p class="en">The new plan: <b>two buildings</b>. The intake building (prefill pool) gets compute-strong machines and reads orders in big batches; the production building (decode pool) gets machines with lots of memory and bandwidth and just ships continuously. After intake reads an order, its <b>notebook (KV cache) is loaded onto a truck</b>, driven over the highway (RDMA / NVLink) to production, which carries on shipping.</p>
+    <p class="en">The cost: an extra truck ride (KV transfer lands inside TTFT), an extra queue, more scheduling and failure handling, and both buildings need a full set of molds (weights). Splitting pays only when "no interference + independent scaling" is worth <b>more</b> than transport and management; short orders are often faster read locally in the production building.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">推理系统</span><span class="en">Inference system</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">一栋楼什么都干</span><span class="en">One building does everything</span></td><td>Co-located / monolithic serving</td><td><span class="zh">简单，无 KV 传输，但阶段互相干扰</span><span class="en">Simple, no KV transfer, but phases interfere</span></td></tr>
+      <tr><td><span class="zh">接单楼</span><span class="en">Intake building</span></td><td>Prefill pool (P)</td><td><span class="zh">大 batch、较高 TP，优化 TTFT 与输入 tokens/s</span><span class="en">Big batches, higher TP; optimizes TTFT and input tokens/s</span></td></tr>
+      <tr><td><span class="zh">生产楼</span><span class="en">Production building</span></td><td>Decode pool (D)</td><td><span class="zh">连续批处理、大 KV 容量、高带宽，优化 TPOT</span><span class="en">Continuous batching, big KV capacity, high bandwidth; optimizes TPOT</span></td></tr>
+      <tr><td><span class="zh">运笔记本的卡车</span><span class="en">Truck carrying notebooks</span></td><td>KV transfer (data plane)</td><td><span class="zh">数百 MB 到数 GB，走 RDMA / NVLink / NIXL，不走 HTTP</span><span class="en">Hundreds of MB to GBs over RDMA / NVLink / NIXL, never via HTTP</span></td></tr>
+      <tr><td><span class="zh">调度室的派车单</span><span class="en">Dispatch slip</span></td><td><span class="zh">控制面元数据</span><span class="en">Control-plane metadata</span></td><td><span class="zh">请求 ID、KV handle、block 布局、版本、租约</span><span class="en">Request ID, KV handle, block layout, versions, lease</span></td></tr>
+      <tr><td><span class="zh">门口分拣员</span><span class="en">Gate dispatcher</span></td><td>Router</td><td><span class="zh">看 P 队列、D 的 KV 余量、前缀命中、拓扑、SLO</span><span class="en">Looks at P queue, D's free KV, prefix hits, topology, SLO</span></td></tr>
+      <tr><td><span class="zh">两栋楼的工位比例</span><span class="en">Workshop ratio of the two buildings</span></td><td>xP : yD</td><td><span class="zh">随输入/输出长度分布变化，独立扩缩</span><span class="en">Follows input/output length mix; scaled independently</span></td></tr>
+      <tr><td><span class="zh">小订单就地处理</span><span class="en">Small orders handled on the spot</span></td><td>Conditional disaggregation</td><td><span class="zh">短 prompt 在 D 本地 Prefill，省掉运输固定成本</span><span class="en">Short prompts prefill locally on D, skipping fixed transfer cost</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：两栋楼和一辆卡车</span><span class="en">Animation: two buildings and a truck</span></h2>
+  <p class="zh">底部是一个正在聊天的用户看到的出字节奏（每个刻度 = 一个 token）。</p>
+  <p class="en">At the bottom is the word rhythm one chatting user sees (each tick = one token).</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 440" role="img" aria-label="Prefill/decode disaggregation animation">
+      <defs><marker id="pdah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#0e7490"/></marker></defs>
+      <g id="pd"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh">Disaggregated Inference（解耦式推理）把 Prefill 与 Decode 放到独立 Worker 池：P 节点算 prompt 并生成 KV Cache，再把 KV 状态交给 D 节点继续生成。代表工作有 DistServe、Splitwise、Mooncake（Kimi，以 KV 为中心）以及 NVIDIA Dynamo、vLLM 的 KV Connector。它不是“多买一倍 GPU”，而是把计算、显存、网络、KV 生命周期和调度器重新组合成一条流水线。</p>
+  <p class="en">Disaggregated inference puts prefill and decode in separate worker pools: P nodes compute the prompt and produce the KV cache, then hand the KV state to D nodes to keep generating. Known designs include DistServe, Splitwise, Mooncake (Kimi, KV-centric), NVIDIA Dynamo and vLLM's KV connectors. It's not "buy twice the GPUs"; it rebuilds compute, memory, network, KV lifecycle and scheduling into one pipeline.</p>
+  <h3><span class="zh">一次请求的路径</span><span class="en">The path of one request</span></h3>
+  <ol class="zh">
+    <li>Gateway 解析请求、采样参数、模型/Adapter、上下文长度和 SLO；</li>
+    <li>Router 选一个 P Worker，并预选或预约 D Worker；</li>
+    <li>P 完成 Prefill，产生首 token logits 和分层 KV block；</li>
+    <li>发布 KV 元数据：请求 ID、block ID、shape、dtype、位置、目标地址；</li>
+    <li>数据面把 KV 从 P 侧 HBM 发到 D 侧 HBM（或写入共享 KV Store）；</li>
+    <li>D 确认 KV <b>完整、校验通过、已提交</b>后接管，开始连续 decode；</li>
+    <li>结束、取消或超时后两侧释放 KV、租约和元数据。</li>
+  </ol>
+  <ol class="en">
+    <li>The gateway parses the request, sampling params, model/adapter, context length and SLO;</li>
+    <li>the router picks a P worker and pre-selects or reserves a D worker;</li>
+    <li>P finishes prefill, producing first-token logits and per-layer KV blocks;</li>
+    <li>KV metadata is published: request ID, block IDs, shape, dtype, positions, target address;</li>
+    <li>the data plane moves KV from P's HBM to D's HBM (or into a shared KV store);</li>
+    <li>D takes over only once the KV is <b>complete, verified and committed</b>, then decodes continuously;</li>
+    <li>on finish, cancel or timeout both sides free KV, leases and metadata.</li>
+  </ol>
+  <h3><span class="zh">延迟与带宽模型</span><span class="en">Latency and bandwidth model</span></h3>
+  <div class="formula">B_KV = S_in × 2 × L × H_kv × D_head × b</div>
+  <div class="formula">T_xfer ≈ T_setup + B_KV / BW_effective + T_sync,&nbsp;&nbsp; BW_required ≈ λ × B_KV</div>
+  <div class="formula">TTFT_disagg = Q_P + T_P + T_xfer + Q_D + T_first_decode,&nbsp;&nbsp; E2E = TTFT + (N_out − 1) × TPOT_D</div>
+  <div class="formula">N_P ≳ λ·E[S_in] / (C_P·ρ_P),&nbsp;&nbsp; N_D ≳ λ·E[S_out] / (C_D·ρ_D)</div>
+  <p class="zh">标称 PCIe / NVLink / RDMA 带宽不能直接代入，要测有效 payload 带宽：NUMA 跨 socket、PCIe Switch 争用、NIC-GPU 拓扑、消息粒度、内存注册都会让它打折。共置路径没有 T<sub>xfer</sub>，但 Q 和 TPOT 会受混部干扰；解耦的目标不是每一项都变小，而是让<b>更多请求同时满足 TTFT 与 TPOT SLO</b>（Goodput）。</p>
+  <p class="en">Don't plug in nominal PCIe / NVLink / RDMA bandwidth; measure effective payload bandwidth. Cross-socket NUMA, PCIe switch contention, NIC-GPU topology, message size and memory registration all cut it. The co-located path has no T<sub>xfer</sub> but its queues and TPOT suffer interference; the aim of disaggregation isn't to shrink every term but to let <b>more requests meet both TTFT and TPOT SLOs</b> (goodput).</p>
+  <h3><span class="zh">KV 怎么送</span><span class="en">How KV gets delivered</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">方式</span><span class="en">Mode</span></th><th><span class="zh">做法</span><span class="en">How</span></th><th><span class="zh">优点</span><span class="en">Pro</span></th><th><span class="zh">代价</span><span class="en">Con</span></th></tr></thead>
+    <tbody>
+      <tr><td>Push</td><td><span class="zh">P 主动推到已选定的 D</span><span class="en">P pushes to a chosen D</span></td><td><span class="zh">延迟直接，易做逐层流水</span><span class="en">Direct; easy layer-wise pipelining</span></td><td><span class="zh">必须提前选 D，要处理目标背压</span><span class="en">D chosen early; target backpressure</span></td></tr>
+      <tr><td>Pull</td><td><span class="zh">D 拿到元数据后自己拉</span><span class="en">D pulls after getting metadata</span></td><td><span class="zh">D 按容量决定时机</span><span class="en">D pulls when it has room</span></td><td><span class="zh">Prefill 完后可能多等一跳</span><span class="en">May add a hop after prefill</span></td></tr>
+      <tr><td>Shared store</td><td><span class="zh">P 写分布式 KV 池，D 读</span><span class="en">P writes a distributed KV pool, D reads</span></td><td><span class="zh">利于多轮对话、前缀复用</span><span class="en">Good for multi-turn and prefix reuse</span></td><td><span class="zh">存储与一致性更复杂</span><span class="en">More storage and consistency work</span></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">D 要正确续写，必须校验 block 布局、dtype、KV head 数、head_dim、RoPE 位置、模型权重 revision、量化格式、Adapter，以及 TP rank 与 KV shard 的映射；P/D 的 TP 度不同就需要重分片。NCCL 擅长集合通信与 P2P；NIXL 面向推理的点到点数据搬运，覆盖 GPU/CPU 内存与存储后端，二者是组合关系而非替代。</p>
+  <p class="en">To continue correctly, D must check block layout, dtype, KV head count, head_dim, RoPE positions, weight revision, quantization format, adapter, and the TP-rank to KV-shard mapping; different TP degrees on P and D require resharding. NCCL is good at collectives and P2P; NIXL targets inference point-to-point data movement across GPU/CPU memory and storage. They complement each other.</p>
+  <h3><span class="zh">什么时候值得</span><span class="en">When it pays</span></h3>
+  <ul class="zh">
+    <li>值得：共置时长 Prefill 明显抬高 decode P99 ITL；TTFT 与 TPOT 需要不同的 TP / batch 配置；规模大、上下文长、SLO 严、负载可预测。</li>
+    <li>不值得：单机小流量已满足 SLO；KV 大而链路慢（如消费卡 PCIe）；没有阶段干扰可消除——这时解耦只增加故障面。</li>
+    <li>瓶颈四种形态：P 饱和（Prefill 队列涨、TTFT 差、D 闲）；D 饱和（KV 等人消费、TPOT 和显存压力升）；网络饱和（P/D 都闲、传输延迟随并发陡升）；控制面饱和（小请求也慢）。</li>
+  </ul>
+  <ul class="en">
+    <li>Worth it: in co-located mode long prefills clearly raise decode P99 ITL; TTFT and TPOT want different TP / batch settings; large scale, long contexts, strict SLOs, predictable load.</li>
+    <li>Not worth it: a single box at low traffic already meets the SLO; KV is large and the link slow (e.g. consumer PCIe); there's no interference to remove. Then it only adds failure modes.</li>
+    <li>Four bottleneck shapes: P saturated (prefill queue grows, TTFT worsens, D idle); D saturated (KV waits to be consumed, TPOT and memory pressure rise); network saturated (both pools idle, transfer latency climbs with concurrency); control plane saturated (even small requests are slow).</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：卡车要跑多久</span><span class="en">Example: how long does the truck take?</span></h2>
+  <pre><code># Llama-3-8B-like: 32 layers, 8 KV heads, head_dim 128, BF16  -&gt;  128 KiB per token
+4K prompt  : 4096 x 128 KiB = 512 MiB  (~0.54 GB)
+   100 Gb/s link, ~12.5 GB/s effective  -&gt; ~43 ms   (+ setup/sync)
+   400 Gb/s link, ~50 GB/s effective    -&gt; ~11 ms
+32K prompt : 4 GiB (~4.3 GB)
+   100 Gb/s  -&gt; ~344 ms   (a big chunk of a 1-2 s TTFT budget)
+
+Link load at 10 req/s of 4K prompts: 10 x 0.54 GB/s = 5.4 GB/s ~ 43 Gb/s sustained
+
+# Pool sizing, lambda = 10 req/s, E[S_in] = 4096, E[S_out] = 512
+# assume C_P = 40,000 prompt tok/s per P worker, C_D = 2,000 output tok/s per D worker, rho = 0.7
+N_P &gt;= 10 x 4096 / (40,000 x 0.7) = 1.46  -&gt; 2 P workers
+N_D &gt;= 10 x 512  / (2,000  x 0.7) = 3.66  -&gt; 4 D workers   (2P : 4D)</code></pre>
+  <p class="zh">带宽按标称值的大致上限估算，C<sub>P</sub>、C<sub>D</sub> 是假设值，真实系统要实测。看点：长 prompt 让卡车时间直接吃掉 TTFT 预算；输出长的业务需要更多 D，P:D 比例跟着长度分布走。</p>
+  <p class="en">Bandwidth figures are rough upper estimates from nominal rates, and C<sub>P</sub>, C<sub>D</sub> are assumptions; measure real systems. The point: long prompts make the truck eat into the TTFT budget, and long-output workloads need more D, so the P:D ratio follows the length mix.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>只比较 Prefill 和 Decode kernel 的速度。</b>系统收益必须算上两次排队、KV 传输、路由、网络和重试。</li>
+    <li><b>KV 大小按 Query head 算。</b>GQA/MQA 模型会严重高估传输量。</li>
+    <li><b>D 先读到了没传完的 KV。</b>要临时 buffer + 校验 + 原子 commit，只有 COMMITTED 状态可读；“网络传完”不等于 D 侧 kernel 可安全读取。</li>
+    <li><b>P 比 D 快就一直 Prefill。</b>P 会制造一堆占显存却没人消费的 KV；要给 D 预留容量、限制在途 KV 或短路到共置节点。</li>
+    <li><b>“自动重试所有失败”。</b>重试要受 deadline、attempt 和幂等约束（request_id, attempt_id, generation），否则会放大负载、旧 KV 覆盖新状态。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Comparing only prefill vs decode kernel speed.</b> System gain must include two queues, KV transfer, routing, network and retries.</li>
+    <li><b>Sizing KV by query heads.</b> GQA/MQA models get hugely over-estimated transfer volume.</li>
+    <li><b>D reading KV before it's fully transferred.</b> Use a staging buffer + verify + atomic commit; only COMMITTED is readable. "The network finished" doesn't mean D's kernel can safely read.</li>
+    <li><b>Letting P prefill nonstop because it's faster.</b> P will pile up KV nobody consumes; reserve D capacity, cap in-flight KV, or fall back to co-located nodes.</li>
+    <li><b>"Retry every failure automatically."</b> Retries need deadlines, attempt limits and idempotency (request_id, attempt_id, generation), or they amplify load and let stale KV overwrite new state.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：PD 分离的收益和代价分别是什么？</span><span class="en">Interview: what are the gains and costs of P/D disaggregation?</span></summary><div>
+    <p class="zh">收益：阶段隔离（长 Prefill 不再打断 decode）、两池独立 batch 与并行策略、独立扩缩容、可匹配异构硬件。代价：KV 跨 Worker 传输（进入 TTFT）、额外排队、元数据一致性、故障恢复、两池都放权重、运维复杂度。判断标准：Gain<sub>isolation</sub> + Gain<sub>scaling</sub> &gt; Cost<sub>transfer</sub> + Cost<sub>queue</sub> + Cost<sub>operation</sub>，用端到端 Goodput 说话。</p>
+    <p class="en">Gains: phase isolation (long prefills stop interrupting decode), separate batching and parallelism per pool, independent scaling, matching heterogeneous hardware. Costs: cross-worker KV transfer (inside TTFT), an extra queue, metadata consistency, failure recovery, weights in both pools, operational complexity. Rule: Gain<sub>isolation</sub> + Gain<sub>scaling</sub> &gt; Cost<sub>transfer</sub> + Cost<sub>queue</sub> + Cost<sub>operation</sub>, judged by end-to-end goodput.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：KV 传输一半时 D 挂了怎么办？</span><span class="en">Interview: what if D dies halfway through a KV transfer?</span></summary><div>
+    <p class="zh">不提交 KV handle，清理临时 buffer；用幂等 request/attempt ID 重新选 D 重传，或在健康的共置/PD 路径重做 Prefill。D 在 decode 中途挂掉而没有远程 KV 副本时，通常也要重新 Prefill。绝不能拿不完整的 KV 静默续写。</p>
+    <p class="en">Don't commit the KV handle; clean the staging buffer; retransmit to a new D under an idempotent request/attempt ID, or redo prefill on a healthy co-located or P/D path. If D dies mid-decode with no remote KV copy, prefill usually has to be redone. Never silently continue from incomplete KV.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">接单楼专心读订单、生产楼专心出货，中间一辆卡车运笔记本（KV）——卡车跑得比干扰省下的时间快，分楼才划算。</p>
+  <p class="en">The intake building reads orders, the production building ships, and a truck carries the notebooks (KV) between them — split only if the truck costs less than the interference it removes.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="inference-arch,continuous-batching,kv-cache,paged-attention,moe-inference,cluster-network"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/2401.09670">DistServe: Disaggregating Prefill and Decoding for Goodput-optimized LLM Serving</a> — Zhong et al., OSDI 2024</li><li><a href="https://arxiv.org/abs/2311.18677">Splitwise: Efficient Generative LLM Inference Using Phase Splitting</a> — Patel et al., ISCA 2024</li><li><a href="https://arxiv.org/abs/2407.00079">Mooncake: A KVCache-centric Disaggregated Architecture for LLM Serving</a> — Qin et al., 2024</li><li><a href="https://arxiv.org/abs/2403.02310">Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve</a> — Agrawal et al., OSDI 2024</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const g = document.getElementById('pd');
+  const en = () => FA.lang() === 'en';
+  const L = []; const tx = (x, y, zh, e, a, p) => { const el = S('text', Object.assign({ x, y, 'font-size': 13, fill: 'currentColor' }, a || {}), p || g); L.push([el, zh, e]); return el; };
+  const C = '#0e7490';
+  // router
+  S('circle', { cx: 60, cy: 150, r: 30, fill: '#22313f' }, g);
+  S('text', { x: 60, y: 155, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: '#ffc400', text: 'Router' }, g);
+  tx(60, 200, '门口分拣', 'Gate', { 'text-anchor': 'middle', 'font-weight': 700 });
+  // buildings
+  const PB = S('g', { class: 'fd' }, g), DB = S('g', { class: 'fd' }, g);
+  S('rect', { x: 130, y: 30, width: 260, height: 220, rx: 12, fill: '#1d5fd6', opacity: .08, stroke: '#1d5fd6', 'stroke-width': 2 }, PB);
+  tx(142, 52, '接单楼 Prefill Pool', 'Intake: prefill pool', { 'font-weight': 700, fill: '#1d5fd6' }, PB);
+  S('rect', { x: 560, y: 30, width: 320, height: 220, rx: 12, fill: '#15803d', opacity: .08, stroke: '#15803d', 'stroke-width': 2 }, DB);
+  tx(572, 52, '生产楼 Decode Pool', 'Production: decode pool', { 'font-weight': 700, fill: '#15803d' }, DB);
+  const shop = (x, y, label, col, parent) => { const gg = S('g', { class: 'fd' }, parent); const r = S('rect', { x, y, width: 64, height: 70, rx: 6, fill: '#ffffff', stroke: col, 'stroke-width': 2 }, gg); S('rect', { x: x + 12, y: y + 30, width: 40, height: 30, rx: 3, fill: '#22313f' }, gg); S('text', { x: x + 32, y: y + 22, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: col, text: label }, gg); return { gg, r }; };
+  const P = [shop(160, 80, 'P0', '#1d5fd6', PB), shop(250, 80, 'P1', '#1d5fd6', PB)];
+  const D = [shop(580, 80, 'D0', '#15803d', DB), shop(655, 80, 'D1', '#15803d', DB), shop(730, 80, 'D2', '#15803d', DB), shop(805, 80, 'D3', '#15803d', DB)];
+  // product dots out of D
+  const prods = [];
+  for (let k = 0; k < 9; k++) prods.push(S('circle', { class: 'fd', cx: 590 + k * 30, cy: 200, r: 7, fill: '#15803d' }, DB));
+  const ratio = S('text', { x: 720, y: 236, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#15803d' }, g);
+  // monolithic overlay
+  const mono = S('g', { class: 'fd' }, g);
+  S('rect', { x: 120, y: 22, width: 770, height: 238, rx: 14, fill: '#9aa6b2', opacity: .16, stroke: '#d93a1f', 'stroke-width': 2, 'stroke-dasharray': '8 6' }, mono);
+  tx(505, 290, '混合部署：同一批 GPU 既读单又出货', 'Co-located: same GPUs do prefill and decode', { 'text-anchor': 'middle', 'font-size': 15, 'font-weight': 700, fill: '#d93a1f' }, mono);
+  // road
+  const road = S('g', { class: 'fd' }, g);
+  S('rect', { x: 330, y: 268, width: 320, height: 22, rx: 4, fill: '#9aa6b2', opacity: .5 }, road);
+  S('path', { d: 'M340 279 H640', stroke: '#ffffff', 'stroke-width': 2, 'stroke-dasharray': '12 10' }, road);
+  tx(490, 322, 'KV 数据面：RDMA / NVLink / NIXL', 'KV data plane: RDMA / NVLink / NIXL', { 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700 }, road);
+  // truck with KV crates
+  const truck = S('g', { class: 'mv' }, g);
+  S('rect', { x: 0, y: 0, width: 70, height: 28, rx: 3, fill: '#22313f' }, truck);
+  for (let k = 0; k < 4; k++) S('rect', { x: 4 + k * 16, y: 4, width: 13, height: 20, rx: 2, fill: '#ffc400' }, truck);
+  S('rect', { x: 70, y: 8, width: 20, height: 20, rx: 3, fill: '#d93a1f' }, truck);
+  S('circle', { cx: 16, cy: 32, r: 6, fill: '#1b2026' }, truck); S('circle', { cx: 74, cy: 32, r: 6, fill: '#1b2026' }, truck);
+  const xferL = S('text', { x: 490, y: 258, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#d93a1f' }, g);
+  // KV crates at P exit
+  const crates = [0, 1, 2, 3].map(k => S('rect', { class: 'fd', x: 180 + k * 18, y: 190, width: 14, height: 18, rx: 2, fill: '#ffc400', stroke: '#1b2026', 'stroke-width': .6 }, g));
+  const kvL = tx(180, 228, 'KV 笔记', 'KV notes', { 'font-size': 12 });
+  // request dot
+  const req = S('g', { class: 'mv' }, g);
+  S('circle', { cx: 0, cy: 0, r: 11, fill: '#ffc400', stroke: '#1b2026' }, req);
+  S('text', { x: 0, y: 4, 'text-anchor': 'middle', 'font-size': 11, 'font-weight': 700, fill: '#1b2026', text: 'R' }, req);
+  const local = S('path', { d: 'M78 124 C 160 -20, 520 -10, 606 74', fill: 'none', stroke: C, 'stroke-width': 2.5, 'stroke-dasharray': '6 5', 'marker-end': 'url(#pdah)' }, g);
+  const localL = tx(475, 120, '', '', { 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: C });
+  // ITL timeline
+  const TY = [348, 398], X0 = 170;
+  const rowL = [tx(14, TY[0] + 6, '共置：用户出字', 'Co-located ITL', { 'font-size': 12, 'font-weight': 700 }), tx(14, TY[1] + 6, '分离：用户出字', 'Disaggregated ITL', { 'font-size': 12, 'font-weight': 700 })];
+  const rows = TY.map(y => { const gg = S('g', { class: 'fd' }, g); S('line', { x1: X0, y1: y, x2: 880, y2: y, stroke: 'currentColor', opacity: .35 }, gg); return gg; });
+  let x = X0;
+  for (let k = 0; k < 16; k++) { if (k === 7) { S('rect', { x: x + 4, y: TY[0] - 14, width: 150, height: 28, rx: 4, fill: '#1d5fd6', opacity: .85 }, rows[0]); tx(x + 79, TY[0] + 5, '长 Prefill 插队', 'long prefill cuts in', { 'text-anchor': 'middle', 'font-size': 12, fill: '#fff' }, rows[0]); x += 158; } S('line', { x1: x, y1: TY[0] - 12, x2: x, y2: TY[0] + 12, stroke: '#d93a1f', 'stroke-width': 2.5 }, rows[0]); x += 30; if (x > 870) break; }
+  for (let k = 0; k < 24; k++) S('line', { x1: X0 + k * 30, y1: TY[1] - 12, x2: X0 + k * 30, y2: TY[1] + 12, stroke: '#15803d', 'stroke-width': 2.5 }, rows[1]);
+  const steps = [
+    { zh: '混合部署：同一批 GPU 既读订单又出货。一张长订单的 Prefill 插进来，正在聊天的用户突然半天不出字——ITL 尖峰。', en: 'Co-located: the same GPUs read orders and ship. A long order\'s prefill cuts in and a chatting user suddenly gets no words for a while: an ITL spike.' },
+    { zh: '拆成两栋楼：接单楼（Prefill Pool）配强算力，生产楼（Decode Pool）配大显存和高带宽，中间修一条 KV 高速路。', en: 'Split into two buildings: the intake building (prefill pool) gets strong compute, the production building (decode pool) big memory and bandwidth, joined by a KV highway.' },
+    { zh: 'Router 把订单 R 派给 P0。P0 大批量读单（Prefill），产出首 token 的 logits 和整份 KV 笔记（黄箱）。', en: 'The router sends order R to P0. P0 reads it in a big batch (prefill), producing the first-token logits and the full KV notes (yellow crates).' },
+    { zh: 'KV 装车，经 RDMA / NVLink 运到生产楼。运输时间 T_xfer ≈ B_KV / 有效带宽，它直接算进 TTFT。', en: 'The KV is loaded and driven over RDMA / NVLink to production. Transfer time T_xfer ≈ B_KV / effective bandwidth, and it counts straight into TTFT.' },
+    { zh: 'D1 确认 KV 完整并提交后接管，和其他订单一起连续 decode。用户的出字节奏变得均匀：生产楼里再也没有长 Prefill 插队。', en: 'D1 takes over once the KV is complete and committed, decoding continuously with other orders. The user\'s word rhythm is even: no long prefill cuts in at the production building.' },
+    { zh: '独立扩容：输出很长的业务需要更多出货工位，只给生产楼加 D3，接单楼不动（2P : 4D）。', en: 'Independent scaling: long-output traffic needs more shipping stations, so only production gets D3; intake stays the same (2P : 4D).' },
+    { zh: '有条件分离：很短的订单不值得开卡车，Router 直接让生产楼本地读单（local prefill），省掉运输固定成本。', en: 'Conditional disaggregation: a very short order isn\'t worth a truck ride, so the router has production read it locally (local prefill), skipping the fixed transfer cost.' },
+    { zh: '账本：TTFT = Q_P + T_P + T_xfer + Q_D + T_first。分离不是让每项都变小，而是让更多请求同时满足 TTFT 和 TPOT 的 SLO。', en: 'The ledger: TTFT = Q_P + T_P + T_xfer + Q_D + T_first. Splitting doesn\'t shrink every term; it lets more requests meet both the TTFT and TPOT SLOs.' }
+  ];
+  const place = (el, x, y) => { el.style.transform = `translate(${x}px,${y}px)`; };
+  const render = i => {
+    L.forEach(([e, z, n]) => { e.textContent = en() ? n : z; });
+    mono.classList.toggle('hide', i !== 0);
+    road.classList.toggle('hide', i === 0);
+    D[3].gg.classList.toggle('hide', i < 5);
+    P.forEach((p, k) => p.r.setAttribute('fill', i === 2 && k === 0 ? '#ffc400' : '#ffffff'));
+    D.forEach((d, k) => d.r.setAttribute('fill', (i >= 4 && i <= 5 && k === 1) || (i === 6 && k === 0) ? '#bbf7d0' : '#ffffff'));
+    crates.forEach(c => c.classList.toggle('hide', i !== 2));
+    kvL.classList.toggle('hide', i !== 2);
+    place(truck, i >= 4 ? 640 : (i === 3 ? 450 : 330), 262);
+    truck.classList.toggle('hide', !(i === 3 || i === 4));
+    xferL.textContent = i === 3 ? 'T_xfer ≈ B_KV / BW_eff' : '';
+    const rp = [[60, 110], [60, 110], [192, 70], [192, 70], [687, 70], [687, 70], [612, 70], [687, 70]][i];
+    place(req, rp[0], rp[1]); req.classList.toggle('hide', i === 0 || i === 1 || i === 5 || i === 7);
+    [local, localL].forEach(e => e.classList.toggle('hide', i !== 6));
+    localL.textContent = en() ? 'short: prefill on D' : '短单：D 本地 Prefill';
+    prods.forEach((p, k) => p.classList.toggle('hide', i < 4 || i === 7 || k > (i === 4 ? 4 : 8)));
+    ratio.textContent = i === 5 ? 'xP : yD = 2 : 4' : (i === 7 ? 'TTFT = Q_P + T_P + T_xfer + Q_D + T_first' : '');
+    rows[1].classList.toggle('hide', i < 4); rowL[1].classList.toggle('hide', i < 4);
+  };
+  FA.player('#a1', { steps, render, interval: 3300 });
+}
+</script>
+</body>
+</html>

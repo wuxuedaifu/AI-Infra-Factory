@@ -1,0 +1,401 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MoE 与 KV Cache 算子 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .mv,#a2 .mv{transform-origin:0 0;transition:transform .9s cubic-bezier(.4,.1,.2,1),opacity .5s}
+#a1 .fade,#a2 .fade{transition:opacity .5s}
+#a1 .cell,#a2 .cell{transition:fill .4s,stroke .4s,fill-opacity .4s}
+#a1 .hide,#a2 .hide{opacity:0}
+</style>
+</head>
+<body data-topic="moe-kernels">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">MoE 车间里有很多<b>专家工位</b>（Expert），每个工位只会一种精加工。零件（token）进厂后，<b>分拣员（Router）</b>看一眼，给每个零件贴两张标签：“去 2 号工位，占 60%；去 0 号工位，占 40%”（Top-2）。如果每个工位都单独开一张工单，零件散落在流水线各处，工位一会儿忙一会儿闲，老板光下工单就累死。</p>
+    <p class="zh">所以要有一个<b>分拣中心</b>：先<b>点数</b>每个工位分到几件，再按工位<b>排好队</b>（permute），每队补齐成整箱（block_size 对齐，空位填空箱），然后<b>一张工单</b>开动所有工位的冲压机（Grouped GEMM），各压各的箱。加工完，再按原来的零件顺序<b>拆回去</b>，两份结果按 60/40 加权合成（unpermute + combine）。当专家分布在不同分厂（专家并行 EP）时，零件还要坐城际货车，于是聪明的车间把“发货、加工、回收”切成小批<b>流水起来</b>，货车在路上时冲压机不停。</p>
+    <p class="en">The MoE shop has many <b>expert stations</b>, each good at one kind of finishing. When a part (token) arrives, the <b>sorter (router)</b> glances at it and attaches two tags: “station 2, 60%; station 0, 40%” (top-2). If every station got its own work order, parts would be scattered all over the line, stations would swing between busy and idle, and the boss would spend all day writing orders.</p>
+    <p class="en">So there is a <b>sorting center</b>. It first <b>counts</b> how many parts each station gets, then <b>lines them up by station</b> (permute), padding each line to whole crates (block_size alignment, with empty crates as filler), and <b>one order</b> starts every station's press at once (grouped GEMM). Afterwards the parts are <b>put back in their original order</b> and the two results are blended 60/40 (unpermute + combine). When the experts live in different branch plants (expert parallelism), parts also ride intercity trucks, so smart shops cut “ship, machine, return” into small batches and <b>pipeline</b> them, keeping the presses busy while trucks are on the road.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">技术</span><span class="en">Tech</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">分拣员贴两张标签</span><span class="en">Sorter attaches two tags</span></td><td>Router + Top-K: <code>topk_ids</code>, <code>topk_weights</code> (T×K)</td><td><span class="zh">稀疏激活：参数多，算量次线性</span><span class="en">Sparse activation: many params, sub-linear compute</span></td></tr>
+      <tr><td><span class="zh">点数 + 排号</span><span class="en">Count + assign positions</span></td><td><span class="zh">直方图 + 前缀和（cumsum）</span><span class="en">Histogram + prefix sum (cumsum)</span></td><td><span class="zh">两遍扫描决定每个 token 的目标位置</span><span class="en">Two passes give each token its target slot</span></td></tr>
+      <tr><td><span class="zh">按工位排队、补齐整箱</span><span class="en">Line up by station, pad to whole crates</span></td><td><code>moe_align_block_size</code> → <code>sorted_token_ids</code>, <code>expert_ids</code></td><td><span class="zh">对齐后 GEMM 可向量化、对齐访存</span><span class="en">Alignment enables vectorized, aligned GEMM loads</span></td></tr>
+      <tr><td><span class="zh">一张工单开所有冲压机</span><span class="en">One order starts every press</span></td><td>Grouped GEMM <span class="zh">（CUTLASS / Triton fused_moe）</span><span class="en">(CUTLASS / Triton fused_moe)</span></td><td><span class="zh">省掉 E 次 launch，小专家也能吃满</span><span class="en">Saves E launches; small experts still fill the GPU</span></td></tr>
+      <tr><td><span class="zh">拆回原顺序并加权</span><span class="en">Restore order and blend</span></td><td>Unpermute + combine <code>Σ w_k·y_k</code></td><td><span class="zh">常与下一步融合</span><span class="en">Often fused with the next op</span></td></tr>
+      <tr><td><span class="zh">有的工位排长队</span><span class="en">Some stations get long queues</span></td><td><span class="zh">负载不均衡</span><span class="en">Load imbalance</span></td><td><span class="zh">GPU 利用率不均；需辅助 loss / 在线负载均衡</span><span class="en">Uneven GPU use; needs aux loss / online balancing</span></td></tr>
+      <tr><td><span class="zh">城际货车发货 / 回收</span><span class="en">Intercity trucks out and back</span></td><td>EP All-to-All dispatch / combine</td><td><span class="zh">大规模 EP 的主要瓶颈</span><span class="en">The main bottleneck at large EP scale</span></td></tr>
+      <tr><td><span class="zh">订单笔记写进分页本</span><span class="en">Order notes into a paged notebook</span></td><td><span class="zh">KV Cache 写入 kernel + block_table</span><span class="en">KV-cache write kernel + block_table</span></td><td><span class="zh">常与 RoPE、FP8 量化融合</span><span class="en">Often fused with RoPE and FP8 quantization</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 1：分拣中心（路由 → 重排 → Grouped GEMM → 还原）</span><span class="en">Animation 1: the sorting center (route → permute → grouped GEMM → unpermute)</span></h2>
+  <p class="zh">6 个 token，4 个专家，Top-2，所以有 12 份“token 副本”。block_size = 4。</p>
+  <p class="en">6 tokens, 4 experts, top-2, so 12 token copies. block_size = 4.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 440" role="img" aria-label="MoE token permutation and grouped GEMM animation">
+      <g id="mtok"></g>
+      <g id="mrouter"></g>
+      <g id="mseg"></g>
+      <g id="mslot"></g>
+      <g id="mpress" class="fade"></g>
+      <g id="mtime" class="fade hide"></g>
+      <g id="mchip"></g>
+      <text id="mf" x="40" y="400" font-size="14" font-weight="700" fill="#7a3fd1"></text>
+      <rect x="690" y="140" width="195" height="190" rx="8" fill="#22313f" opacity=".07"/>
+      <g id="minfo"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 2：KV Cache 写入 kernel（分页）</span><span class="en">Animation 2: the KV-cache write kernel (paged)</span></h2>
+  <p class="zh">一个请求已有 37 个 token，block_size = 16，现在 decode 出第 38 个 token（位置 37），要把它的 K、V 写进缓存。</p>
+  <p class="en">A request already has 37 tokens, block_size = 16, and decode has just produced the 38th token (position 37). Its K and V must be written to the cache.</p>
+  <div class="anim" id="a2"><div class="stage">
+    <svg viewBox="0 0 900 380" role="img" aria-label="Paged KV cache write animation">
+      <g id="kvlog"></g>
+      <g id="kvtab"></g>
+      <g id="kvpool"></g>
+      <g id="kvnew" class="mv"></g>
+      <g id="kvarr"></g>
+      <text id="kvf1" x="40" y="330" font-size="14" font-weight="700" fill="#d93a1f"></text>
+      <text id="kvf2" x="40" y="354" font-size="13" fill="currentColor"></text>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>MoE（Mixture of Experts）</b>让每个 token 只激活少数专家（如 Top-2），总参数可以做得很大，而每个 token 的计算量只取决于被激活的那几个专家；DeepSeek-V3/R1、Qwen3 的 MoE 版本、Llama 4 都是 MoE 模型，DeepSeek-V3 每层 256 个路由专家、每 token 激活 8 个。MoE 层的标准流程是四步：Router → Dispatch → Expert 计算 → Combine。三大挑战：<b>负载不均衡</b>、<b>EP 通信开销</b>、<b>专家多时的 kernel 启动开销</b>。高性能实现的核心就是一组专门的 kernel：</p>
+  <p class="en"><b>MoE (mixture of experts)</b> activates only a few experts per token (e.g. top-2), so total parameters can be huge while per-token compute depends only on the few active experts. DeepSeek-V3/R1, the Qwen3 MoE models and Llama 4 are all MoE; DeepSeek-V3 has 256 routed experts per layer and activates 8 per token. A MoE layer has four steps: router → dispatch → expert compute → combine. Three challenges: <b>load imbalance</b>, <b>EP communication</b>, and <b>kernel launch overhead with many experts</b>. A fast implementation is a set of dedicated kernels:</p>
+  <div class="scroll"><table>
+    <thead><tr><th>Kernel</th><th><span class="zh">做什么</span><span class="en">What it does</span></th><th><span class="zh">关键技巧</span><span class="en">Key trick</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">路由 Top-K</span><span class="en">Router top-K</span></td><td><span class="zh">router_logits [T, E] → topk_ids、topk_weights [T, K]</span><span class="en">router_logits [T, E] → topk_ids, topk_weights [T, K]</span></td><td><span class="zh">每个 token 由一个 Warp 或 Block 负责，在片上做归约选 Top-K，常与 softmax / 归一化融合</span><span class="en">One warp or block per token does an on-chip reduction to pick top-K, often fused with softmax / normalization</span></td></tr>
+      <tr><td><code>moe_align_block_size</code></td><td><span class="zh">把 token 按专家 ID 重排为连续块</span><span class="en">Regroup tokens into contiguous runs by expert id</span></td><td><span class="zh">第 1 遍每线程统计各专家计数，第 2 遍前缀和定偏移；每专家补齐到 block_size 倍数</span><span class="en">Pass 1 counts per expert per thread; pass 2 prefix-sums the offsets; each expert padded to a multiple of block_size</span></td></tr>
+      <tr><td>Grouped GEMM</td><td><span class="zh">所有专家的 FFN（W1 → 激活 → W2）一次启动</span><span class="en">All experts' FFNs (W1 → activation → W2) in one launch</span></td><td><span class="zh">每个 tile 查 <code>expert_ids[tile]</code> 选权重指针；同一 kernel，不同参数</span><span class="en">Each tile looks up <code>expert_ids[tile]</code> to pick its weight pointer; same kernel, different parameters</span></td></tr>
+      <tr><td>Unpermute / combine</td><td><span class="zh">按原 token 顺序还原并加权求和</span><span class="en">Restore the original order and weight-sum</span></td><td><span class="zh">gather + <code>Σ w_k·y_k</code>，可融合进 GEMM epilogue 或下一个算子</span><span class="en">gather + <code>Σ w_k·y_k</code>, fusable into the GEMM epilogue or the next op</span></td></tr>
+      <tr><td><span class="zh">EP 通信融合</span><span class="en">EP comm fusion</span></td><td><span class="zh">把 dispatch、计算、combine 放进一个持久 kernel</span><span class="en">Dispatch, compute and combine in one persistent kernel</span></td><td><span class="zh">细粒度分块流水，让 All-to-All 与专家 GEMM 重叠，减少 launch 和同步</span><span class="en">Fine-grained chunked pipelining overlaps all-to-all with expert GEMMs and cuts launches and syncs</span></td></tr>
+    </tbody>
+  </table></div>
+
+  <h3><span class="zh">KV Cache 相关 kernel</span><span class="en">KV-cache kernels</span></h3>
+  <div class="formula">KV bytes = 2 × batch × layers × seq_len × kv_heads × head_dim × bytes_per_elem</div>
+  <ul class="zh">
+    <li><b>布局：</b>PagedAttention 把 KV 切成固定大小的块（如 16 token），<code>k_cache: [num_blocks, num_heads, block_size, head_dim]</code>，每个请求一张 <code>block_table</code>（逻辑块 → 物理块），消除碎片、按需分配，还能做前缀共享：<code>hash(prefix_tokens + block_tokens) → KV block</code>。</li>
+    <li><b>写入 kernel：</b><code>block_idx = pos / block_size</code>，<code>offset = pos % block_size</code>，查表得物理块，向量化写入 K、V。推理框架常把 RoPE、KV 量化（如 FP8）和 KV 写入融合成一个 kernel，省掉中间张量。</li>
+    <li><b>读取（paged attention）kernel：</b>每个 Block 处理一个 query token 的一个 head，遍历它的 KV 块，<code>cp.async</code> 预取下一块，<code>float4/half4</code> 向量化，并用和 FlashAttention 一样的 online softmax。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Layout:</b> PagedAttention cuts KV into fixed-size blocks (e.g. 16 tokens), <code>k_cache: [num_blocks, num_heads, block_size, head_dim]</code>, and each request has a <code>block_table</code> (logical → physical block). No fragmentation, on-demand allocation, and prefix sharing via <code>hash(prefix_tokens + block_tokens) → KV block</code>.</li>
+    <li><b>Write kernel:</b> <code>block_idx = pos / block_size</code>, <code>offset = pos % block_size</code>, look up the physical block, then write K and V with vector stores. Inference engines often fuse RoPE, KV quantization (e.g. FP8) and the KV write into one kernel, skipping intermediate tensors.</li>
+    <li><b>Read (paged attention) kernel:</b> one block per (query token, head) walks that token's KV blocks, prefetches the next block with <code>cp.async</code>, uses <code>float4/half4</code> loads, and applies the same online softmax as FlashAttention.</li>
+  </ul>
+
+  <h3><span class="zh">通信与计算融合</span><span class="en">Communication–compute fusion</span></h3>
+  <p class="zh">原则：计算和通信用不同 Stream，用 <code>cudaEvent</code> 串依赖；绝不用 <code>cudaDeviceSynchronize()</code> 切断流水；分桶/分块粒度要调（太小启动开销大，太大重叠窗口不够）。<b>示意账：</b>设前向 8 ms、反向 16 ms、梯度 All-Reduce 12 ms。串行 = 8 + 16 + 12 = 36 ms；分桶后 All-Reduce 和反向重叠，理想情况 = 8 + max(16, 12) = 24 ms。现实中最后一个桶要等反向结束才能发，若只有 75%（9 ms）能藏住，暴露 3 ms，迭代 = 8 + 16 + 3 = 27 ms，仍比串行少 25%。更进一步是把通信直接写进 kernel：TensorRT-LLM 的 custom All-Reduce 通过 CUDA IPC / NVLink 直接读其他 rank 的显存，并把 All-Reduce 与 RMSNorm 融合；MoE 的 dispatch/combine 也用双缓冲交替重叠。重叠率不可能 100%：先有梯度/激活才能发，启动和收尾也有开销。</p>
+  <p class="en">Principles: put compute and communication on different streams and chain them with <code>cudaEvent</code>; never break the pipeline with <code>cudaDeviceSynchronize()</code>; tune bucket/chunk size (too small costs launches, too large leaves no overlap window). <b>Illustrative math:</b> say forward 8 ms, backward 16 ms, gradient all-reduce 12 ms. Serial = 8 + 16 + 12 = 36 ms. With bucketing, all-reduce overlaps backward; ideally 8 + max(16, 12) = 24 ms. In reality the last bucket can only go after backward ends; if just 75% (9 ms) is hidden, 3 ms is exposed and the step is 8 + 16 + 3 = 27 ms, still 25% less than serial. Going further, communication moves into the kernel itself: TensorRT-LLM's custom all-reduce reads other ranks' memory directly over CUDA IPC / NVLink and fuses all-reduce with RMSNorm; MoE dispatch/combine uses double buffers to overlap. Overlap is never 100%: data must exist before it can be sent, and start-up and drain cost time.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：重排与对齐、一笔 KV 账</span><span class="en">Example: permute with padding, and a KV bill</span></h2>
+  <pre><code># 6 tokens, top-2 over 4 experts, block_size = 4
+topk_ids = [[0,2],[2,1],[0,2],[3,0],[2,1],[0,2]]   # token t -&gt; two experts
+# pass 1: histogram
+count    = [4, 2, 5, 1]                 # E0..E3, total 12 = 6 tokens x 2
+# pass 2: pad each expert to a multiple of block_size, then prefix-sum
+padded   = [4, 4, 8, 4]                 # ceil(c / 4) * 4
+cumsum   = [0, 4, 8, 16, 20]            # total_tokens_post_pad = 20
+sorted_token_ids = [t0,t2,t3,t5 | t1,t4,-,- | t0,t1,t2,t4,t5,-,-,- | t3,-,-,-]
+expert_ids       = [E0, E1, E2, E2, E3] # one expert per GEMM tile of 4 rows</code></pre>
+  <p class="zh">12 份有效副本被摆成 20 个位置，8 个是填充（40%）。玩具例子里浪费很大；真实场景 T 有几千、block_size 常为 16–128，每个专家最多浪费 block_size − 1 行，占比通常很小。换来的是：每个 GEMM tile 只属于一个专家、行对齐、可向量化加载，且<b>一次 launch</b>（而不是 E 次）。</p>
+  <p class="en">12 real copies occupy 20 slots; 8 are padding (40%). That's a lot in a toy; in practice T is in the thousands and block_size is 16–128, so each expert wastes at most block_size − 1 rows, usually a small fraction. In return, every GEMM tile belongs to exactly one expert, rows are aligned for vector loads, and there is <b>one launch</b> instead of E.</p>
+  <p class="zh"><b>KV 账（以 Llama-2-7B 为例，标准公开配置）：</b>32 层、32 个 KV 头、head_dim 128、FP16。每个 token：2 × 32 × 32 × 128 × 2 B = 524,288 B = <b>0.5 MiB</b>。4096 个 token 的一个请求 = <b>2 GiB</b>；batch 16 就是 32 GiB，远大于约 13.5 GB 的 FP16 权重（6.7B 参数 × 2 B）。写入 kernel 每 decode 一步只写 0.5 MiB/请求，但读取要读全部历史 —— 这就是 decode 阶段被 KV 读带宽卡住的原因。</p>
+  <p class="en"><b>KV bill (Llama-2-7B, standard public config):</b> 32 layers, 32 KV heads, head_dim 128, FP16. Per token: 2 × 32 × 32 × 128 × 2 B = 524,288 B = <b>0.5 MiB</b>. One 4096-token request = <b>2 GiB</b>; batch 16 = 32 GiB, far more than the roughly 13.5 GB of FP16 weights (6.7B parameters × 2 B). The write kernel adds only 0.5 MiB per request per decode step, but attention must read the whole history, which is why decode is bound by KV read bandwidth.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>每个专家循环启动一个 GEMM。</b>专家多（如 256 个细粒度专家）时 launch 开销累积，小专家也吃不满 GPU；用 Grouped GEMM / fused_moe。</li>
+    <li><b>只算 FLOPs 不看负载。</b>最忙的专家决定这一层的完成时间；不均衡时总吞吐被拖垮。</li>
+    <li><b>忘了 combine 的权重和 Top-K 的重复。</b>每个 token 出现 K 次，还原时要按 topk_weights 加权求和，不是简单覆盖。</li>
+    <li><b>以为通信能 100% 被重叠。</b>依赖、启动和收尾都需要时间；分块太细反而增加开销。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Launching one GEMM per expert in a loop.</b> With many experts (e.g. 256 fine-grained ones) launch cost piles up and small experts can't fill the GPU; use grouped GEMM / fused_moe.</li>
+    <li><b>Counting FLOPs but ignoring load.</b> The busiest expert sets the layer's finish time; imbalance drags total throughput down.</li>
+    <li><b>Forgetting combine weights and top-K duplication.</b> Each token appears K times; restoring means a weighted sum with topk_weights, not an overwrite.</li>
+    <li><b>Expecting 100% communication overlap.</b> Dependencies, start-up and drain take time; chunks that are too small add overhead.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：MoE 的 token 重排 kernel 为什么要做 block_size 对齐？</span><span class="en">Interview: why does the MoE permute kernel pad to block_size?</span></summary><div>
+    <p class="zh">为了后续 Grouped GEMM：把每个专家的 token 数填充到 block_size 的倍数，保证每个 GEMM tile 只属于一个专家（用 expert_ids 查权重），内存访问对齐、可向量化加载，提高带宽利用率；代价是少量填充行。</p>
+    <p class="en">For the grouped GEMM that follows: padding each expert's token count to a multiple of block_size guarantees every GEMM tile belongs to one expert (looked up via expert_ids), keeps memory accesses aligned and vectorizable, and raises bandwidth use, at the cost of a few padding rows.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：PagedAttention 相比连续 KV 布局有什么优势？</span><span class="en">Interview: what does PagedAttention gain over a contiguous KV layout?</span></summary><div>
+    <p class="zh">消除内存碎片，按需分配块而不是按最大长度预留，显存利用率更高；通过块级共享（自动前缀缓存）让相同前缀的请求复用 KV 块。代价是读取时多一次 block_table 间接寻址，kernel 要处理非连续地址。</p>
+    <p class="en">It removes fragmentation and allocates blocks on demand instead of reserving the maximum length, so memory use is much higher; block-level sharing (automatic prefix caching) lets requests with the same prefix reuse KV blocks. The cost is an extra block_table indirection on reads, so the kernel must handle non-contiguous addresses.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：通信与计算重叠能到 100% 吗？</span><span class="en">Interview: can communication–compute overlap reach 100%?</span></summary><div>
+    <p class="zh">不能。通信启动和完成有开销，且有依赖（先算出梯度 / 激活才能发）。上面的示意账里，藏住 75% 的通信就把 36 ms 降到 27 ms。手段：独立 Stream + Event、分桶（DDP 默认 <code>bucket_cap_mb=25</code>）、双缓冲、持久 kernel 融合通信。</p>
+    <p class="en">No. Communication has start-up and completion costs and dependencies (gradients or activations must exist before sending). In the illustrative math above, hiding 75% of the communication takes the step from 36 ms to 27 ms. Tools: separate streams + events, bucketing (DDP default <code>bucket_cap_mb=25</code>), double buffering, and persistent kernels that fuse communication.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">MoE 算子就是分拣中心：点数、排队补齐、一张工单开所有专家冲压机，再拆回原位加权；KV 写入则是按页码把订单笔记塞进分页本。</p>
+  <p class="en">MoE kernels are a sorting center: count, line up and pad, one order for every expert press, then restore and blend; the KV write kernel files each new order note into the right page of a paged notebook.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="expert-parallel,moe-inference,kv-cache,paged-attention,gemm,comm-overlap,kernel-fusion"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/2101.03961">Switch Transformers: Scaling to Trillion Parameter Models with Simple and Efficient Sparsity</a> — Fedus, Zoph, Shazeer, 2021</li><li><a href="https://arxiv.org/abs/2211.15841">MegaBlocks: Efficient Sparse Training with Mixture-of-Experts</a> — Gale et al., 2022</li><li><a href="https://arxiv.org/abs/2412.19437">DeepSeek-V3 Technical Report</a> — DeepSeek-AI, 2024</li><li><a href="https://arxiv.org/abs/2309.06180">Efficient Memory Management for Large Language Model Serving with PagedAttention</a> — Kwon et al., 2023</li><li><a href="https://docs.pytorch.org/docs/stable/generated/torch.nn.parallel.DistributedDataParallel.html">torch.nn.parallel.DistributedDataParallel</a> — PyTorch docs</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const $ = id => document.getElementById(id);
+  const zh = () => FA.lang() !== 'en';
+  const L = (a, b) => zh() ? a : b;
+  const EC = ['#1d5fd6', '#0f8a8a', '#c2410c', '#7a3fd1'];
+  const topk = [[0, 2], [2, 1], [0, 2], [3, 0], [2, 1], [0, 2]];
+  const wts = [[.6, .4], [.7, .3], [.5, .5], [.6, .4], [.55, .45], [.65, .35]];
+  const tokG = $('mtok'), segG = $('mseg'), slotG = $('mslot'), pressG = $('mpress'), timeG = $('mtime'), chipG = $('mchip'), info = $('minfo');
+  const tx = t => 40 + t * 84;
+  // tokens
+  const toks = [0, 1, 2, 3, 4, 5].map(t => {
+    const g = S('g', {}, tokG);
+    S('rect', { x: tx(t), y: 30, width: 66, height: 32, rx: 6, fill: '#22313f' }, g);
+    S('text', { x: tx(t) + 33, y: 51, 'text-anchor': 'middle', 'font-size': 14, 'font-weight': 700, fill: '#ffc400', text: 't' + t }, g);
+    return g;
+  });
+  const wG = S('g', { class: 'fade' }, tokG);
+  [0, 1, 2, 3, 4, 5].forEach(t => S('text', { x: tx(t) + 33, y: 116, 'text-anchor': 'middle', 'font-size': 11, fill: 'currentColor', text: 'w ' + wts[t][0] + ' / ' + wts[t][1] }, wG));
+  const legG = S('g', { class: 'fade' }, tokG);
+  [0, 1, 2, 3].forEach(e => { S('rect', { x: 710 + e * 44, y: 100, width: 14, height: 14, rx: 2, fill: EC[e] }, legG); S('text', { x: 728 + e * 44, y: 112, 'font-size': 12, fill: 'currentColor', text: 'E' + e }, legG); });
+  // router
+  const rG = $('mrouter');
+  S('rect', { x: 560, y: 26, width: 130, height: 60, rx: 8, fill: '#ffc400', stroke: '#22313f', 'stroke-width': 2 }, rG);
+  S('circle', { cx: 584, cy: 56, r: 12, fill: '#22313f' }, rG);
+  S('text', { x: 604, y: 52, 'font-size': 13, 'font-weight': 700, fill: '#1b2026', text: 'Router' }, rG);
+  S('text', { x: 604, y: 70, 'font-size': 12, fill: '#1b2026', text: 'top-2 / 4' }, rG);
+  // slots
+  const SW = 26, sx = k => 40 + k * 29 + Math.floor(k / 4) * 10;
+  const segE = [0, 1, 2, 2, 3];        // expert per tile
+  const counts = [4, 2, 5, 1], starts = [0, 4, 8, 16], padded = [4, 4, 8, 4];
+  const slots = [];
+  for (let k = 0; k < 20; k++) slots.push(S('rect', { class: 'cell', x: sx(k), y: 190, width: SW, height: 30, rx: 3, fill: '#ffffff', 'fill-opacity': 1, stroke: '#9aa6b2', 'stroke-dasharray': '3 2' }, slotG));
+  const slotIdx = [0, 4, 8, 16, 20].map(v => S('text', { x: v < 20 ? sx(v) : sx(19) + SW + 2, y: 238, 'font-size': 12, fill: 'currentColor', text: String(v) }, slotG));
+  const sLab = S('text', { x: 40, y: 262, 'font-size': 12, fill: 'currentColor', text: '' }, slotG);
+  // expert segment headers
+  const segs = [0, 1, 2, 3].map(e => {
+    const x0 = sx(starts[e]), x1 = sx(starts[e] + padded[e] - 1) + SW;
+    const line = S('path', { d: `M${x0} 180 L${x0} 174 L${x1} 174 L${x1} 180`, stroke: EC[e], 'stroke-width': 2, fill: 'none' }, segG);
+    const t = S('text', { x: (x0 + x1) / 2, y: 166, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: EC[e], text: '' }, segG);
+    return { line, t };
+  });
+  // presses per tile
+  const presses = segE.map((e, j) => {
+    const x = sx(j * 4) - 2, w = 4 * 29 - 1;
+    const g = S('g', { class: 'fade' }, pressG);
+    S('rect', { x, y: 280, width: w, height: 62, rx: 8, fill: '#22313f' }, g);
+    const top = S('rect', { class: 'cell', x, y: 280, width: w, height: 16, rx: 6, fill: '#9aa6b2' }, g);
+    S('text', { x: x + w / 2, y: 324, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#ffffff', text: 'E' + e + ' · W1/W2' }, g);
+    return { g, top, e };
+  });
+  // timeline (EP)
+  const tl = (y, segsArr) => segsArr.forEach(([x, w, c, t]) => {
+    S('rect', { x, y, width: w, height: 24, rx: 4, fill: c, opacity: .85 }, timeG);
+    S('text', { x: x + w / 2, y: y + 16, 'text-anchor': 'middle', 'font-size': 11, fill: '#ffffff', text: t }, timeG);
+  });
+  const tlLab1 = S('text', { x: 40, y: 292, 'font-size': 12, 'font-weight': 700, fill: 'currentColor', text: '' }, timeG);
+  const tlLab2 = S('text', { x: 40, y: 344, 'font-size': 12, 'font-weight': 700, fill: 'currentColor', text: '' }, timeG);
+  tl(298, [[40, 170, '#1d5fd6', 'dispatch'], [210, 200, '#7a3fd1', 'expert GEMM'], [410, 170, '#0f8a8a', 'combine']]);
+  [0, 1, 2, 3].forEach(i => {
+    tl(350, [[40 + i * 60, 56, '#1d5fd6', 'send ' + (i + 1)]]);
+    tl(376, [[100 + i * 60, 56, '#7a3fd1', 'gemm ' + (i + 1)]]);
+  });
+  [0, 1, 2, 3].forEach(i => tl(402, [[160 + i * 60, 56, '#0f8a8a', 'recv ' + (i + 1)]]));
+  // chips: 12 copies
+  const order = [];  // sorted slot for each (t,k)
+  const fill = [0, 0, 0, 0];
+  for (let e = 0; e < 4; e++) for (let t = 0; t < 6; t++) for (let k = 0; k < 2; k++) if (topk[t][k] === e) { order.push({ t, k, e, slot: starts[e] + fill[e]++ }); }
+  const chips = order.map(o => {
+    const g = S('g', { class: 'mv' }, chipG);
+    const r = S('rect', { class: 'cell', x: 0, y: 0, width: SW, height: 26, rx: 4, fill: EC[o.e], stroke: '#ffffff' }, g);
+    S('text', { x: SW / 2, y: 18, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: '#ffffff', text: 't' + o.t }, g);
+    return { ...o, g, r };
+  });
+  const home = c => [tx(c.t) + 4 + c.k * 32, 72];
+  const at = (c, x, y, show = true) => { c.g.style.transform = `translate(${x}px,${y}px)`; c.g.classList.toggle('hide', !show); };
+  const infoT = [0, 1, 2, 3, 4, 5, 6].map(k => S('text', { x: 700, y: 164 + k * 22, 'font-size': 13, fill: 'currentColor', 'font-weight': k === 0 ? 700 : 400, text: '' }, info));
+  const setInfo = arr => infoT.forEach((t, k) => t.textContent = arr[k] || '');
+
+  const steps = [
+    { zh: '6 个 token（零件）进入 MoE 层，每个是一行 hidden 向量。4 个专家工位，每个 token 只去其中 2 个。', en: '6 tokens (parts) enter the MoE layer, each a row of hidden values. There are 4 expert stations, and each token visits only 2 of them.' },
+    { zh: 'Router kernel：算 router_logits [6, 4]，每行选 Top-2，得到 topk_ids 和 topk_weights。每个 token 被复制成 2 份，颜色 = 目标专家。', en: 'Router kernel: compute router_logits [6, 4] and pick the top-2 per row, giving topk_ids and topk_weights. Each token becomes 2 copies; colour = target expert.' },
+    { zh: '第 1 遍：直方图。各专家分到 E0 = 4、E1 = 2、E2 = 5、E3 = 1 份，共 12 份。E2 最忙 —— 负载不均衡就是这样出现的。', en: 'Pass 1: histogram. E0 = 4, E1 = 2, E2 = 5, E3 = 1 copies, 12 in total. E2 is the busiest; this is how load imbalance shows up.' },
+    { zh: '第 2 遍：每个专家补齐到 block_size = 4 的倍数（4, 4, 8, 4），前缀和得到起始位置 0, 4, 8, 16，总长 20。灰色虚线是填充位。', en: 'Pass 2: pad each expert to a multiple of block_size = 4 (4, 4, 8, 4); the prefix sum gives starts 0, 4, 8, 16, total 20. Grey dashed slots are padding.' },
+    { zh: 'Permute：每份副本按算好的位置写进 sorted_token_ids，同一专家的 token 现在内存连续。', en: 'Permute: each copy is written to its computed slot in sorted_token_ids, so tokens of the same expert are now contiguous in memory.' },
+    { zh: 'Grouped GEMM：一次 launch，5 个 tile 各查 expert_ids = [E0, E1, E2, E2, E3] 拿到自己的权重，同时冲压。不是 4 次 launch。', en: 'Grouped GEMM: one launch; each of the 5 tiles looks up expert_ids = [E0, E1, E2, E2, E3] to get its weights, and all press at once. Not 4 launches.' },
+    { zh: 'Unpermute + combine：结果按原 token 顺序拆回，每个 token 的两份结果按 topk_weights 加权求和，例如 y₀ = 0.6·E0(t0) + 0.4·E2(t0)。', en: 'Unpermute + combine: results go back to the original token order and each token\'s two results are weight-summed with topk_weights, e.g. y₀ = 0.6·E0(t0) + 0.4·E2(t0).' },
+    { zh: '专家并行（EP）：专家在不同 GPU 上，dispatch / combine 变成 All-to-All 城际货运。串行做会让冲压机干等；切成小块流水（或把 dispatch、GEMM、combine 融进一个持久 kernel），货车在路上时 GEMM 不停。', en: 'Expert parallelism: experts live on different GPUs, so dispatch / combine become all-to-all trucking. Done serially, the presses wait; split into chunks and pipeline (or fuse dispatch, GEMM and combine into one persistent kernel), and GEMMs keep running while trucks are on the road.' }
+  ];
+  const render = i => {
+    // chips
+    chips.forEach(c => {
+      if (i === 0) at(c, ...home(c), false);
+      else if (i <= 3) at(c, ...home(c));
+      else if (i <= 5) at(c, sx(c.slot), 192);
+      else if (i === 6) at(c, ...home(c));
+      else at(c, ...home(c), false);
+      c.r.setAttribute('stroke', i === 5 ? '#ffc400' : '#ffffff');
+      c.r.setAttribute('stroke-width', i === 5 ? 2.5 : 1);
+    });
+    $('mrouter').classList.toggle('hide', i === 0 || i === 7);
+    wG.classList.toggle('hide', !(i >= 1 && i <= 6));
+    legG.classList.toggle('hide', i === 0);
+    $('mrouter').classList.add('fade');
+    // segments
+    segs.forEach((s, e) => {
+      const on = i >= 2 && i <= 6;
+      s.line.classList.toggle('hide', !(i >= 3 && i <= 6)); s.line.classList.add('fade');
+      s.t.textContent = !on ? '' : (i === 2 ? 'E' + e + ': ' + counts[e] : 'E' + e + ': ' + counts[e] + (padded[e] !== counts[e] ? '→' + padded[e] : ''));
+    });
+    // slots
+    slots.forEach((r, k) => {
+      const tile = Math.floor(k / 4), e = segE[tile];
+      const show = i >= 3 && i <= 6;
+      r.classList.toggle('hide', !show);
+      const real = order.some(o => o.slot === k);
+      r.setAttribute('fill', show ? (real ? EC[e] : '#e5e8ec') : '#ffffff');
+      r.setAttribute('fill-opacity', real ? .18 : 1);
+      r.setAttribute('stroke', real ? EC[e] : '#9aa6b2');
+    });
+    slotIdx.forEach(t => t.classList.toggle('hide', !(i >= 3 && i <= 6)));
+    slotIdx.forEach(t => t.classList.add('fade'));
+    sLab.textContent = (i >= 3 && i <= 6) ? 'sorted_token_ids (total_tokens_post_pad = 20)' : '';
+    // presses
+    pressG.classList.toggle('hide', !(i >= 5 && i <= 6));
+    presses.forEach(p => p.top.setAttribute('fill', i === 5 ? EC[p.e] : '#9aa6b2'));
+    timeG.classList.toggle('hide', i !== 7);
+    tlLab1.textContent = L('串行：发完 → 算完 → 收完', 'serial: send all → compute all → return all');
+    tlLab2.textContent = L('分块流水（双缓冲 / 持久 kernel）', 'chunked pipeline (double buffer / persistent kernel)');
+    $('mf').textContent = i === 6 ? 'y_t = Σ_k w_(t,k) · Expert_(t,k)(x_t)' : '';
+    const inf = [
+      [L('输入', 'Input'), 'x: [T = 6, d]', 'E = 4, K = 2', ''],
+      ['Router + top-K', 'topk_ids [6, 2]', 'topk_weights [6, 2]', L('12 份副本', '12 copies')],
+      [L('第 1 遍：计数', 'Pass 1: count'), 'E0 4 · E1 2', 'E2 5 · E3 1', L('E2 最忙', 'E2 is busiest')],
+      [L('第 2 遍：对齐 + 前缀和', 'Pass 2: pad + cumsum'), 'padded 4 4 8 4', 'cumsum 0 4 8 16 20', L('填充 8 / 20', 'padding 8 / 20')],
+      ['Permute (scatter)', L('同专家内存连续', 'same expert contiguous'), 'sorted_token_ids', ''],
+      ['Grouped GEMM', L('1 次 launch', '1 launch'), 'expert_ids =', '[E0,E1,E2,E2,E3]', L('每 tile 查自己的权重', 'each tile picks weights')],
+      ['Unpermute + combine', L('回到原顺序', 'back to token order'), L('按权重相加', 'weighted sum'), 'y₀ = .6·E0 + .4·E2'],
+      ['EP all-to-all', L('通信 ↔ 计算重叠', 'overlap comm ↔ compute'), L('持久 kernel，', 'persistent kernel,'), L('细粒度', 'fine-grained'), L('流水', 'pipeline')]
+    ][i];
+    setInfo(inf);
+  };
+  FA.player('#a1', { steps, render, interval: 3400 });
+}
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const $ = id => document.getElementById(id);
+  const zh = () => FA.lang() !== 'en';
+  const L = (a, b) => zh() ? a : b;
+  const lg = $('kvlog'), tb = $('kvtab'), pool = $('kvpool'), nw = $('kvnew'), arr = $('kvarr');
+  const BS = 16, table = [3, 7, 1], CW = 14;
+  // logical view: 3 logical blocks x 16
+  S('text', { x: 40, y: 34, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: '' }, lg).id = 'kvlogT';
+  const lcell = [];
+  for (let b = 0; b < 3; b++) {
+    S('text', { x: 40, y: 66 + b * 34, 'font-size': 12, fill: 'currentColor', text: 'L' + b }, lg);
+    for (let o = 0; o < BS; o++) {
+      const pos = b * BS + o;
+      lcell.push(S('rect', { class: 'cell', x: 64 + o * (CW + 1), y: 52 + b * 34, width: CW, height: 20, rx: 2, fill: pos < 37 ? '#7a3fd1' : '#ffffff', 'fill-opacity': pos < 37 ? .55 : 1, stroke: '#9aa6b2' }, lg));
+    }
+  }
+  // block table
+  const tbT = S('text', { x: 330, y: 34, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'block_table' }, tb);
+  const trs = table.map((p, b) => {
+    const r = S('rect', { class: 'cell', x: 330, y: 52 + b * 34, width: 90, height: 22, rx: 3, fill: '#fff8d6', stroke: '#1b2026' }, tb);
+    S('text', { x: 375, y: 68 + b * 34, 'text-anchor': 'middle', 'font-size': 13, fill: '#1b2026', text: 'L' + b + ' → P' + p }, tb);
+    return r;
+  });
+  const t4 = S('g', { class: 'fade hide' }, tb);
+  S('rect', { x: 330, y: 154, width: 90, height: 22, rx: 3, fill: '#dcfce7', stroke: '#15803d', 'stroke-width': 2 }, t4);
+  S('text', { x: 375, y: 170, 'text-anchor': 'middle', 'font-size': 13, fill: '#1b2026', text: 'L3 → P5' }, t4);
+  // physical pool: 8 blocks
+  const pT = S('text', { x: 470, y: 34, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: '' }, pool);
+  const owner = { 3: 0, 7: 1, 1: 2 };
+  const pcell = [];
+  for (let p = 0; p < 8; p++) {
+    S('text', { x: 470, y: 62 + p * 28, 'font-size': 12, fill: 'currentColor', text: 'P' + p }, pool);
+    const row = [];
+    for (let o = 0; o < BS; o++) {
+      let f = '#ffffff', op = 1;
+      if (owner[p] !== undefined) { const pos = owner[p] * BS + o; if (pos < 37) { f = '#7a3fd1'; op = .55; } }
+      else if (p === 0 || p === 4) { f = '#9aa6b2'; op = .5; }   // other requests
+      row.push(S('rect', { class: 'cell', x: 494 + o * (CW + 7), y: 48 + p * 28, width: CW + 4, height: 20, rx: 2, fill: f, 'fill-opacity': op, stroke: '#9aa6b2' }, pool));
+    }
+    pcell.push(row);
+  }
+  // new token K/V crate
+  S('rect', { x: 0, y: 0, width: 46, height: 22, rx: 4, fill: '#d93a1f' }, nw);
+  S('text', { x: 23, y: 16, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: '#ffffff', text: 'K,V₃₇' }, nw);
+  const path = S('path', { class: 'fade', d: '', stroke: '#d93a1f', 'stroke-width': 2.5, fill: 'none', 'stroke-dasharray': '6 4' }, arr);
+  const steps = [
+    { zh: '逻辑视图：请求已有 37 个 token，占逻辑块 L0、L1 满 16 格，L2 只用了 5 格（位置 32–36）。', en: 'Logical view: the request has 37 tokens; logical blocks L0 and L1 are full (16 each) and L2 holds 5 (positions 32–36).' },
+    { zh: '物理视图：KV 池里的块不连续。block_table 记着 L0→P3、L1→P7、L2→P1，灰色块属于别的请求。', en: 'Physical view: the KV pool blocks are not contiguous. block_table says L0→P3, L1→P7, L2→P1; grey blocks belong to other requests.' },
+    { zh: 'decode 产出新 token（位置 37）的 K、V。写入 kernel 先算：block_idx = 37 / 16 = 2，offset = 37 % 16 = 5。', en: 'Decode produces K and V for the new token (position 37). The write kernel computes block_idx = 37 / 16 = 2 and offset = 37 % 16 = 5.' },
+    { zh: '查表：L2 → P1。每个新 token 一个 Block，线程沿 heads × head_dim 向量化写入 P1 的第 5 格。很多框架还把 RoPE、FP8 量化融合进这一步。', en: 'Look up the table: L2 → P1. One block per new token; threads write P1, slot 5 with vector stores across heads × head_dim. Many engines also fuse RoPE and FP8 quantization into this step.' },
+    { zh: '再写到位置 47 时 L2 就满了；位置 48 需要新块：从空闲表分配一个物理块（如 P5）并在 block_table 追加 L3→P5。无需整段搬家，没有碎片。', en: 'By position 47 L2 is full; position 48 needs a new block: take a free physical block (say P5) and append L3→P5 to block_table. No copying, no fragmentation.' }
+  ];
+  const render = i => {
+    $('kvlogT').textContent = L('逻辑块（这个请求看到的）', 'logical blocks (as the request sees them)');
+    pT.textContent = L('物理 KV 池（显存）', 'physical KV pool (GPU memory)');
+    lcell.forEach((c, k) => { const hl = k === 37 && i >= 2; c.setAttribute('fill', hl ? '#ffc400' : (k < 37 ? '#7a3fd1' : '#ffffff')); c.setAttribute('fill-opacity', hl ? 1 : (k < 37 ? .55 : 1)); });
+    trs.forEach((r, b) => r.setAttribute('stroke-width', i >= 3 && b === 2 ? 3 : 1));
+    trs.forEach((r, b) => r.setAttribute('stroke', i >= 3 && b === 2 ? '#d93a1f' : '#1b2026'));
+    tb.classList.toggle('hide', i === 0); tb.classList.add('fade');
+    pool.classList.toggle('hide', i === 0); pool.classList.add('fade');
+    t4.classList.toggle('hide', i !== 4);
+    const target = pcell[1][5];
+    target.setAttribute('fill', i >= 3 ? '#d93a1f' : '#ffffff'); target.setAttribute('fill-opacity', i >= 3 ? .9 : 1);
+    pcell[5].forEach(c => { c.setAttribute('stroke', i === 4 ? '#15803d' : '#9aa6b2'); c.setAttribute('stroke-width', i === 4 ? 2 : 1); });
+    const lx = 64 + 5 * (CW + 1), ly = 52 + 2 * 34;
+    const px = 494 + 5 * (CW + 7), py = 48 + 1 * 28;
+    if (i < 2) { nw.style.transform = `translate(${lx - 16}px,${ly + 34}px)`; nw.classList.add('hide'); }
+    else if (i === 2) { nw.style.transform = `translate(${lx - 16}px,${ly + 30}px)`; nw.classList.remove('hide'); }
+    else { nw.style.transform = `translate(${px - 14}px,${py + 22}px)`; nw.classList.add('hide'); }
+    path.setAttribute('d', `M${lx + 7} ${ly + 20} C ${lx + 60} 240, ${px - 80} 200, ${px + 9} ${py + 20}`);
+    path.classList.toggle('hide', i !== 3);
+    $('kvf1').textContent = i === 2 ? 'block_idx = 37 / 16 = 2 · offset = 37 % 16 = 5' : (i === 3 ? 'k_cache[P1][head][5][:] ← K₃₇,  v_cache[P1][head][5][:] ← V₃₇' : (i === 4 ? L('位置 48 → 新块：L3 → P5（空闲表分配）', 'position 48 → new block: L3 → P5 (from the free list)') : ''));
+    $('kvf2').textContent = i === 1 ? L('非连续存储，靠一张表间接寻址', 'non-contiguous storage, one table of indirection') : (i === 3 ? L('cache_offset = ((P·heads + h)·block_size + offset)·head_dim', 'cache_offset = ((P·heads + h)·block_size + offset)·head_dim') : (i === 0 ? L('KV 每 token 一格，block_size = 16', 'one cell per token, block_size = 16') : ''));
+  };
+  FA.player('#a2', { steps, render, interval: 3200 });
+}
+</script>
+</body>
+</html>

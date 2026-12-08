@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nsight Systems · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .scn{transition:opacity .6s}
+#a1 .hl{transition:opacity .5s}
+#a1 .head{transition:transform 2.2s linear}
+#a1 .hide{opacity:0}
+</style>
+</head>
+<body data-topic="nsight-systems">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">PyTorch Profiler 像给工序贴的计时标签，只盯着“工单”。可厂里慢下来，常常不是因为哪台机器慢，而是<b>谁在等谁</b>：叉车在卸货时车间停着、老板跑去门口等结果、物流公司（NCCL）发货时整个车间干看着。要看清这些，得在全厂装<b>监控录像</b>：办公室、调度台、每条流水线、装卸口、物流月台，<b>同一个时钟</b>，一起回放。</p>
+    <p class="zh">回放时只看一件事：<b>流水线那一行哪里是空的（空泡）</b>，空的时候别的摄像头里在发生什么。卸货口在忙？那是数据拷贝没和生产重叠。调度台上有人一直举着“等待”牌子？那是同步。物流月台在忙而车间空着？那是通信没被计算盖住。</p>
+    <p class="en">PyTorch Profiler is like timing tags on work orders. But a plant often slows down not because one machine is slow, but because <b>someone is waiting for someone else</b>: the workshop stops while the forklift unloads, the boss walks to the door to wait for a result, the whole floor watches while the logistics company (NCCL) ships. To see that you need <b>CCTV over the whole plant</b>: office, dispatch desk, every line, the loading dock and the shipping bay, all on <b>one clock</b>, replayed together.</p>
+    <p class="en">When you replay, look for one thing: <b>where the production-line row is empty (a bubble)</b>, and what the other cameras show at that moment. Dock busy? Copies don't overlap with work. Someone at dispatch holding a “waiting” sign? A sync. Shipping bay busy while the floor is empty? Communication isn't hidden behind compute.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>Nsight Systems</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">全厂监控录像</span><span class="en">Plant-wide CCTV</span></td><td><code>nsys profile</code> → <code>.nsys-rep</code></td><td><span class="zh">系统级时间线，开销远低于 ncu</span><span class="en">System timeline, far cheaper than ncu</span></td></tr>
+      <tr><td><span class="zh">办公室摄像头</span><span class="en">Office camera</span></td><td>OS threads (<code>-t osrt</code>)</td><td><span class="zh">Python、DataLoader、锁、I/O</span><span class="en">Python, DataLoader, locks, I/O</span></td></tr>
+      <tr><td><span class="zh">调度台摄像头</span><span class="en">Dispatch-desk camera</span></td><td>CUDA API row</td><td><span class="zh">cudaLaunchKernel、cudaMemcpy、Synchronize</span><span class="en">cudaLaunchKernel, cudaMemcpy, Synchronize</span></td></tr>
+      <tr><td><span class="zh">流水线摄像头</span><span class="en">Production-line camera</span></td><td>CUDA kernels / streams</td><td><span class="zh">空白 = 空泡，GPU 在等</span><span class="en">Blank = bubble, the GPU is waiting</span></td></tr>
+      <tr><td><span class="zh">装卸口</span><span class="en">Loading dock</span></td><td>GPU Memory (H2D / D2H)</td><td><span class="zh">是否与 kernel 重叠</span><span class="en">Does it overlap with kernels?</span></td></tr>
+      <tr><td><span class="zh">物流月台</span><span class="en">Shipping bay</span></td><td><span class="zh">NCCL kernel（独立 stream）+ NCCL 的 NVTX 区间</span><span class="en">NCCL kernels (own stream) + NCCL's NVTX ranges</span></td><td><span class="zh">通信是否暴露在 Critical Path 上</span><span class="en">Is comm exposed on the critical path?</span></td></tr>
+      <tr><td><span class="zh">墙上的班次牌</span><span class="en">Shift signs on the wall</span></td><td>NVTX ranges</td><td><span class="zh">把 kernel 映射到 Forward/Backward/Data</span><span class="en">Maps kernels to Forward/Backward/Data</span></td></tr>
+      <tr><td><span class="zh">有人举着“等待”牌</span><span class="en">Someone holding a “waiting” sign</span></td><td>cudaStreamSynchronize / cudaDeviceSynchronize</td><td><span class="zh">CPU 在等 GPU，流水线断开</span><span class="en">CPU waits for GPU; pipeline breaks</span></td></tr>
+      <tr><td><span class="zh">各分厂录像对时</span><span class="en">Sync tapes from all branch plants</span></td><td><span class="zh">每个 rank 一份报告，按 NVTX/step 对齐</span><span class="en">One report per rank, aligned by NVTX/step</span></td><td><span class="zh">Collective 由最慢 rank 决定</span><span class="en">Collectives wait for the slowest rank</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：回放全厂录像，找空泡</span><span class="en">Animation: replay the plant CCTV, find the bubbles</span></h2>
+  <p class="zh">一个训练 step，六路摄像头同一时钟。先看优化前（100 ms），再看优化后（约 72 ms）。数字为教学示意。</p>
+  <p class="en">One training step, six cameras on one clock. First before optimization (100 ms), then after (about 72 ms). Illustrative numbers.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 450" role="img" aria-label="Nsight Systems timeline animation">
+      <defs>
+        <pattern id="ns-hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="8" height="8" fill="#d93a1f" opacity=".10"/><line x1="0" y1="0" x2="0" y2="8" stroke="#d93a1f" stroke-width="3" opacity=".35"/></pattern>
+      </defs>
+      <g id="ns-rows"></g>
+      <g id="ns-before" class="scn"></g>
+      <g id="ns-after" class="scn"></g>
+      <g id="ns-hl"></g>
+      <g id="ns-head" class="head"></g>
+      <g id="ns-panel"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>Nsight Systems（nsys）</b>是 NVIDIA 的系统级性能分析工具：把 CPU 线程、CUDA API、kernel、内存拷贝、NCCL、NVTX 放到同一条时间轴上。它是性能分析的<b>第一站</b>——在深入单个 kernel 之前，先回答“时间去哪了”：重叠效率如何？哪些任务被串行化？是否有不必要的同步？launch 开销是否过大？</p>
+  <p class="en"><b>Nsight Systems (nsys)</b> is NVIDIA's system-level profiler. It puts CPU threads, CUDA API calls, kernels, memory copies, NCCL and NVTX ranges on one time axis. It is the <b>first stop</b>: before digging into any kernel, answer “where did the time go?” How good is the overlap? What got serialized? Are there needless syncs? Is launch overhead too high?</p>
+  <h3><span class="zh">常用命令</span><span class="en">Typical command</span></h3>
+  <pre><code># --gpu-metrics-devices: sample SM / DRAM utilization
+# --capture-range=cudaProfilerApi: record only between cudaProfilerStart / cudaProfilerStop
+nsys profile -t cuda,nvtx,osrt,cudnn,cublas \
+    --gpu-metrics-devices all \
+    --cuda-memory-usage true \
+    --capture-range=cudaProfilerApi \
+    --stats true -o train_profile \
+    python train.py
+# text summaries: CUDA API / kernel / memcpy tables
+nsys stats train_profile.nsys-rep</code></pre>
+  <p class="zh">NCCL 的通信 kernel（如 <code>ncclDevKernel_AllReduce_…</code>，旧版本叫 <code>ncclKernel_…</code>）跑在自己的 stream 上，和计算 kernel 一样出现在 GPU 行；NCCL 自带的 NVTX 标注随 <code>-t nvtx</code> 一起采集。</p>
+  <p class="en">NCCL's communication kernels (e.g. <code>ncclDevKernel_AllReduce_…</code>, <code>ncclKernel_…</code> in older versions) run on their own stream and show up on the GPU rows like any kernel; NCCL's built-in NVTX annotations are captured with <code>-t nvtx</code>.</p>
+  <h3><span class="zh">诊断树</span><span class="en">A diagnosis tree</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">GPU 行有明显空泡吗？</span><span class="en">Visible GPU bubbles?</span></th><th><span class="zh">空泡时别的行在做什么</span><span class="en">What other rows show then</span></th><th><span class="zh">方向</span><span class="en">Direction</span></th></tr></thead>
+    <tbody>
+      <tr><td rowspan="4"><span class="zh">是</span><span class="en">Yes</span></td><td><span class="zh">CPU 在做数据 / I/O</span><span class="en">CPU doing data / I/O</span></td><td><span class="zh">数据管线、预取、Pinned Memory</span><span class="en">Data pipeline, prefetch, pinned memory</span></td></tr>
+      <tr><td><span class="zh">CPU 在 Python / launch</span><span class="en">CPU in Python / launches</span></td><td><span class="zh">融合、torch.compile、CUDA Graph</span><span class="en">Fusion, torch.compile, CUDA Graphs</span></td></tr>
+      <tr><td><span class="zh">CUDA API 行是 Synchronize</span><span class="en">CUDA API row shows Synchronize</span></td><td><span class="zh">删掉 .item()、多余 synchronize、D2H</span><span class="en">Remove .item(), extra syncs, D2H</span></td></tr>
+      <tr><td><span class="zh">NCCL 行在忙</span><span class="en">NCCL row busy</span></td><td><span class="zh">慢 rank、拓扑、bucket、通信重叠</span><span class="en">Slow rank, topology, buckets, overlap</span></td></tr>
+      <tr><td rowspan="3"><span class="zh">否（GPU 一直忙）</span><span class="en">No (GPU always busy)</span></td><td><span class="zh">少数大 kernel</span><span class="en">A few big kernels</span></td><td><span class="zh">交给 Nsight Compute 下钻</span><span class="en">Hand to Nsight Compute</span></td></tr>
+      <tr><td><span class="zh">大量小 kernel</span><span class="en">Many tiny kernels</span></td><td><span class="zh">查 launch-bound 与融合</span><span class="en">Check launch-bound, fuse</span></td></tr>
+      <tr><td><span class="zh">Memcpy / 通信占主导</span><span class="en">Memcpy / comm dominate</span></td><td><span class="zh">查带宽、拓扑、Critical Path</span><span class="en">Check bandwidth, topology, critical path</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">关键事实</span><span class="en">Key facts</span></h3>
+  <ul class="zh">
+    <li><b>面试点：</b>判断 CPU-GPU 同步瓶颈——看 CUDA API 行有没有长时间的 <code>cudaStreamSynchronize</code>/<code>cudaDeviceSynchronize</code>。有，说明 CPU 在等 GPU，这是首要优化目标。</li>
+    <li><b>重叠的理想形态：</b>kernel 执行期间，Memory 行同时有传输；串行瓶颈是 kernel 结束后传输才开始（或反之），常见原因是 pageable 内存、默认流、阻塞拷贝。</li>
+    <li><b>NVTX 让时间线可读：</b><code>torch.cuda.nvtx.range_push/pop</code> 或 C++ <code>nvtx3</code> 标出 Data/Forward/Backward，彩色条带一眼看出每阶段的时间；Nsight Compute 也能用 <code>--nvtx-include</code> 按区间过滤。</li>
+    <li><b>真正决定 step 的是 Critical Path：</b>一个被 20 ms kernel 盖住的 5 ms Memcpy，优化它不缩短 step；一个让后续全部等待的 1 ms 同步，可能比 5 ms 的非关键任务更值得改。</li>
+    <li><b>开销：</b>trace 的 API 越多、采样越密，报告越大、扰动越高。长任务用 capture range / 延迟启动只抓几步；可用 <code>--sample=none --cpuctxsw=none</code> 降低开销。</li>
+    <li><b>多卡：</b>每个 rank 单独采集，用相同 step ID 和 NVTX 名称对齐，找最晚到达 All-Reduce 的那个 rank，而不是只看 rank 0。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Interview point:</b> to spot a CPU–GPU sync bottleneck, look for long <code>cudaStreamSynchronize</code>/<code>cudaDeviceSynchronize</code> on the CUDA API row. If present, the CPU is waiting for the GPU, and that is the first thing to fix.</li>
+    <li><b>Ideal overlap:</b> the Memory row shows transfers while kernels run. Serial pattern: transfers start only after kernels end (or vice versa), usually due to pageable memory, the default stream or blocking copies.</li>
+    <li><b>NVTX makes the timeline readable:</b> <code>torch.cuda.nvtx.range_push/pop</code> or C++ <code>nvtx3</code> mark Data/Forward/Backward as coloured bands; Nsight Compute can filter by them with <code>--nvtx-include</code>.</li>
+    <li><b>The critical path decides the step:</b> a 5 ms memcpy hidden under a 20 ms kernel doesn't shorten the step when optimized; a 1 ms sync that blocks everything after it may matter more than 5 ms of off-path work.</li>
+    <li><b>Overhead:</b> more traced APIs and denser sampling mean bigger reports and more distortion. For long jobs use a capture range or delayed start to grab a few steps; <code>--sample=none --cpuctxsw=none</code> lowers the cost.</li>
+    <li><b>Multi-GPU:</b> profile every rank, align them by step ID and NVTX names, and find the rank that reaches All-Reduce last, not just rank 0.</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：读 nsys stats 并算暴露的通信</span><span class="en">Example: read nsys stats and compute exposed comm</span></h2>
+  <pre><code>$ nsys stats --report cuda_api_sum before.nsys-rep   # simplified, illustrative: 100 steps of the "before" run
+ Time(%)  Total Time  Num Calls  Avg       Name
+   86.9   2.800 s        100     28.0 ms   cudaStreamSynchronize
+   12.4   0.400 s        100      4.0 ms   cudaMemcpy            (pageable H2D)
+    0.7   0.022 s      2,800      8.0 us   cudaLaunchKernel</code></pre>
+  <p class="zh"><b>先算账（示意数字，与动画“优化前”一致）：</b>录了 100 个 step，墙钟 100 × 100 ms = 10 s。同步 100 次 × 28 ms = <b>2.8 s</b>，占墙钟 28%；阻塞拷贝 100 × 4 ms = 0.4 s；而 2,800 次 launch（每 step 28 次）× 8 µs 只有约 22 ms。所以先去掉同步（找出谁调了 <code>.item()</code>/<code>.cpu()</code>），再把拷贝改成 pinned + non_blocking；CUDA Graph 在这里排不上号。注意 Time(%) 是占全部 API 时间的比例，不是占墙钟的比例。</p>
+  <p class="en"><b>Do the sums first (illustrative numbers matching the “before” animation):</b> 100 steps were captured, 100 × 100 ms = 10 s of wall time. Syncs: 100 × 28 ms = <b>2.8 s</b>, 28% of wall time; blocking copies: 100 × 4 ms = 0.4 s; while 2,800 launches (28 per step) × 8 µs are only about 22 ms. So remove the sync first (find who calls <code>.item()</code>/<code>.cpu()</code>), then make the copy pinned + non_blocking; CUDA Graphs are not the priority here. Note that Time(%) is a share of total API time, not of wall time.</p>
+  <p class="zh"><b>暴露通信：</b>在动画的“优化前”里，All-Reduce 75–90 ms 期间 kernel 行全空，暴露通信 = 15 / 100 = <b>15%</b>。把梯度分桶、在反向时就开始发（DDP bucket / overlap），只剩最后一个桶露在外面。在“优化后”里，前两个桶被反向盖住，只有最后一个桶的 63–68 ms 暴露：5 / 72 ≈ <b>7%</b>。</p>
+  <p class="en"><b>Exposed comm:</b> in the “before” animation the kernel row is empty during All-Reduce (75–90 ms), so exposed comm = 15 / 100 = <b>15%</b>. Bucket the gradients and start sending during backward (DDP buckets / overlap) so only the last bucket stays exposed. In the “after” run the first two buckets hide under backward and only the last one is exposed, 63–68 ms: 5 / 72 ≈ <b>7%</b>.</p>
+  <div class="formula">exposed_comm = Σ (NCCL time with no compute kernel running) / step time</div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>一上来就对整个训练跑 <code>ncu --set full</code>。</b>先用 nsys 找到 Critical Path 上的少数 kernel，再交给 Nsight Compute。</li>
+    <li><b>录整个几小时的任务。</b>报告巨大、打不开、扰动大。用 capture range 只录稳态的几个 step。</li>
+    <li><b>只看 GPU 行“忙不忙”。</b>GPU 一直忙也可能低效（冗余计算、带宽受限），那时要下钻 kernel。</li>
+    <li><b>忘了 NVTX。</b>没有名牌，成千上万的 kernel 名字对不回业务阶段。</li>
+    <li><b>多卡只开 rank 0 的录像。</b>慢的往往是别的 rank（数据、拓扑、降频、日志）。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Running <code>ncu --set full</code> on the whole training job first.</b> Use nsys to find the few kernels on the critical path, then hand them to Nsight Compute.</li>
+    <li><b>Recording a multi-hour job.</b> Huge reports, slow to open, heavy distortion. Use a capture range for a few steady-state steps.</li>
+    <li><b>Only asking “is the GPU row busy?”.</b> A busy GPU can still be inefficient (redundant work, bandwidth-bound); then drill into kernels.</li>
+    <li><b>No NVTX.</b> Without signs, thousands of kernel names can't be mapped back to phases.</li>
+    <li><b>Only opening rank 0's tape.</b> The slow one is often another rank (data, topology, throttling, logging).</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：如何判断训练任务存在 CPU-GPU 同步瓶颈？</span><span class="en">Interview: how do you tell a job has a CPU–GPU sync bottleneck?</span></summary><div>
+    <p class="zh">在 Nsight Systems 的 CUDA API 行找长时间的 cudaStreamSynchronize / cudaDeviceSynchronize，并看其后 GPU 行是否出现空泡。再沿 CPU 调用栈或 NVTX 找到触发点（<code>.item()</code>、<code>print(tensor)</code>、<code>.cpu()</code>、pageable 拷贝），删掉或降低频率后复测。</p>
+    <p class="en">Look on the CUDA API row for long cudaStreamSynchronize / cudaDeviceSynchronize calls and check whether the GPU row has a bubble right after. Use the CPU stack or NVTX to find the trigger (<code>.item()</code>, <code>print(tensor)</code>, <code>.cpu()</code>, pageable copies), remove it or call it less often, then re-measure.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：为什么先 Nsight Systems，后 Nsight Compute？</span><span class="en">Interview: why Nsight Systems first, then Nsight Compute?</span></summary><div>
+    <p class="zh">Systems 以低得多的代价给出 CPU、API、Memcpy、Kernel、NCCL、NVTX 的全局时间关系，先确认问题是否真的在某个 kernel。Compute 要采集并重放 kernel，开销大，只适合已经锁定的少数 kernel。反过来容易在非瓶颈 kernel 上浪费时间。</p>
+    <p class="en">Systems gives the global timing of CPU, API, memcpy, kernels, NCCL and NVTX at far lower cost, so you first confirm the problem is really in a kernel. Compute collects counters by replaying kernels, which is expensive and suited only to a few chosen kernels. Doing it the other way round wastes time on kernels that aren't the bottleneck.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">Nsight Systems 是全厂监控录像：同一个时钟回放所有摄像头，先找流水线上的空泡，再看那一刻谁在忙、谁在等。</p>
+  <p class="en">Nsight Systems is plant-wide CCTV: replay every camera on one clock, find the bubbles on the production line, then see who was busy and who was waiting at that moment.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="pytorch-profiler,nsight-compute,streams-async,comm-overlap,cuda-graph,dataloader"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://docs.nvidia.com/nsight-systems/UserGuide/index.html">Nsight Systems User Guide</a> — NVIDIA</li><li><a href="https://nvidia.github.io/NVTX/">NVTX (NVIDIA Tools Extension) documentation</a> — NVIDIA</li><li><a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/">CUDA C++ Best Practices Guide</a> — NVIDIA</li><li><a href="https://arxiv.org/abs/2006.15704">PyTorch Distributed: Experiences on Accelerating Data Parallel Training</a> — Li et al., 2020</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const X0 = 180, X1 = 880, T = 100, sx = ms => X0 + (X1 - X0) * ms / T;
+  const rowsG = document.getElementById('ns-rows'), bef = document.getElementById('ns-before'), aft = document.getElementById('ns-after');
+  const hl = document.getElementById('ns-hl'), head = document.getElementById('ns-head'), panel = document.getElementById('ns-panel');
+  const R = { nvtx: 18, cpu: 56, api: 94, ker: 132, mem: 170, nccl: 208 }, BH = 24;
+  const names = [['nvtx', 'NVTX'], ['cpu', 'OS thread (CPU)'], ['api', 'CUDA API'], ['ker', 'CUDA kernels'], ['mem', 'Memcpy H2D'], ['nccl', 'NCCL']];
+  // camera icon
+  const cam = (x, y) => { S('rect', { x, y, width: 22, height: 14, rx: 3, fill: '#22313f' }, rowsG); S('path', { d: `M${x + 22} ${y + 4} l8 -4 v14 l-8 -4z`, fill: '#22313f' }, rowsG); S('circle', { cx: x + 6, cy: y + 5, r: 2.2, fill: '#d93a1f' }, rowsG); };
+  names.forEach(([k, n]) => {
+    cam(8, R[k] + 5);
+    S('text', { x: 46, y: R[k] + 17, 'font-size': 12.5, 'font-weight': 700, fill: 'currentColor', text: n }, rowsG);
+    S('line', { x1: X0, x2: X1, y1: R[k] + BH / 2, y2: R[k] + BH / 2, stroke: '#9aa6b2', 'stroke-dasharray': '2 4' }, rowsG);
+  });
+  const AY = 244;
+  S('line', { x1: X0, x2: X1, y1: AY, y2: AY, stroke: 'currentColor' }, rowsG);
+  for (let t = 0; t <= T; t += 10) { S('line', { x1: sx(t), x2: sx(t), y1: AY, y2: AY + 5, stroke: 'currentColor' }, rowsG); S('text', { x: sx(t), y: AY + 18, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: t }, rowsG); }
+  S('text', { x: X0 - 8, y: AY + 18, 'text-anchor': 'end', 'font-size': 12, fill: 'currentColor', text: 'ms' }, rowsG);
+  const bar = (g, row, a, b, c, label, h) => { const y = R[row] + (BH - (h || BH)) / 2; S('rect', { x: sx(a), y, width: Math.max(1.5, sx(b) - sx(a) - 1), height: h || BH, rx: 3, fill: c, opacity: .9 }, g); if (label && sx(b) - sx(a) > label.length * 6.8 + 6) S('text', { x: sx(a) + 4, y: R[row] + 16, 'font-size': 12, fill: '#ffffff', text: label }, g); };
+  const BLUE = '#1d5fd6', PUR = '#7a3fd1', GRN = '#15803d', GRY = '#9aa6b2', RED = '#d93a1f', TEAL = '#0f8a8a', STEEL = '#5b6570';
+  // ---- before ----
+  [['Data', 0, 12, GRY], ['Forward', 12, 40, BLUE], ['Backward', 40, 75, PUR], ['AllReduce', 75, 90, TEAL], ['Opt', 90, 100, GRN]].forEach(([n, a, b, c]) => bar(bef, 'nvtx', a, b, c, n, 20));
+  bar(bef, 'cpu', 0, 10, GRY, 'DataLoader'); bar(bef, 'cpu', 12, 36, BLUE, 'python launch'); bar(bef, 'cpu', 40, 62, PUR, 'launch bwd');
+  for (let k = 0; k < 6; k++) bar(bef, 'cpu', 90 + k * 1.6, 91 + k * 1.6, GRN);
+  bar(bef, 'api', 10, 14, STEEL, 'Memcpy');
+  for (let t = 14; t < 36; t += 2) bar(bef, 'api', t, t + .5, BLUE, '', 14);
+  for (let t = 41; t < 62; t += 2) bar(bef, 'api', t, t + .5, PUR, '', 14);
+  bar(bef, 'api', 62, 90, RED, 'cudaStreamSynchronize');
+  [[14, 20], [20, 23], [23, 31], [31, 34], [34, 40]].forEach(([a, b]) => bar(bef, 'ker', a, b, BLUE));
+  [[40, 49], [49, 53], [53, 62], [62, 66], [66, 75]].forEach(([a, b]) => bar(bef, 'ker', a, b, PUR));
+  for (let k = 0; k < 6; k++) bar(bef, 'ker', 91 + k * 1.6, 91.5 + k * 1.6, GRN);
+  bar(bef, 'mem', 10, 14, STEEL, 'H2D');
+  bar(bef, 'nccl', 75, 90, TEAL, 'all_reduce');
+  // ---- after ----
+  [['Fwd', 2, 28, BLUE], ['Backward', 28, 63, PUR], ['Opt', 63, 72, GRN]].forEach(([n, a, b, c]) => bar(aft, 'nvtx', a, b, c, n, 20));
+  bar(aft, 'cpu', 0, 2, GRY); bar(aft, 'cpu', 2, 22, BLUE, 'launch fwd'); bar(aft, 'cpu', 28, 50, PUR, 'launch bwd'); bar(aft, 'cpu', 63, 64.5, GRN);
+  for (let t = 2; t < 22; t += 2) bar(aft, 'api', t, t + .5, BLUE, '', 14);
+  for (let t = 28; t < 50; t += 2) bar(aft, 'api', t, t + .5, PUR, '', 14);
+  bar(aft, 'api', 20, 21, STEEL, '', 14);
+  [[2, 8], [8, 11], [11, 19], [19, 22], [22, 28]].forEach(([a, b]) => bar(aft, 'ker', a, b, BLUE));
+  [[28, 37], [37, 41], [41, 50], [50, 54], [54, 63]].forEach(([a, b]) => bar(aft, 'ker', a, b, PUR));
+  bar(aft, 'ker', 68, 71, GRN, 'fused');
+  bar(aft, 'mem', 20, 24, STEEL, 'H2D next');
+  [[40, 46], [50, 56], [60, 68]].forEach(([a, b], k) => bar(aft, 'nccl', a, b, TEAL, 'b' + (k + 1)));
+  const endMark = S('g', {}, aft);
+  S('line', { x1: sx(72), x2: sx(72), y1: 10, y2: AY, stroke: GRN, 'stroke-width': 2, 'stroke-dasharray': '5 4' }, endMark);
+  S('text', { x: sx(72) + 6, y: AY - 6, 'font-size': 13, 'font-weight': 700, fill: GRN, text: '≈72 ms' }, endMark);
+  // ---- highlights (before) ----
+  const box = (a, b, r1, r2) => S('rect', { class: 'hl hide', x: sx(a) - 2, y: R[r1] - 4, width: sx(b) - sx(a) + 4, height: R[r2] - R[r1] + BH + 8, rx: 5, fill: 'url(#ns-hatch)', stroke: RED, 'stroke-width': 1.8 }, hl);
+  const H = [box(0, 14, 'cpu', 'mem'), box(62, 90, 'api', 'api'), box(75, 90, 'ker', 'nccl'), box(90, 100, 'ker', 'ker')];
+  const bub = S('text', { class: 'hl hide', 'font-size': 13, 'font-weight': 700, fill: RED }, hl);
+  // playhead
+  S('line', { x1: X0, x2: X0, y1: 10, y2: AY, stroke: '#ffc400', 'stroke-width': 3 }, head);
+  S('path', { d: `M${X0 - 7} 4 h14 l-7 9z`, fill: '#ffc400', stroke: '#1b2026', 'stroke-width': 1 }, head);
+  // panel
+  S('rect', { x: 12, y: 274, width: 876, height: 166, rx: 10, fill: '#22313f', opacity: .07 }, panel);
+  const pT = S('text', { x: 26, y: 298, 'font-size': 14, 'font-weight': 700, fill: '#c2410c' }, panel);
+  const pL = [0, 1, 2, 3, 4].map(k => S('text', { x: 26, y: 324 + k * 22, 'font-size': 13, fill: 'currentColor', style: 'white-space:pre' }, panel));
+  const P = [
+    { t: { zh: '装摄像头：nsys profile', en: 'Install the cameras: nsys profile' }, m: [1, 2], l: { zh: ['六路摄像头 = 六行时间线，全部用同一个时钟。', 'nsys profile -t cuda,nvtx,osrt --capture-range=cudaProfilerApi \\', '     -o train python train.py', '只录稳态的几个 step，报告小、扰动小。'], en: ['Six cameras = six timeline rows, all on one clock.', 'nsys profile -t cuda,nvtx,osrt --capture-range=cudaProfilerApi \\', '     -o train python train.py', 'Record only a few steady-state steps: small report, little distortion.'] } },
+    { t: { zh: '回放优化前的一个 step（100 ms）', en: 'Replay one step before optimization (100 ms)' }, m: [], l: { zh: ['NVTX 名牌：Data 12 · Forward 28 · Backward 35 · AllReduce 15 · Opt 10 ms', '先别看 kernel 名字，先看 “CUDA kernels” 这一行哪里是空的。'], en: ['NVTX signs: Data 12 · Forward 28 · Backward 35 · AllReduce 15 · Opt 10 ms', 'Ignore kernel names for now; look where the “CUDA kernels” row is empty.'] } },
+    { t: { zh: '空泡 1：卸货时车间停工（0–14 ms）', en: 'Bubble 1: floor stops while unloading (0–14 ms)' }, m: [], l: { zh: ['CPU 在 DataLoader，随后同步的 cudaMemcpy（pageable）把数据搬上 GPU。', '搬运和计算串行 → pin_memory + non_blocking + 预取下一批。'], en: ['The CPU runs the DataLoader, then a blocking cudaMemcpy (pageable) uploads the batch.', 'Copy and compute are serial → pin_memory + non_blocking + prefetch the next batch.'] } },
+    { t: { zh: '空泡 2：调度台举着“等待”牌（62–90 ms）', en: 'Bubble 2: dispatch holds a “waiting” sign (62–90 ms)' }, m: [], l: { zh: ['CUDA API 行一条 28 ms 的 cudaStreamSynchronize：CPU 在等 GPU。', '面试点：长同步 = 首要优化目标。找出 .item() / .cpu() / print(tensor)。'], en: ['A 28 ms cudaStreamSynchronize on the CUDA API row: the CPU waits for the GPU.', 'Interview point: a long sync is target #1. Find the .item() / .cpu() / print(tensor).'] } },
+    { t: { zh: '空泡 3：物流发货时车间干看着（75–90 ms）', en: 'Bubble 3: the floor watches while logistics ships (75–90 ms)' }, m: [], l: { zh: ['反向全部做完才开始 all_reduce，期间 kernel 行全空。', '暴露通信 = 15 / 100 = 15% → 梯度分桶，反向时边算边发。'], en: ['all_reduce starts only after the whole backward; the kernel row is empty meanwhile.', 'Exposed comm = 15 / 100 = 15% → bucket gradients and send during backward.'] } },
+    { t: { zh: '空泡 4：一张张小纸条（90–100 ms）', en: 'Bubble 4: one tiny note at a time (90–100 ms)' }, m: [], l: { zh: ['优化器 6 个 0.5 ms 的小 kernel，中间是 launch 间隙 → launch-bound。', '改用 fused / foreach 优化器，或 CUDA Graph。'], en: ['Six 0.5 ms optimizer kernels separated by launch gaps → launch-bound.', 'Use a fused / foreach optimizer, or CUDA Graphs.'] } },
+    { t: { zh: '优化后：同一时钟，step ≈ 72 ms（示意）', en: 'After: same clock, step ≈ 72 ms (illustrative)' }, m: [], l: { zh: ['H2D 在 copy stream 上与前向重叠；没有长同步。', 'all_reduce 分 3 个桶，前两个被反向完全盖住，只露出最后一段。', '优化器融合成 1 个 kernel。kernel 行几乎没有空白。'], en: ['H2D runs on a copy stream, overlapped with forward; no long sync.', 'all_reduce in 3 buckets: two hide under backward, only the last tail is exposed.', 'The optimizer is one fused kernel. The kernel row has almost no gaps.'] } },
+    { t: { zh: 'nsys stats：用数字确认（示意，100 个 step）', en: 'nsys stats: confirm with numbers (illustrative, 100 steps)' }, m: [1, 2, 3], l: { zh: ['先看哪个 API 吃掉最多 CPU 时间：', 'cudaStreamSynchronize    100 calls   avg 28.0 ms   2.80 s  ← 先改它', 'cudaMemcpy (pageable)    100 calls   avg  4.0 ms   0.40 s', 'cudaLaunchKernel       2,800 calls   avg  8.0 us   0.02 s'], en: ['First check which API eats the most CPU time:', 'cudaStreamSynchronize    100 calls   avg 28.0 ms   2.80 s  ← fix this first', 'cudaMemcpy (pageable)    100 calls   avg  4.0 ms   0.40 s', 'cudaLaunchKernel       2,800 calls   avg  8.0 us   0.02 s'] } }
+  ];
+  const steps = [
+    { zh: '在全厂装上监控：NVTX 名牌、CPU 线程、CUDA API、kernel、内存拷贝、NCCL 六路摄像头，同一个时钟。', en: 'Install plant CCTV: NVTX signs, CPU thread, CUDA API, kernels, memcpy and NCCL, six cameras on one clock.' },
+    { zh: '回放优化前的一个 step：播放头扫过 100 ms，所有行同时出现。先找 kernel 行的空白。', en: 'Replay one step before optimization: the playhead sweeps 100 ms and every row fills in. Look for blanks in the kernel row.' },
+    { zh: '空泡 1：开头 14 ms 车间没活——CPU 在读数据，接着阻塞式 H2D 拷贝，拷贝和计算串行。', en: 'Bubble 1: no work for the first 14 ms. The CPU loads data, then a blocking H2D copy; copy and compute run in series.' },
+    { zh: '空泡 2：CUDA API 行一条长长的 cudaStreamSynchronize——老板在门口等结果，流水线断了。', en: 'Bubble 2: a long cudaStreamSynchronize on the CUDA API row. The boss waits at the door and the pipeline breaks.' },
+    { zh: '空泡 3：反向做完才发货，NCCL all_reduce 期间 kernel 行全空，通信 15 ms 全部暴露。', en: 'Bubble 3: shipping starts only after backward; during NCCL all_reduce the kernel row is empty, so all 15 ms are exposed.' },
+    { zh: '空泡 4：优化器一张张小纸条，小 kernel 之间全是 launch 间隙。', en: 'Bubble 4: the optimizer sends tiny notes one by one; the small kernels are separated by launch gaps.' },
+    { zh: '优化后再录一次：拷贝与前向重叠、通信分桶藏进反向、优化器融合，step 从 100 ms 缩到约 72 ms。', en: 'Record again after fixes: copies overlap forward, bucketed comm hides in backward, the optimizer is fused. 100 ms → about 72 ms.' },
+    { zh: '最后用 nsys stats 的数字确认：100 次同步共 2.8 s，launch 总共才约 22 ms，优先级一目了然。', en: 'Finally confirm with nsys stats: 100 syncs cost 2.8 s while all launches total about 22 ms, so the priority is clear.' }
+  ];
+  const render = i => {
+    const L = FA.lang();
+    bef.classList.toggle('hide', !(i >= 1 && i <= 5) && i !== 7);
+    aft.classList.toggle('hide', i !== 6);
+    H.forEach((h, k) => h.classList.toggle('hide', i !== k + 2));
+    const bt = { 2: [sx(1), R.ker + 17, 'bubble 14 ms'], 4: [sx(76), R.ker + 17, 'bubble'], 5: [sx(86), R.mem + 16, 'gaps'] }[i];
+    bub.classList.toggle('hide', !bt);
+    if (bt) { bub.setAttribute('x', bt[0]); bub.setAttribute('y', bt[1]); bub.textContent = bt[2]; }
+    const hx = i === 0 ? 0 : (i === 6 ? sx(72) - X0 : X1 - X0);
+    head.style.transition = i === 1 ? 'transform 2.2s linear' : 'transform .4s';
+    if (i === 1) { head.style.transform = 'translateX(0px)'; void head.getBoundingClientRect(); }
+    head.style.transform = `translateX(${hx}px)`;
+    const p = P[i];
+    pT.textContent = p.t[L];
+    pL.forEach((t, k) => { t.textContent = p.l[L][k] || ''; t.style.fontFamily = p.m.includes(k) ? 'ui-monospace,Menlo,monospace' : ''; });
+  };
+  FA.player('#a1', { steps, render, interval: 3400 });
+}
+</script>
+</body>
+</html>

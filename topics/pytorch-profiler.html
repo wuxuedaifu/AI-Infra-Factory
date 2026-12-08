@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PyTorch Profiler · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .bar{transition:opacity .5s}
+#a1 .hl{transition:opacity .5s}
+#a1 .flow{transition:opacity .5s}
+#a1 .chip{transition:fill .4s}
+#a1 .hide{opacity:0}
+#a1 .dim{opacity:.25}
+</style>
+</head>
+<body data-topic="pytorch-profiler">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">厂长抱怨“工厂太慢”。质检科没有去骂工人，而是给每道工序<b>贴上计时标签</b>：老板（CPU）什么时候写的工单、工单什么时候被车间（GPU）拿起、做了多久、做完到下一张工单来之前<b>空了多久</b>。标签贴在两条并排的时间线上：上面一条是老板的办公桌，下面一条是车间流水线。</p>
+    <p class="zh">把两条线对齐一看，真相就出来了：车间每天开工前有一大段<b>空等</b>——老板在亲自拆包裹、整理原料（DataLoader + 预处理）；中途老板还跑到车间门口<b>站着等结果</b>（<code>.item()</code> 同步），等他回到办公桌再写下一张单，车间又空了；最后改图纸时老板一次只写一张小纸条，车间做 0.4 毫秒就停下来等下一张。</p>
+    <p class="zh">计时标签本身也有代价：每贴一张都要花工夫。所以质检科只在几个“抽检班次”贴标签（schedule），结论最后还要用<b>不贴标签的正常生产</b>复核。</p>
+    <p class="en">The plant manager complains that “the factory is slow”. Quality control doesn't shout at the workers. Instead it puts a <b>timing tag on every step</b>: when the boss (CPU) wrote an order, when the workshop (GPU) picked it up, how long it took, and how long the workshop <b>sat idle</b> before the next order arrived. The tags go on two side-by-side timelines: the boss's desk on top, the production line below.</p>
+    <p class="en">Line the two up and the truth jumps out. Before every shift the workshop <b>waits</b> while the boss unpacks raw material himself (DataLoader + preprocessing). Midway the boss walks to the workshop door and <b>stands there waiting for a result</b> (a <code>.item()</code> sync); by the time he is back at his desk writing the next order, the workshop is empty again. At the end he writes tiny notes one by one, and the workshop finishes each in 0.4 ms and waits.</p>
+    <p class="en">Tagging has a cost too. So QC only tags a few sample shifts (the schedule), and every conclusion is re-checked on <b>normal, untagged production</b>.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>PyTorch Profiler</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">给工序贴计时标签</span><span class="en">Timing tag on each step</span></td><td><code>torch.profiler.profile</code></td><td><span class="zh">记录 CPU 算子和 GPU kernel 的起止时间</span><span class="en">Records start/end of CPU ops and GPU kernels</span></td></tr>
+      <tr><td><span class="zh">老板办公桌那条线</span><span class="en">The boss's desk line</span></td><td><span class="zh">CPU 线程：Python → ATen → cudaLaunchKernel</span><span class="en">CPU thread: Python → ATen → cudaLaunchKernel</span></td><td><span class="zh">launch 通常几微秒，kernel 可能几毫秒</span><span class="en">A launch takes µs; the kernel may take ms</span></td></tr>
+      <tr><td><span class="zh">车间流水线那条线</span><span class="en">The production line</span></td><td>CUDA stream <span class="zh">上的 kernel / Memcpy</span><span class="en">kernels / Memcpy</span></td><td><span class="zh">两线之间的箭头 = Flow（谁下的单）</span><span class="en">Arrows between lines = flow events (who ordered it)</span></td></tr>
+      <tr><td><span class="zh">车间空着等单</span><span class="en">Workshop idle, waiting</span></td><td>GPU idle gap</td><td><span class="zh">IdleRatio = 1 − GPU busy / step</span><span class="en">IdleRatio = 1 − GPU busy / step</span></td></tr>
+      <tr><td><span class="zh">老板站在门口等结果</span><span class="en">Boss standing at the door</span></td><td><code>.item()</code> / <code>.cpu()</code> → cudaStreamSynchronize</td><td><span class="zh">切断流水线，CPU 不能提前下单</span><span class="en">Breaks the pipeline; CPU can't run ahead</span></td></tr>
+      <tr><td><span class="zh">工序名牌（试做 / 找茬 / 改图纸）</span><span class="en">Phase signs (try / find faults / fix blueprints)</span></td><td><code>record_function</code> / NVTX</td><td><span class="zh">把成千上万个 kernel 归到业务阶段</span><span class="en">Groups thousands of kernels into named phases</span></td></tr>
+      <tr><td><span class="zh">只在抽检班次贴标签</span><span class="en">Tag only sample shifts</span></td><td><code>schedule(wait, warmup, active)</code></td><td><span class="zh">控制开销与 trace 大小</span><span class="en">Limits overhead and trace size</span></td></tr>
+      <tr><td><span class="zh">工序汇总表</span><span class="en">Per-step summary sheet</span></td><td><code>key_averages().table()</code></td><td><span class="zh">Self vs Total、Count、Shape</span><span class="en">Self vs Total, Count, shapes</span></td></tr>
+      <tr><td><span class="zh">录像带（可回放）</span><span class="en">The tape you can replay</span></td><td>Chrome trace JSON → Perfetto</td><td><span class="zh">看先后关系与重叠</span><span class="en">Shows ordering and overlap</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：读一条 trace 时间线</span><span class="en">Animation: reading one trace</span></h2>
+  <p class="zh">一个训练 step（120 ms，数字为教学示意）。上面是 CPU（老板）下单，下面是 GPU（车间）干活。找出车间在哪里空等。</p>
+  <p class="en">One training step (120 ms, illustrative numbers). Top: the CPU (boss) issuing work. Bottom: the GPU (workshop) doing it. Find where the workshop sits idle.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 440" role="img" aria-label="PyTorch profiler trace animation">
+      <defs>
+        <marker id="pp-ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1d5fd6"/></marker>
+        <pattern id="pp-hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="8" height="8" fill="#d93a1f" opacity=".10"/><line x1="0" y1="0" x2="0" y2="8" stroke="#d93a1f" stroke-width="3" opacity=".35"/></pattern>
+      </defs>
+      <g id="pp-sched"></g>
+      <g id="pp-rows"></g>
+      <g id="pp-hl"></g>
+      <g id="pp-bars"></g>
+      <g id="pp-flows"></g>
+      <g id="pp-panel"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>PyTorch Profiler</b>（<code>torch.profiler</code>）基于 Kineto/CUPTI，同时记录 CPU 侧的 Python/ATen 算子和 GPU 侧的 kernel、Memcpy，并用 Flow 把“谁 launch 了谁”连起来。它最擅长把<b>框架语义</b>（Module、ATen 算子、shape）和<b>设备活动</b>对应起来。可以这样记：Profiler 是显微镜，不是测速表——测速回答“慢了多少”，Profiler 回答“时间花在哪”，Trace 回答“为什么不能重叠”。</p>
+  <p class="en"><b>PyTorch Profiler</b> (<code>torch.profiler</code>), built on Kineto/CUPTI, records CPU-side Python/ATen ops and GPU-side kernels and copies, and links them with flow events (“who launched what”). Its strength is mapping <b>framework meaning</b> (modules, ATen ops, shapes) to <b>device activity</b>. A handy way to remember it: a profiler is a microscope, not a speedometer. A benchmark says “how slow”, a profile says “where the time goes”, a trace says “why things don't overlap”.</p>
+  <h3><span class="zh">一行代码穿过的层</span><span class="en">The layers one line of code crosses</span></h3>
+  <div class="formula">Python → Module/Autograd → Dispatcher → ATen op → cuBLAS / generated kernel → CUDA Runtime launch → GPU stream</div>
+  <p class="zh">分析时逐层问：Python 是否来不及提交？是否碎成大量小 ATen 算子？是否触发隐式同步？GPU kernel 是计算受限、带宽受限还是 launch 受限？H2D、NCCL 与计算是否重叠？</p>
+  <p class="en">Ask layer by layer: can Python submit fast enough? Did it shatter into many tiny ATen ops? Is there a hidden sync? Is each kernel compute-, bandwidth- or launch-bound? Do H2D copies and NCCL overlap with compute?</p>
+  <h3><span class="zh">读懂汇总表的四列</span><span class="en">The four columns of the summary table</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">列</span><span class="en">Column</span></th><th><span class="zh">含义</span><span class="en">Meaning</span></th><th><span class="zh">什么时候看</span><span class="en">Use it to</span></th></tr></thead>
+    <tbody>
+      <tr><td>CPU total</td><td><span class="zh">事件 + 全部子事件的 CPU 时间</span><span class="en">CPU time of the event plus all children</span></td><td><span class="zh">看一个模块整体成本</span><span class="en">Cost of a whole module</span></td></tr>
+      <tr><td>Self CPU</td><td><span class="zh">扣掉子事件后自己的 CPU 时间</span><span class="en">Its own CPU time, children removed</span></td><td><span class="zh">CPU-bound 时找叶子热点</span><span class="en">Find leaf hotspots when CPU-bound</span></td></tr>
+      <tr><td>Device total</td><td><span class="zh">事件及子事件关联的 GPU 时间</span><span class="en">GPU time linked to it and its children</span></td><td><span class="zh">某层前向在 GPU 上多贵</span><span class="en">GPU cost of a layer</span></td></tr>
+      <tr><td>Self Device</td><td><span class="zh">归属于自身的 GPU 时间</span><span class="en">GPU time owned by the op itself</span></td><td><span class="zh">GPU-bound 时排序找 kernel 热点</span><span class="en">Sort by it to find kernel hotspots</span></td></tr>
+      <tr><td># of Calls</td><td><span class="zh">调用次数</span><span class="en">Call count</span></td><td><span class="zh">5 µs × 10,000 次也很贵：碎片化信号</span><span class="en">5 µs × 10,000 calls is expensive: fragmentation</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">关键事实</span><span class="en">Key facts</span></h3>
+  <ul class="zh">
+    <li><b>CPU 时间 ≠ GPU 时间。</b>launch 是异步的，CPU 花几十微秒提交一个跑几毫秒的 kernel。在 GPU 上运行时 activities 一定要同时包含 CPU 和 CUDA。</li>
+    <li><b>表里的时间不能直接相加。</b>父子包含、多 stream 重叠、CPU/GPU 并行都会让“列求和”大于 step 时间。要回到时间线对区间取并集，找 Critical Path。</li>
+    <li><b>Profiler 有观测者效应：</b>T<sub>profile</sub> = T + O<sub>p</sub>。<code>record_shapes</code>、<code>with_stack</code>、<code>profile_memory</code> 都增加开销，shape 记录还可能延长张量生命周期。先轻配置找窗口，再对 2~5 个 step 开重配置。</li>
+    <li><b>schedule 下每个 iteration 都要调用 <code>prof.step()</code></b>，循环长度要覆盖 skip_first + wait + warmup + active，否则 trace 是空的。</li>
+    <li><b>显存：</b>allocated 是活跃张量；reserved 是 caching allocator 持有的段（含可复用空闲块）。二者之差不等于泄漏；<code>nvidia-smi</code> 还包含 CUDA context、NCCL 缓冲区、其他库自己申请的显存和其他进程。</li>
+  </ul>
+  <ul class="en">
+    <li><b>CPU time ≠ GPU time.</b> Launches are async: the CPU spends tens of µs submitting a kernel that runs for ms. On a GPU, always include both CPU and CUDA activities.</li>
+    <li><b>Table times don't add up to step time.</b> Parent/child nesting, overlapping streams and CPU/GPU parallelism make column sums exceed the step. Go back to the timeline, take the union of intervals and find the critical path.</li>
+    <li><b>Observer effect:</b> T<sub>profile</sub> = T + O<sub>p</sub>. <code>record_shapes</code>, <code>with_stack</code> and <code>profile_memory</code> all add overhead; shape recording can even extend tensor lifetimes. Find the window with a light config, then turn on the heavy options for 2–5 steps.</li>
+    <li><b>With a schedule, call <code>prof.step()</code> every iteration</b>, and run enough iterations to cover skip_first + wait + warmup + active, or the trace comes out empty.</li>
+    <li><b>Memory:</b> allocated = live tensors; reserved = segments held by the caching allocator (including reusable free blocks). The gap is not a leak; <code>nvidia-smi</code> also counts the CUDA context, NCCL buffers, memory other libraries allocate themselves, and other processes.</li>
+  </ul>
+  <h3><span class="zh">常见性能形态（时间线上长什么样）</span><span class="en">Common shapes on the timeline</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">形态</span><span class="en">Pattern</span></th><th><span class="zh">时间线现象</span><span class="en">What you see</span></th><th><span class="zh">候选优化</span><span class="en">Candidate fix</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">数据管线饥饿</span><span class="en">Input starvation</span></td><td><span class="zh">step 开头长时间没有 GPU 活动</span><span class="en">No GPU activity at the start of each step</span></td><td>num_workers, pin_memory, non_blocking, prefetch</td></tr>
+      <tr><td><span class="zh">CPU launch-bound</span><span class="en">CPU launch-bound</span></td><td><span class="zh">大量短 kernel，中间有空隙，GPU 利用率锯齿</span><span class="en">Many short kernels with gaps; sawtooth utilization</span></td><td><span class="zh">融合、torch.compile、CUDA Graph</span><span class="en">Fusion, torch.compile, CUDA Graphs</span></td></tr>
+      <tr><td><span class="zh">隐式同步</span><span class="en">Hidden sync</span></td><td><span class="zh">CPU 行出现长 cudaStreamSynchronize</span><span class="en">Long cudaStreamSynchronize on the CPU row</span></td><td><span class="zh">去掉热路径的 .item()/print/.cpu()</span><span class="en">Remove .item()/print/.cpu() from the hot path</span></td></tr>
+      <tr><td><span class="zh">算子碎片化</span><span class="en">Op fragmentation</span></td><td><span class="zh">aten::add/mul/copy_ Count 极高</span><span class="en">Huge counts of aten::add/mul/copy_</span></td><td><span class="zh">向量化、融合、foreach 优化器</span><span class="en">Vectorize, fuse, foreach optimizers</span></td></tr>
+      <tr><td><span class="zh">分布式慢 rank</span><span class="en">Slow rank</span></td><td><span class="zh">某 rank 晚到 All-Reduce，其他 rank 空等</span><span class="en">One rank reaches All-Reduce late; others wait</span></td><td><span class="zh">每个 rank 单独存 trace，按 step 对齐</span><span class="en">Save a trace per rank, align by step ID</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：抓一段 trace 并算空闲比</span><span class="en">Example: capture a trace and compute the idle ratio</span></h2>
+  <pre><code>import torch
+from torch.profiler import profile, schedule, record_function, ProfilerActivity
+
+def save(prof):                                   # called after each active window
+    prof.export_chrome_trace(f"trace_step{prof.step_num}.json")   # open in Perfetto
+
+with profile(
+    activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],  # both, or you only see launches
+    schedule=schedule(skip_first=10, wait=1, warmup=1, active=3, repeat=1),
+    on_trace_ready=save,
+    record_shapes=True,        # heavier options: only on a short window
+    profile_memory=False,
+    with_stack=False,
+) as prof:
+    for step, (x, y) in enumerate(loader):
+        with record_function("input/h2d"):
+            x, y = x.cuda(non_blocking=True), y.cuda(non_blocking=True)   # async only with pin_memory=True
+        with record_function("model/forward"):
+            loss = loss_fn(model(x), y)
+        with record_function("model/backward"):
+            loss.backward()
+        with record_function("optimizer/step"):
+            opt.step(); opt.zero_grad(set_to_none=True)
+        prof.step()                                 # REQUIRED with a schedule
+        if step &gt;= 10 + 1 + 1 + 3 + 1: break
+
+# newer PyTorch also accepts sort_by="self_device_time_total"
+print(prof.key_averages().table(sort_by="self_cuda_time_total", row_limit=15))</code></pre>
+  <p class="zh"><b>算一算（动画中的示意数字）：</b>step = 120 ms。GPU 忙碌区间的并集：Memcpy 3 + 前向 26 + 反向 40 + 优化器 9 × 0.4 = 3.6，合计 72.6 ms。</p>
+  <p class="en"><b>Do the sum (the illustrative numbers from the animation):</b> step = 120 ms. Union of GPU busy intervals: memcpy 3 + forward 26 + backward 40 + optimizer 9 × 0.4 = 3.6, total 72.6 ms.</p>
+  <div class="formula">IdleRatio = 1 − 72.6 / 120 ≈ 39.5%</div>
+  <p class="zh">汇总表里排第一的是 <code>aten::mm</code>（56 ms）。就算把它加速 2 倍，也只省 28 ms；而空闲的 47 ms 里，开头的 30 ms 输入空洞就是一个更大、更便宜的目标（加 worker、pin_memory、预取）。用 Amdahl 定律检查：若某算子只占 10%，即使无限加速，整体也最多 1 / 0.9 ≈ <b>1.11×</b>。</p>
+  <p class="en">The top row of the table is <code>aten::mm</code> (56 ms). Even a 2× faster GEMM saves only 28 ms, while the 30 ms input gap at the start of the step (part of the 47 ms idle) is a bigger and cheaper target (more workers, pinned memory, prefetch). Check with Amdahl's law: if an op is only 10% of the step, making it infinitely fast gives at most 1 / 0.9 ≈ <b>1.11×</b>.</p>
+  <p class="zh">正确计时（不用 Profiler 的基准）必须在边界同步：</p>
+  <p class="en">A correct benchmark (without the profiler) must sync at the boundaries:</p>
+  <pre><code>torch.cuda.synchronize(); t0 = time.perf_counter()
+run()
+torch.cuda.synchronize(); ms = (time.perf_counter() - t0) * 1e3   # otherwise you time only the launches</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>只开 CPU activity。</b>看到的只是 launch 时间，会误以为 GPU 很快。</li>
+    <li><b>把 Profile 下的时间当加速比。</b>带 Profiler 的运行更慢，最终收益要用无 Profiler、多次重复的基准（中位数 + P95）证明。</li>
+    <li><b>直接优化 Top 1 算子。</b>先确认它在 Critical Path 上；被重叠掩盖的时间优化了也不缩短 step。</li>
+    <li><b><code>.item()</code> 排名不高就以为没事。</b>它的代价表现为 cudaStreamSynchronize 和之后的 GPU 空洞，要看 trace 前后的 Flow。</li>
+    <li><b>每步 <code>empty_cache()</code> 来“治泄漏”。</b>它只释放完全空闲的缓存段，治不了被引用的张量，还会拖慢训练。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Only CPU activity enabled.</b> You see launch times only and think the GPU is fast.</li>
+    <li><b>Using profiled times as the speedup.</b> Profiled runs are slower; prove the gain with a profiler-free, repeated benchmark (median + P95).</li>
+    <li><b>Attacking the top-1 op straight away.</b> First check it is on the critical path; time hidden by overlap doesn't shorten the step.</li>
+    <li><b>“.item() ranks low, so it's fine.”</b> Its cost shows up as cudaStreamSynchronize and the GPU gap after it; follow the flow in the trace.</li>
+    <li><b>Calling <code>empty_cache()</code> every step to “fix a leak”.</b> It only frees fully idle cached segments, not referenced tensors, and slows training.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：Self CPU 和 CPU Total 有什么区别？</span><span class="en">Interview: Self CPU vs CPU Total?</span></summary><div>
+    <p class="zh">Self 只算事件自身，Total 包含所有子事件。找叶子热点看 Self，分析一个模块整体成本看 Total。父级 forward 的 Total 很大是正常的。</p>
+    <p class="en">Self counts only the event itself; Total includes all children. Use Self to find leaf hotspots and Total for the cost of a whole module. A huge Total on a parent like forward is normal.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：为什么 Profiler 表的时间加起来比 step 还长？</span><span class="en">Interview: why do the table times add up to more than the step?</span></summary><div>
+    <p class="zh">父子事件会重复计算；多个 stream 的 kernel 会重叠；CPU 和 GPU 并行执行。要在时间线上对区间求并集，并沿依赖找 Critical Path。</p>
+    <p class="en">Parent and child events double-count, kernels on different streams overlap, and CPU and GPU run in parallel. Take the union of intervals on the timeline and follow dependencies to the critical path.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：PyTorch Profiler、Nsight Systems、Nsight Compute 怎么分工？</span><span class="en">Interview: how do PyTorch Profiler, Nsight Systems and Nsight Compute split the work?</span></summary><div>
+    <p class="zh">PyTorch Profiler 把 Module/ATen 与设备活动关联；Nsight Systems 看全系统时间线（CPU、CUDA API、Memcpy、NCCL、NVTX）和重叠；Nsight Compute 深挖单个 kernel 的硬件计数器。顺序：先基准，再时间线，最后单 kernel。</p>
+    <p class="en">PyTorch Profiler links modules/ATen ops to device activity; Nsight Systems shows the whole-system timeline (CPU, CUDA API, memcpy, NCCL, NVTX) and overlap; Nsight Compute digs into one kernel's hardware counters. Order: benchmark, then timeline, then single kernel.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">给每道工序贴计时标签，把老板的办公桌和车间流水线对齐看：车间空等的那一段，才是最先要抓的浪费。</p>
+  <p class="en">Tag every step and line up the boss's desk with the production line: the stretch where the workshop waits is the first waste to fix.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="nsight-systems,nsight-compute,optimization-method,eager-overhead,dataloader,streams-async"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://docs.pytorch.org/docs/stable/profiler.html">torch.profiler documentation</a> — PyTorch</li><li><a href="https://docs.pytorch.org/docs/stable/torch_cuda_memory.html">Understanding CUDA Memory Usage (memory snapshots)</a> — PyTorch</li><li><a href="https://github.com/pytorch/kineto">Kineto: the PyTorch profiling library</a> — PyTorch</li><li><a href="https://perfetto.dev/">Perfetto trace viewer</a> — Google</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const X0 = 150, X1 = 880, T = 120, sx = ms => X0 + (X1 - X0) * ms / T;
+  const ROW = { nvtx: 66, cpu: 116, gpu: 186 }, H = { nvtx: 22, cpu: 28, gpu: 28 };
+  const sched = document.getElementById('pp-sched'), rows = document.getElementById('pp-rows');
+  const hl = document.getElementById('pp-hl'), bars = document.getElementById('pp-bars');
+  const flows = document.getElementById('pp-flows'), panel = document.getElementById('pp-panel');
+  const DEPT = '#c2410c';
+  // schedule chips
+  const chipNames = ['wait', 'warmup', 'active', 'active', 'active', 'export'];
+  const chips = chipNames.map((n, k) => {
+    const x = 150 + k * 122;
+    const r = S('rect', { class: 'chip', x, y: 12, width: 112, height: 24, rx: 5, fill: '#9aa6b2', opacity: .9 }, sched);
+    S('text', { x: x + 56, y: 29, 'text-anchor': 'middle', 'font-size': 12, fill: '#ffffff', 'font-weight': 700, text: 'step ' + k + ' · ' + n }, sched);
+    return r;
+  });
+  S('text', { x: 14, y: 29, 'font-size': 12, 'font-weight': 700, fill: 'currentColor', text: 'schedule()' }, sched);
+  // row labels with small icons
+  const lbl = (y, t, kind) => {
+    if (kind === 'boss') { S('rect', { x: 12, y: y - 2, width: 26, height: 30, rx: 5, fill: '#22313f' }, rows); S('circle', { cx: 25, cy: y + 8, r: 6, fill: '#ffc400' }, rows); S('rect', { x: 18, y: y + 15, width: 14, height: 9, rx: 3, fill: '#ffc400' }, rows); }
+    if (kind === 'gpu') { S('rect', { x: 10, y: y - 2, width: 30, height: 30, rx: 4, fill: 'none', stroke: 'currentColor', 'stroke-dasharray': '4 3' }, rows); [0, 1, 2].forEach(k => S('circle', { cx: 17 + k * 8, cy: y + 13, r: 3.5, fill: '#1d5fd6' }, rows)); }
+    if (kind === 'tag') { S('path', { d: `M12 ${y + 2} h20 l8 9 l-8 9 h-20 z`, fill: DEPT }, rows); }
+    S('text', { x: 46, y: y + 17, 'font-size': 12.5, 'font-weight': 700, fill: 'currentColor', text: t }, rows);
+    S('line', { x1: X0, x2: X1, y1: y + 14, y2: y + 14, stroke: '#9aa6b2', 'stroke-width': 1, 'stroke-dasharray': '2 4' }, rows);
+  };
+  lbl(ROW.nvtx - 3, 'record_function', 'tag');
+  lbl(ROW.cpu, 'CPU thread', 'boss');
+  lbl(ROW.gpu, 'CUDA stream', 'gpu');
+  // axis
+  const AY = 232;
+  S('line', { x1: X0, x2: X1, y1: AY, y2: AY, stroke: 'currentColor', 'stroke-width': 1.2 }, rows);
+  for (let t = 0; t <= T; t += 20) {
+    S('line', { x1: sx(t), x2: sx(t), y1: AY, y2: AY + 5, stroke: 'currentColor' }, rows);
+    S('text', { x: sx(t), y: AY + 19, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: t + ' ms' }, rows);
+  }
+  // highlight regions
+  const hRect = (a, b, y, h) => S('rect', { class: 'hl hide', x: sx(a), y, width: sx(b) - sx(a), height: h, fill: 'url(#pp-hatch)', stroke: '#d93a1f', 'stroke-width': 1.5, rx: 4 }, hl);
+  const hlInput = hRect(0, 30.5, ROW.gpu - 4, H.gpu + 8);
+  const hlSync = hRect(70, 100, ROW.cpu - 4, H.cpu + 8);
+  const hlOpt = hRect(100, 120, ROW.gpu - 4, H.gpu + 8);
+  const hlFwd = S('rect', { class: 'hl hide', x: sx(33), y: ROW.cpu - 6, width: sx(60) - sx(33), height: ROW.gpu + H.gpu - ROW.cpu + 12, fill: '#15803d', opacity: .12, rx: 6 }, hl);
+  const hlNote = S('text', { class: 'hl hide', x: 0, y: 0, 'font-size': 13, 'font-weight': 700, fill: '#d93a1f' }, hl);
+  // bars
+  const nv = [['input', 0, 33, '#9aa6b2'], ['forward', 33, 50, '#1d5fd6'], ['backward', 50, 70, '#7a3fd1'], ['loss.item()', 70, 100, '#d93a1f'], ['optim', 100, 118, '#15803d']];
+  const nvEls = nv.map(([n, a, b, c]) => { const g = S('g', { class: 'bar' }, bars); S('rect', { x: sx(a), y: ROW.nvtx, width: sx(b) - sx(a) - 1, height: H.nvtx, rx: 3, fill: c, opacity: .85 }, g); S('text', { x: sx(a) + 4, y: ROW.nvtx + 15, 'font-size': 12, fill: '#ffffff', 'font-weight': 700, text: n }, g); return g; });
+  const cpuOps = [['DataLoader + preprocess', 0, 30, '#9aa6b2'], ['to', 30, 33, '#5b6570'],
+    ['linear', 33, 38, '#1d5fd6'], ['gelu', 38, 41, '#1d5fd6'], ['linear', 41, 46, '#1d5fd6'], ['mse', 46, 50, '#1d5fd6'],
+    ['autograd', 50, 70, '#7a3fd1'], ['cudaStreamSynchronize', 70, 100, '#d93a1f']];
+  for (let k = 0; k < 9; k++) cpuOps.push(['', 100 + 2 * k, 101.6 + 2 * k, '#15803d']);
+  const cpuEls = cpuOps.map(([n, a, b, c]) => { const g = S('g', { class: 'bar' }, bars); S('rect', { x: sx(a), y: ROW.cpu, width: Math.max(2, sx(b) - sx(a) - 1), height: H.cpu, rx: 3, fill: c, opacity: .9 }, g); if (n && sx(b) - sx(a) > n.length * 7 + 6) S('text', { x: sx(a) + 4, y: ROW.cpu + 18, 'font-size': 12, fill: '#ffffff', text: n }, g); return g; });
+  const gpuK = [['H2D', 30.5, 33.5, '#5b6570'], ['sgemm', 34, 44, '#1d5fd6'], ['gelu', 44, 47, '#1d5fd6'], ['sgemm', 47, 57, '#1d5fd6'], ['mse', 57, 60, '#1d5fd6'],
+    ['sgemm', 60, 72, '#7a3fd1'], ['gelu\'', 72, 76, '#7a3fd1'], ['sgemm', 76, 88, '#7a3fd1'], ['sgemm', 88, 100, '#7a3fd1']];
+  for (let k = 0; k < 9; k++) gpuK.push(['', 101.6 + 2 * k, 102 + 2 * k, '#15803d']);
+  const gpuEls = gpuK.map(([n, a, b, c]) => { const g = S('g', { class: 'bar' }, bars); S('rect', { x: sx(a), y: ROW.gpu, width: Math.max(2, sx(b) - sx(a) - 1), height: H.gpu, rx: 3, fill: c, opacity: .9 }, g); if (n && sx(b) - sx(a) > n.length * 7 + 6) S('text', { x: sx(a) + 4, y: ROW.gpu + 18, 'font-size': 12, fill: '#ffffff', text: n }, g); return g; });
+  // flow arrows: launch at end of CPU op -> start of kernel
+  const fl = [[38, 34], [41, 44], [46, 47], [50, 57], [101.6, 101.6], [103.6, 103.6], [105.6, 105.6]];
+  const flEls = fl.map(([c, g]) => S('path', { class: 'flow', d: `M${sx(c) - 1} ${ROW.cpu + H.cpu} L${sx(g) + 1} ${ROW.gpu - 2}`, stroke: '#1d5fd6', 'stroke-width': 1.6, fill: 'none', 'marker-end': 'url(#pp-ah)' }, flows));
+  // bottom panel
+  S('rect', { x: 12, y: 262, width: 876, height: 166, rx: 10, fill: '#22313f', opacity: .07 }, panel);
+  const pTitle = S('text', { x: 26, y: 286, 'font-size': 14, 'font-weight': 700, fill: DEPT }, panel);
+  const pLines = [0, 1, 2, 3, 4, 5].map(k => S('text', { x: 26, y: 312 + k * 21, 'font-size': 13, fill: 'currentColor', style: 'white-space:pre' }, panel));
+  const PANEL = [
+    { t: { zh: '质检科的抽检计划', en: 'QC sampling plan' }, l: { zh: ['只在 active 的 3 个 step 贴标签，前面 wait / warmup 让工厂进入稳态。', 'schedule(wait=1, warmup=1, active=3)', 'on_trace_ready → export_chrome_trace()', 'for each iteration: prof.step()   # 不调用就没有 trace'], en: ['Tag only the 3 active steps; wait / warmup let the plant settle first.', 'schedule(wait=1, warmup=1, active=3)', 'on_trace_ready → export_chrome_trace()', 'for each iteration: prof.step()   # no call, no trace'] } },
+    { t: { zh: '工序名牌：record_function', en: 'Phase signs: record_function' }, l: { zh: ['把成千个 kernel 归到 input / forward / backward / optim 几个阶段。', 'with record_function("model/forward"): ...', '名牌画在 CPU 时间轴上（老板什么时候在干这一阶段）。'], en: ['Groups thousands of kernels into input / forward / backward / optim.', 'with record_function("model/forward"): ...', 'Signs sit on the CPU clock (when the boss was in that phase).'] } },
+    { t: { zh: '两条线 + Flow 箭头', en: 'Two lines + flow arrows' }, l: { zh: ['蓝色箭头：CPU 上某个算子 launch 了 GPU 上的哪个 kernel。', 'launch 只要几微秒，kernel 要几毫秒：两者时间不能混为一谈。'], en: ['Blue arrows: which CPU op launched which GPU kernel.', 'A launch takes µs, the kernel ms: never confuse the two clocks.'] } },
+    { t: { zh: '健康段：老板跑在车间前面', en: 'Healthy part: the boss runs ahead' }, l: { zh: ['前向：CPU 在 33–50 ms 就下完单，GPU 在 34–60 ms 一张接一张做。', '队列里总有活，kernel 之间没有缝 → GPU 不空等。'], en: ['Forward: the CPU finishes launching by 50 ms; the GPU works 34–60 ms back to back.', 'The queue is never empty, no gaps between kernels → no idle GPU.'] } },
+    { t: { zh: '浪费 1：输入饥饿', en: 'Waste 1: input starvation' }, l: { zh: ['0–30 ms GPU 一个 kernel 都没有：老板在亲自拆包裹（DataLoader + 预处理）。', '修法：num_workers、pin_memory、non_blocking、预取，向量化预处理。'], en: ['0–30 ms: not a single kernel. The boss is unpacking material himself.', 'Fix: num_workers, pin_memory, non_blocking, prefetch, vectorized preprocessing.'] } },
+    { t: { zh: '浪费 2：隐式同步', en: 'Waste 2: hidden sync' }, l: { zh: ['loss.item() → cudaStreamSynchronize：CPU 在 70–100 ms 站着等 GPU 做完。', '等完以后队列是空的，后面每张单都要现写现做。'], en: ['loss.item() → cudaStreamSynchronize: the CPU waits 70–100 ms for the GPU.', 'Afterwards the queue is empty, so each next order is made only once written.'] } },
+    { t: { zh: '浪费 3：launch-bound 小 kernel', en: 'Waste 3: launch-bound tiny kernels' }, l: { zh: ['优化器：9 个 0.4 ms 的 aten::add_，每 2 ms 才等来一张单（间隙约 1.6 ms）。', 'Count 高、单个短 → 用 foreach/fused 优化器、融合或 CUDA Graph。'], en: ['Optimizer: nine 0.4 ms aten::add_ kernels, one every 2 ms (≈1.6 ms gaps).', 'High count, short each → foreach/fused optimizer, fusion or CUDA Graphs.'] } },
+    { t: { zh: 'key_averages()：按 Self CUDA 排序', en: 'key_averages(): sorted by Self CUDA' }, l: { zh: ['Name              Self CUDA   # Calls', 'aten::mm            56.0 ms        5', 'aten::gelu(+bwd)     7.0 ms        2', 'aten::add_ (optim)   3.6 ms        9', 'GPU busy 72.6 ms / step 120 ms → IdleRatio ≈ 39.5%，空闲比 mm 更值得先抓'], en: ['Name              Self CUDA   # Calls', 'aten::mm            56.0 ms        5', 'aten::gelu(+bwd)     7.0 ms        2', 'aten::add_ (optim)   3.6 ms        9', 'GPU busy 72.6 / step 120 ms → IdleRatio ≈ 39.5%: idle beats mm as target #1'] } }
+  ];
+  const steps = [
+    { zh: '质检科定抽检计划：schedule 先 wait、warmup，再在 3 个 active step 里贴计时标签，最后导出 trace。', en: 'QC sets a sampling plan: the schedule waits, warms up, tags 3 active steps, then exports the trace.' },
+    { zh: '用 record_function 给工序挂名牌：input、forward、backward、loss.item()、optim，一眼看出每阶段多长。', en: 'record_function hangs phase signs: input, forward, backward, loss.item(), optim, so each phase length is visible.' },
+    { zh: '时间线铺开：上面是老板（CPU 线程）下单，下面是车间（CUDA stream）干活，蓝箭头是 launch 的 Flow。', en: 'The timeline fills in: the boss (CPU thread) on top, the workshop (CUDA stream) below; blue arrows are launch flows.' },
+    { zh: '健康段：前向时 CPU 跑在 GPU 前面，队列里总有工单，kernel 首尾相接，车间没有空等。', en: 'Healthy part: during forward the CPU runs ahead, the queue is never empty and kernels sit back to back.' },
+    { zh: '浪费 1：step 开头 30 ms 车间什么都没做——老板在拆包裹做预处理。这是输入饥饿。', en: 'Waste 1: the first 30 ms have no GPU work at all; the boss is unpacking and preprocessing. Input starvation.' },
+    { zh: '浪费 2：loss.item() 让老板站在门口等（cudaStreamSynchronize），流水线被切断，之后队列是空的。', en: 'Waste 2: loss.item() makes the boss wait at the door (cudaStreamSynchronize); the pipeline breaks and the queue empties.' },
+    { zh: '浪费 3：优化器下了 9 张小纸条，车间每张 0.4 ms 做完就空等约 1.6 ms——典型 launch-bound。', en: 'Waste 3: the optimizer sends nine tiny notes; each takes 0.4 ms and then the workshop idles about 1.6 ms. Classic launch-bound.' },
+    { zh: '汇总：mm 是 Self CUDA 第一名，但 GPU 空闲 39.5% 才是最大的损失。先抓空闲，再优化 kernel。', en: 'Summary: mm tops Self CUDA, but 39.5% GPU idle is the biggest loss. Fix the idle time before tuning kernels.' }
+  ];
+  const vis = (els, on) => els.forEach(e => e.classList.toggle('hide', !on));
+  const render = i => {
+    const L = FA.lang();
+    chips.forEach((c, k) => c.setAttribute('fill', k >= 2 && k <= 4 ? DEPT : (k === 5 && i === 0 ? '#1d5fd6' : '#9aa6b2')));
+    vis(nvEls, i >= 1);
+    vis(cpuEls, i >= 2); vis(gpuEls, i >= 2); vis(flEls, i >= 2);
+    flEls.forEach((f, k) => f.classList.toggle('hide', !(i === 2 || (i === 3 && k < 4) || (i === 6 && k >= 4))));
+    hlFwd.classList.toggle('hide', i !== 3);
+    hlInput.classList.toggle('hide', !(i === 4 || i === 7));
+    hlSync.classList.toggle('hide', !(i === 5 || i === 7));
+    hlOpt.classList.toggle('hide', !(i === 6 || i === 7));
+    const note = { 4: [sx(4), ROW.gpu + 19, 'GPU idle 30 ms'], 5: [sx(70) + 4, ROW.cpu - 8, 'sync 30 ms'], 6: [sx(100), ROW.gpu + 46, 'gaps'] }[i];
+    hlNote.classList.toggle('hide', !note);
+    if (note) { hlNote.setAttribute('x', note[0]); hlNote.setAttribute('y', note[1]); hlNote.textContent = note[2]; }
+    const p = PANEL[i];
+    pTitle.textContent = p.t[L];
+    pLines.forEach((t, k) => { t.textContent = p.l[L][k] || ''; t.style.fontFamily = (i === 7 && k < 4) || (i === 0 && k >= 1) || (i === 1 && k === 1) ? 'ui-monospace,Menlo,monospace' : ''; });
+  };
+  FA.player('#a1', { steps, render, interval: 3200 });
+}
+</script>
+</body>
+</html>

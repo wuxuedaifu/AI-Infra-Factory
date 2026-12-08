@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>训练稳定性 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .hide{opacity:0}
+#a1 .fade{transition:opacity .5s}
+#a1 .pb rect{transition:fill .4s,stroke .4s}
+#a1 .bar{transition:height .5s,y .5s,fill .4s}
+#a1 .crate{transition:fill .4s}
+#a1 .ph{transition:transform .8s cubic-bezier(.4,.1,.2,1)}
+</style>
+</head>
+<body data-topic="training-stability">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">工厂墙上挂着一块<b>次品率仪表（loss）</b>，几个月来指针一路往下走。每做完一批货，质检员都会开一张<b>返修单（梯度）</b>，工程师按返修单改一点<b>图纸（参数）</b>，同时在<b>工艺账本（Adam 的动量和方差）</b>里记下最近改图的趋势。</p>
+    <p class="zh">某天早上来了一批<b>脏原料（异常数据）</b>。质检员开出的返修单比平时大了上千倍，工程师照单大改，图纸一下被改坏，次品率指针猛地蹿上去——这就是 <b>loss spike</b>。更糟的是，这张离谱的返修单已经写进了工艺账本，接下来好几批货都会被带偏；如果秤本身量程太小（FP16），读数直接“爆表”，变成 <b>NaN</b>。</p>
+    <p class="en">A <b>defect-rate meter (the loss)</b> hangs on the factory wall, and for months its needle has been drifting down. After every batch, the inspector writes a <b>correction note (the gradient)</b>; engineers tweak the <b>blueprints (parameters)</b> and log the recent trend in the <b>process ledgers (Adam's momentum and variance)</b>.</p>
+    <p class="en">One morning a batch of <b>dirty raw material (outlier data)</b> arrives. The correction note is a thousand times bigger than usual, the engineers follow it, the blueprints get wrecked and the needle shoots up: a <b>loss spike</b>. Worse, that crazy note is now written in the ledgers, so the next batches keep getting pushed the wrong way. If the scale has a small range (FP16), the reading overflows and becomes <b>NaN</b>.</p>
+    <p class="zh">安全生产部为此定了一套预案：新线开工<b>慢慢提速（warmup）</b>；任何返修单都有<b>上限（梯度裁剪）</b>；质检员拿“最近返修单的平均大小和波动”做比较，<b>超出几个标准差就拉警报（z-score）</b>；真出事了就<b>退回最近的快照（checkpoint）</b>，把那几批脏料<b>直接跳过</b>再重新开工。代价是：退回去的那段产量白做了。</p>
+    <p class="en">So the safety department wrote a playbook: start a new line <b>slowly (warmup)</b>; put a <b>cap on every correction note (gradient clipping)</b>; the inspector compares each note with the recent average and spread and <b>raises an alarm when it is several standard deviations out (z-score)</b>; and when things really break, <b>roll back to the latest snapshot (checkpoint)</b>, <b>skip</b> the dirty batches and restart. The cost: everything made since that snapshot is thrown away.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">训练里的概念</span><span class="en">Training concept</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">次品率仪表</span><span class="en">Defect-rate meter</span></td><td>Training loss</td><td><span class="zh">突然上蹿 = loss spike</span><span class="en">A sudden jump = loss spike</span></td></tr>
+      <tr><td><span class="zh">返修单的“大小”</span><span class="en">Size of the correction note</span></td><td><span class="zh">梯度范数</span><span class="en">Gradient norm</span> ‖g‖</td><td><span class="zh">spike 时可达平时的数百到上千倍（SPAM 论文报告可达约 1000 倍），通常比 loss 更早异常</span><span class="en">Can reach hundreds to ~1000× normal in a spike (the SPAM paper reports up to ~1000×); usually goes wrong before the loss does</span></td></tr>
+      <tr><td><span class="zh">一批脏原料</span><span class="en">A batch of dirty material</span></td><td><span class="zh">异常/噪声样本</span><span class="en">Outlier / noisy samples</span></td><td><span class="zh">重放同一 batch 不一定复现</span><span class="en">Replaying the batch doesn't always reproduce it</span></td></tr>
+      <tr><td><span class="zh">新线慢慢提速</span><span class="en">Ramping up a new line</span></td><td>LR warmup</td><td><span class="zh">早期账本只记了几笔，估计不稳，步子不能大</span><span class="en">Early on the ledgers hold only a few entries and are noisy, so take small steps</span></td></tr>
+      <tr><td><span class="zh">返修单封顶</span><span class="en">Cap on any correction note</span></td><td>Gradient clipping</td><td><span class="zh">方向不变，只把长度压到阈值</span><span class="en">Keeps direction, shrinks length to the threshold</span></td></tr>
+      <tr><td><span class="zh">质检员按“均值±几倍波动”报警</span><span class="en">Inspector alarms at mean ± k·spread</span></td><td>Z-score <span class="zh">异常检测</span><span class="en">anomaly detection</span> (ZClip)</td><td><span class="zh">阈值随训练自适应，不用拍脑袋定</span><span class="en">Threshold adapts during training, no magic number</span></td></tr>
+      <tr><td><span class="zh">工艺账本被污染</span><span class="en">Polluted process ledger</span></td><td><span class="zh">Adam 一阶/二阶动量</span><span class="en">Adam first/second moments</span></td><td><span class="zh">SPAM：检测到 spike 就重置动量</span><span class="en">SPAM: reset the moments on a spike</span></td></tr>
+      <tr><td><span class="zh">退回快照、跳过那几批料</span><span class="en">Roll back, skip those batches</span></td><td>Checkpoint rollback + skip batch</td><td><span class="zh">PaLM 的做法：退约 100 步，跳过约 200–500 个 batch</span><span class="en">PaLM's recipe: back ~100 steps, skip ~200–500 batches</span></td></tr>
+      <tr><td><span class="zh">秤爆表</span><span class="en">The scale overflows</span></td><td>NaN / Inf</td><td><span class="zh">常见于 FP16 溢出、学习率过高、梯度爆炸</span><span class="en">Typical of FP16 overflow, too-high LR, exploding grads</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：一次 loss spike 和应急预案</span><span class="en">Animation: one loss spike and the playbook</span></h2>
+  <p class="zh">上方是次品率（loss）曲线，中间是每步返修单大小（梯度范数），下方传送带是一批批原料（batch）。右侧是安全生产部的预案。</p>
+  <p class="en">Top: the defect rate (loss). Middle: the size of each correction note (gradient norm). Bottom: batches of raw material on the conveyor. Right: the safety department's playbook.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 400" role="img" aria-label="Loss spike detection and recovery animation">
+      <defs>
+        <marker id="tsah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#d93a1f"/></marker>
+      </defs>
+      <g id="axes"></g>
+      <g id="ck"></g>
+      <polyline id="lr" fill="none" stroke="#9aa6b2" stroke-width="2" stroke-dasharray="5 4"/>
+      <polyline id="old" fill="none" stroke="#9aa6b2" stroke-width="2.5" class="fade"/>
+      <polyline id="cur" fill="none" stroke="#be123c" stroke-width="3"/>
+      <polyline id="neu" fill="none" stroke="#15803d" stroke-width="3" class="fade"/>
+      <text id="nan" x="420" y="72" font-size="20" font-weight="800" fill="#d93a1f" class="fade">NaN</text>
+      <path id="back" d="M404 34 C 392 6, 340 6, 326 30" fill="none" stroke="#d93a1f" stroke-width="2.5" stroke-dasharray="6 4" marker-end="url(#tsah)" class="fade"/>
+      <line id="ph" class="ph" x1="0" y1="34" x2="0" y2="232" stroke="#ffc400" stroke-width="3"/>
+      <g id="bars"></g>
+      <line id="thr" x1="70" x2="610" y1="282" y2="282" stroke="#d93a1f" stroke-dasharray="4 4" class="fade"/>
+      <text id="thrT" x="612" y="286" font-size="12" fill="#d93a1f" class="fade">z&gt;3</text>
+      <text id="alarm" x="400" y="262" font-size="13" font-weight="700" fill="#d93a1f" class="fade">‖g‖ ×1000</text>
+      <g id="belt"></g>
+      <g id="pb"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>Loss spike</b> 指训练中 loss 突然、极端地上升。它不只是“暂时变差”，可能演变成<b>灾难性发散</b>，只能人工从更早的 checkpoint 恢复。PaLM 540B 的技术报告记录了约 20 次 spike：每次从 spike 前约 100 步的 checkpoint 重启，并跳过约 200–500 个 batch；而且他们发现单独重放那些 batch 并不会复现 spike，说明问题出在<b>特定数据与当时的参数/优化器状态的组合</b>，而不是数据本身“有毒”。</p>
+  <p class="en">A <b>loss spike</b> is a sudden, extreme rise in training loss. It is not just “a bit worse for a while”: it can turn into <b>catastrophic divergence</b> that only a manual restart from an earlier checkpoint fixes. The PaLM 540B report describes about 20 spikes: each time they restarted from a checkpoint ~100 steps before the spike and skipped ~200–500 batches. Replaying those batches alone did <i>not</i> reproduce the spike, so the cause is <b>specific data meeting a specific parameter/optimizer state</b>, not “poisonous” data on its own.</p>
+  <h3><span class="zh">四类诱因</span><span class="en">Four kinds of trigger</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">诱因</span><span class="en">Trigger</span></th><th><span class="zh">表现</span><span class="en">What you see</span></th><th><span class="zh">缓解</span><span class="en">Mitigation</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">数据异常</span><span class="en">Data outliers</span></td><td><span class="zh">噪声样本、格式错误</span><span class="en">Noisy or malformed samples</span></td><td><span class="zh">回退 checkpoint、跳过问题 batch、数据清洗</span><span class="en">Roll back, skip batches, clean the data</span></td></tr>
+      <tr><td><span class="zh">硬件瞬时故障</span><span class="en">Transient hardware faults</span></td><td><span class="zh">GPU 静默错误、网络抖动</span><span class="en">Silent GPU errors, network jitter</span></td><td><span class="zh">容错机制、换机器</span><span class="en">Fault tolerance, replace the machine</span></td></tr>
+      <tr><td><span class="zh">数值精度</span><span class="en">Numerics</span></td><td><span class="zh">激活异常值、低精度溢出</span><span class="en">Activation outliers, low-precision overflow</span></td><td><span class="zh">BF16 代替 FP16、敏感部分用 FP32、分块量化</span><span class="en">BF16 over FP16, FP32 for sensitive parts, block-wise scaling</span></td></tr>
+      <tr><td><span class="zh">超参数</span><span class="en">Hyper-parameters</span></td><td><span class="zh">AdamW 的 ε、β2，LayerNorm 设置</span><span class="en">AdamW ε, β2, LayerNorm settings</span></td><td><span class="zh">精细调参（大模型常用 β2=0.95）</span><span class="en">Careful tuning (LLMs commonly use β2 = 0.95)</span></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">实践中可以把 spike 分为<b>良性</b>（自己能恢复）和<b>恶性</b>（不可逆发散）两类。难点在于：spike 发生的那一刻分不清是哪种，等确认是恶性，可能已错过最佳干预时机。</p>
+  <p class="en">In practice spikes come in two kinds: <b>benign</b> (training recovers by itself) and <b>malignant</b> (irreversible divergence). The hard part: at the moment of the spike you can't tell which one it is, and by the time you're sure it's malignant, the best moment to act may be gone.</p>
+
+  <h3><span class="zh">预防：在出事前降低风险</span><span class="en">Prevention: lower the risk before it happens</span></h3>
+  <ul class="zh">
+    <li><b>LR warmup</b>：开头几百到几千步线性把学习率从 0 拉到峰值。原因：训练初期 Adam 的二阶矩 v 只由几步梯度估出，方差很大（RAdam 论文的分析），自适应步长不可靠，此时大步更新最容易翻车。</li>
+    <li><b>梯度裁剪</b>：<code>clip_grad_norm_(params, 1.0)</code> 是大模型训练的标配。它只缩短梯度向量，不改方向。</li>
+    <li><b>BF16 优先</b>：BF16 指数位和 FP32 一样（8 位），几乎不溢出；FP16 必须配 loss scaling（见混合精度页）。</li>
+    <li><b>数值敏感处用 FP32</b>：softmax、LayerNorm、loss、优化器 master weights。</li>
+  </ul>
+  <ul class="en">
+    <li><b>LR warmup</b>: raise the learning rate linearly from 0 to its peak over the first hundreds to thousands of steps. Reason: early on, Adam's second moment v is estimated from only a few gradients and has high variance (the RAdam paper's analysis), so the adaptive step sizes are unreliable and big steps are most dangerous.</li>
+    <li><b>Gradient clipping</b>: <code>clip_grad_norm_(params, 1.0)</code> is standard for LLM training. It shortens the gradient vector without changing its direction.</li>
+    <li><b>Prefer BF16</b>: BF16 has the same 8 exponent bits as FP32 and almost never overflows; FP16 needs loss scaling (see the mixed-precision page).</li>
+    <li><b>FP32 where numerics are sensitive</b>: softmax, LayerNorm, the loss, the optimizer's master weights.</li>
+  </ul>
+  <div class="formula">clip: g ← g · min(1, c / ‖g‖)　　warmup: lr_t = lr_max · t / T_warmup (t ≤ T_warmup)</div>
+
+  <h3><span class="zh">检测：从盯曲线到自动报警</span><span class="en">Detection: from watching curves to automatic alarms</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">方法</span><span class="en">Method</span></th><th><span class="zh">做法</span><span class="en">How</span></th><th><span class="zh">特点</span><span class="en">Notes</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">人工盯盘</span><span class="en">Humans watching</span></td><td><span class="zh">看到 spike 就手动回退 + 跳 batch</span><span class="en">See a spike, manually roll back and skip</span></td><td><span class="zh">最常用，但费人、长训练不可持续</span><span class="en">Most common, but labor-heavy and doesn't scale</span></td></tr>
+      <tr><td><span class="zh">z-score（如 ZClip）</span><span class="en">z-score (e.g. ZClip)</span></td><td><span class="zh">跟踪梯度范数的指数滑动均值 μ 和标准差 σ，z 超阈值判为 spike</span><span class="en">Track an exponential moving mean μ and std σ of the grad norm; z above a threshold means spike</span></td><td><span class="zh">阈值随训练自适应</span><span class="en">Threshold adapts as training goes</span></td></tr>
+      <tr><td><span class="zh">逐层统计</span><span class="en">Per-layer stats</span></td><td><span class="zh">定期记录每层梯度范数、权重范数、激活最大值/峰度</span><span class="en">Periodically log per-layer grad norms, weight norms, activation max/kurtosis</span></td><td><span class="zh">能看出是哪一层先出问题；采样记录以控制开销</span><span class="en">Shows which layer goes wrong first; sample to keep overhead low</span></td></tr>
+      <tr><td>NaN <span class="zh">守卫</span><span class="en">guard</span></td><td><code>torch.isfinite(loss)</code>, <span class="zh">逐层梯度 hook、</span><span class="en">per-layer grad hooks, </span><code>detect_anomaly</code></td><td><span class="zh">定位哪一层先出 Inf/NaN；anomaly 模式很慢，只用于排查</span><span class="en">Finds the first layer with Inf/NaN; anomaly mode is slow, debug only</span></td></tr>
+    </tbody>
+  </table></div>
+  <div class="formula">z_t = (‖g_t‖ − μ_t) / σ_t ;　z_t &gt; z_thr ⇒ spike ⇒ clip to μ_t + z_thr·σ_t</div>
+
+  <h3><span class="zh">恢复：三种思路</span><span class="en">Recovery: three approaches</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">策略</span><span class="en">Strategy</span></th><th><span class="zh">怎么做</span><span class="en">What it does</span></th><th><span class="zh">代价</span><span class="en">Cost</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">回退 + 跳 batch</span><span class="en">Rollback + skip</span></td><td><span class="zh">退到 spike 前的 checkpoint（PaLM：约 100 步），跳过一段数据（PaLM：约 200–500 个 batch）</span><span class="en">Restore a checkpoint before the spike (PaLM: ~100 steps) and skip some data (PaLM: ~200–500 batches)</span></td><td><span class="zh">丢失进度 + 重启时间</span><span class="en">Lost progress + restart time</span></td></tr>
+      <tr><td>SPAM</td><td><span class="zh">检测到梯度 spike 时重置 Adam 的一阶/二阶动量 + spike 感知裁剪</span><span class="en">Reset Adam moments on a grad spike + spike-aware clipping</span></td><td><span class="zh">不用回退，同一步内恢复</span><span class="en">No rollback; recovers within the step</span></td></tr>
+      <tr><td><span class="zh">自适应裁剪（如 ZClip）</span><span class="en">Adaptive clipping (e.g. ZClip)</span></td><td><span class="zh">实时把异常梯度压回 μ + z·σ</span><span class="en">Squashes outliers back to μ + z·σ in real time</span></td><td><span class="zh">主动预防，阈值不用手调</span><span class="en">Preventive; no hand-tuned threshold</span></td></tr>
+    </tbody>
+  </table></div>
+
+  <h3><span class="zh">同一个部门的其他故障</span><span class="en">Other failures the same department handles</span></h3>
+  <ul class="zh">
+    <li><b>训练 Hang</b>：进程还在、GPU 利用率掉到 0、没有报错。最常见是通信：NCCL 超时、某 rank 提前退出、网络分区、掉卡。排查：<code>NCCL_DEBUG=INFO</code> → 导出拓扑 <code>NCCL_TOPO_DUMP_FILE</code> → PyTorch Flight Recorder 抓各 rank 状态 → 大集群上把这些步骤自动化，按 rank 汇总后找出“没到场”的那一个。</li>
+    <li><b>OOM</b>：先 <code>nvidia-smi</code> 查残留进程，再 <code>torch.cuda.memory_summary()</code> 看是模型状态还是激活；然后加 TP/PP（TP×PP ≤ GPU 数且整除）、降 batch、开重计算、ZeRO-Offload、FlashAttention。</li>
+    <li><b>NaN/Inf</b>：梯度爆炸、学习率过高、FP16 溢出/下溢。逐层记录梯度范数和 NaN 比例，找最早出问题的层。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Training hang</b>: processes alive, GPU utilization at 0, no error. Usually communication: an NCCL timeout, a rank that exited early, a network partition, a dead GPU. Debug: <code>NCCL_DEBUG=INFO</code> → dump the topology with <code>NCCL_TOPO_DUMP_FILE</code> → PyTorch Flight Recorder to capture every rank's state → at scale, automate these steps and aggregate per rank to find the one that never showed up.</li>
+    <li><b>OOM</b>: check <code>nvidia-smi</code> for leftover processes, then <code>torch.cuda.memory_summary()</code> to see whether model state or activations dominate; then raise TP/PP (TP×PP ≤ #GPUs and divides it), lower the batch, turn on recomputation, ZeRO-Offload, FlashAttention.</li>
+    <li><b>NaN/Inf</b>: exploding gradients, too-high LR, FP16 overflow or underflow. Log per-layer grad norms and NaN ratios; find the first layer that goes bad.</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：一个带“安全阀”的训练循环</span><span class="en">Example: a training loop with safety valves</span></h2>
+  <pre><code>ema_mu, ema_var, beta, z_thr, max_norm = None, None, 0.97, 3.0, 1.0
+warm_stats, bad_steps = 100, 0          # collect statistics before trusting z
+
+for step, batch in enumerate(loader, start=start_step):
+    loss = model(batch).loss
+    if not torch.isfinite(loss):                 # the scale overflowed
+        bad_steps += 1; optimizer.zero_grad(); continue   # skip this batch
+    loss.backward()
+    gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), float('inf')).item()  # measure only
+    if step - start_step &gt; warm_stats:
+        z = (gnorm - ema_mu) / (ema_var ** 0.5 + 1e-6)
+        if z &gt; z_thr:                            # inspector raises the alarm
+            clip_to = ema_mu + z_thr * ema_var ** 0.5
+            for p in model.parameters():
+                if p.grad is not None: p.grad.mul_(clip_to / gnorm)
+            log_spike(step, gnorm, z)
+            gnorm = clip_to
+    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)   # hard cap as usual
+    if ema_mu is None: ema_mu, ema_var = gnorm, 0.0
+    else:
+        d = gnorm - ema_mu
+        ema_mu  += (1 - beta) * d
+        ema_var  = beta * (ema_var + (1 - beta) * d * d)   # EMA of the variance
+    optimizer.step(); scheduler.step(); optimizer.zero_grad()
+    if bad_steps &gt; 3 or loss_diverged(step):    # malignant: call the safety department
+        restore_checkpoint(step - 100); skip_batches(300)</code></pre>
+  <p class="zh"><b>算一算裁剪（示意数字）：</b>平时 ‖g‖ ≈ 1.0、σ ≈ 0.1。某步 ‖g‖ = 1000（大约 1000 倍）。z = (1000 − 1)/0.1 ≈ 10,000 ≫ 3，触发报警，梯度先被缩放到 1 + 3×0.1 = 1.3（乘以 0.0013），随后常规的 max_norm = 1.0 再把它压到 1.0。方向保持，步子从“毁图纸”变回“正常改一点”。</p>
+  <p class="en"><b>Clipping in numbers (illustrative):</b> normally ‖g‖ ≈ 1.0 with σ ≈ 0.1. One step gives ‖g‖ = 1000 (about 1000×). z = (1000 − 1)/0.1 ≈ 10,000 ≫ 3, so the alarm fires and the gradient is first scaled to 1 + 3×0.1 = 1.3 (×0.0013), then the usual max_norm = 1.0 cap brings it to 1.0. Same direction, but the step goes from “wreck the blueprint” back to “a normal tweak”.</p>
+  <p class="zh"><b>算一算回退代价（示意数字）：</b>假设 2048 张 GPU、每步 10 秒。退 100 步 = 1000 秒 ≈ 0.28 小时，相当于 2048 × 0.28 ≈ <b>570 GPU·小时</b>白做，还没算加载 checkpoint 和重新组网的时间。所以 spike 越早被“软处理”（裁剪、重置动量），越省钱。</p>
+  <p class="en"><b>Rollback cost (illustrative numbers):</b> say 2048 GPUs at 10 s per step. Going back 100 steps = 1000 s ≈ 0.28 h, i.e. 2048 × 0.28 ≈ <b>570 GPU-hours</b> wasted, before counting checkpoint loading and regrouping. The earlier a spike is handled “softly” (clipping, moment reset), the cheaper it is.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>只看 loss 曲线。</b>loss 往往是较晚的信号；梯度范数、逐层激活统计、各层 NaN 比例常常更早报警。</li>
+    <li><b>以为重放同一 batch 就能复现。</b>spike 常来自优化器状态和数据的组合，单独重放数据不一定能复现。</li>
+    <li><b>裁剪阈值设一次就不管。</b>梯度范数的尺度随训练变化，固定阈值要么太松要么一直在裁；自适应方法（如 ZClip）就是为此而生。</li>
+    <li><b>只回退参数，不回退优化器状态和数据位置。</b>被污染的 Adam 动量、RNG 状态、dataloader 位置都要一起恢复，否则“回退”并不干净。</li>
+    <li><b>FP16 训练出现 NaN 就降学习率。</b>先看 loss scaler 是否在频繁跳过步；换 BF16 往往比调学习率更根本。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Watching only the loss.</b> Loss is often a late signal; grad norms, per-layer activation stats and NaN ratios frequently warn earlier.</li>
+    <li><b>Assuming a replayed batch reproduces the spike.</b> Spikes usually come from optimizer state plus data together; replaying the data alone often doesn't.</li>
+    <li><b>Setting the clip threshold once and forgetting it.</b> The grad-norm scale drifts; a fixed value is either too loose or clips all the time. Adaptive methods (e.g. ZClip) exist for this.</li>
+    <li><b>Rolling back weights but not optimizer state and data position.</b> Polluted Adam moments, RNG state and the dataloader offset must be restored too, or the rollback is not clean.</li>
+    <li><b>Lowering the LR at the first FP16 NaN.</b> First check whether the loss scaler keeps skipping steps; switching to BF16 often fixes the root cause.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：训练中出现 loss spike，你会怎么处理？</span><span class="en">Interview: you see a loss spike. What do you do?</span></summary><div>
+    <p class="zh">分三层回答。① <b>止血</b>：看 spike 后几十步是否自行回落（良性）；若持续上升或出现 NaN，回退到 spike 前的 checkpoint，并跳过一段数据（PaLM 的经验：约 100 步、约 200–500 个 batch）。② <b>定位</b>：查该段梯度范数、逐层激活统计、NaN 比例，确认是数据（抽查那几批样本）、数值（FP16 溢出、某层激活异常）、硬件（同节点是否有 ECC/Xid）还是超参（LR、β2、ε）。③ <b>预防</b>：开 warmup 和梯度裁剪、BF16、自适应裁剪（如 ZClip）或 SPAM 式动量重置，并把检测和自动回退做成流水线。</p>
+    <p class="en">Answer in three layers. (1) <b>Stop the bleeding</b>: see if loss falls back within a few dozen steps (benign); if it keeps rising or hits NaN, restore a checkpoint before the spike and skip some data (PaLM's rule of thumb: ~100 steps back, ~200–500 batches). (2) <b>Diagnose</b>: look at grad norms, per-layer activation stats and NaN ratios to tell data (inspect those samples), numerics (FP16 overflow, an outlier layer), hardware (ECC/Xid on that node) or hyper-parameters (LR, β2, ε). (3) <b>Prevent</b>: warmup and clipping, BF16, adaptive clipping (e.g. ZClip) or SPAM-style moment reset, and automate detection plus rollback.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：为什么 warmup 能提高稳定性？</span><span class="en">Interview: why does warmup improve stability?</span></summary><div>
+    <p class="zh">训练初期参数随机、梯度方向变化剧烈，Adam 的二阶矩 v 只由几步估出、方差大，用它做分母时某些坐标的有效步长可能异常大。warmup 让学习率从小到大，等统计量稳定后再全速前进；对大 batch 训练尤其重要。</p>
+    <p class="en">Early on, parameters are random, gradient directions swing wildly and Adam's second moment v is estimated from a few steps and is noisy, so dividing by it can give some coordinates huge effective steps. Warmup keeps the LR small until those statistics settle, which matters most for large-batch training.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：训练 Hang 住且没有报错，怎么排查？</span><span class="en">Interview: training hangs with no error. How do you debug it?</span></summary><div>
+    <p class="zh">先判断是不是通信：<code>NCCL_DEBUG=INFO</code> 看各 rank 卡在哪个集合通信、传输路径是否符合预期；导出拓扑图核对物理连接；用 Flight Recorder 或 py-spy 抓所有 rank 的栈，找出“没到达同步点”的那个 rank；查该节点的 Xid/ECC、网卡状态。NCCL watchdog timeout 是兜底报错，真正原因要在“少了谁”里找。</p>
+    <p class="en">Assume communication first: <code>NCCL_DEBUG=INFO</code> shows which collective each rank is stuck in and whether the transport path is as expected; dump the topology to check physical links; use Flight Recorder or py-spy to grab every rank's stack and find the one that never reached the sync point; then check that node's Xid/ECC and NIC. The NCCL watchdog timeout is a catch-all; the real cause is “who is missing”.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">开工慢慢提速（warmup），返修单设上限（clipping），质检员按均值报警（z-score），真坏了就退回快照、跳过脏料（rollback + skip）。</p>
+  <p class="en">Ramp up slowly (warmup), cap every correction note (clipping), alarm on outliers (z-score), and if it truly breaks, roll back to the snapshot and skip the dirty batch.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="mixed-precision,low-precision,checkpoint,observability,high-availability,memory-breakdown"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/2204.02311">PaLM: Scaling Language Modeling with Pathways</a> — Chowdhery et al., Google, 2022 (training instability section)</li><li><a href="https://arxiv.org/abs/1710.03740">Mixed Precision Training</a> — Micikevicius et al., 2017</li><li>On the Variance of the Adaptive Learning Rate and Beyond (RAdam) — Liu et al., ICLR 2020</li><li>SPAM: Spike-Aware Adam with Momentum Reset for Stable LLM Training — Huang et al., ICLR 2025</li><li><a href="https://docs.pytorch.org/docs/stable/">PyTorch documentation</a> — <code>torch.nn.utils.clip_grad_norm_</code>, <code>torch.autograd.detect_anomaly</code></li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const X = s => 70 + s * 9, Y = L => 230 - L * 19;
+  const base = s => 2.2 + 6 * Math.exp(-s / 9) + 0.15 * Math.sin(s * 1.7);
+  const benign = { 36: 8.4, 37: 6.3, 38: 4.4, 39: 3.4 };
+  const malign = { 36: 8.4, 37: 9.6 };
+  const pts = (a, b, f) => { const r = []; for (let s = a; s <= b; s++) r.push(X(s) + ',' + Y(f(s)).toFixed(1)); return r.join(' '); };
+  const fB = s => benign[s] != null ? benign[s] : base(s);
+  const fM = s => malign[s] != null ? malign[s] : base(s);
+  const fN = s => base(s) - (s > 28 ? 0.12 * (s - 28) / 32 : 0);   // resumed run, slightly better later
+  const lrF = s => s < 6 ? s / 6 : 0.55 + 0.45 * Math.cos(Math.PI * (s - 6) / 54);
+  // axes
+  const ax = document.getElementById('axes');
+  S('rect', { x: 70, y: 34, width: 540, height: 196, fill: 'none', stroke: 'currentColor', opacity: .25 }, ax);
+  S('text', { x: 64, y: 44, 'text-anchor': 'end', 'font-size': 12, fill: 'currentColor', text: 'loss' }, ax);
+  S('text', { x: 612, y: 244, 'text-anchor': 'end', 'font-size': 12, fill: 'currentColor', text: 'step →' }, ax);
+  S('text', { x: 64, y: 262, 'text-anchor': 'end', 'font-size': 12, fill: 'currentColor', text: '‖g‖' }, ax);
+  S('line', { x1: 70, x2: 610, y1: 300, y2: 300, stroke: 'currentColor', opacity: .35 }, ax);
+  const lrT = S('text', { x: 100, y: 214, 'font-size': 12, fill: '#9aa6b2', text: 'LR' }, ax);
+  // checkpoint flags
+  const ck = document.getElementById('ck'), flags = {};
+  [14, 28, 42, 56].forEach(s => {
+    const g = S('g', { class: 'fade' }, ck);
+    S('line', { x1: X(s), x2: X(s), y1: 40, y2: 230, stroke: '#1d5fd6', 'stroke-dasharray': '3 4', opacity: .7 }, g);
+    S('rect', { x: X(s), y: 36, width: 34, height: 14, fill: '#1d5fd6' }, g);
+    S('text', { x: X(s) + 3, y: 47, 'font-size': 11, fill: '#fff', text: 'ckpt' }, g);
+    flags[s] = g;
+  });
+  // grad-norm bars & batch crates (one per 2 steps)
+  const bars = {}, crates = {}, crx = {};
+  const bg = document.getElementById('bars'), belt = document.getElementById('belt');
+  S('line', { x1: 64, x2: 616, y1: 352, y2: 352, stroke: '#22313f', 'stroke-width': 4 }, belt);
+  for (let k = 0; k < 13; k++) S('circle', { cx: 74 + k * 44.5, cy: 360, r: 6, fill: 'none', stroke: '#22313f', 'stroke-width': 2 }, belt);
+  S('text', { x: 64, y: 340, 'text-anchor': 'end', 'font-size': 12, fill: 'currentColor', text: 'batch' }, belt);
+  for (let s = 0; s <= 60; s += 2) {
+    bars[s] = S('rect', { class: 'bar', x: X(s) - 3, y: 300, width: 6, height: 0, fill: '#9aa6b2' }, bg);
+    crates[s] = S('rect', { class: 'crate', x: X(s) - 7, y: 330, width: 14, height: 20, rx: 2, fill: '#c9a46a', stroke: '#22313f' }, belt);
+    const c = S('path', { d: `M${X(s) - 8} 328 L${X(s) + 8} 352 M${X(s) + 8} 328 L${X(s) - 8} 352`, stroke: '#d93a1f', 'stroke-width': 2.5, class: 'fade' }, belt);
+    crx[s] = c;
+  }
+  // playbook
+  const pb = document.getElementById('pb');
+  S('text', { x: 646, y: 30, 'font-size': 14, 'font-weight': 700, fill: '#be123c', text: 'Playbook' }, pb);
+  const items = [
+    ['1 预热 warmup', '1 Warmup'], ['2 定期快照 checkpoint', '2 Periodic checkpoints'], ['3 监控 z-score', '3 Watch grad z-score'],
+    ['4 梯度裁剪 clip', '4 Clip the gradient'], ['5 回退 + 跳 batch', '5 Roll back + skip'], ['6 恢复训练', '6 Resume training']];
+  const boxes = items.map((t, k) => {
+    const g = S('g', { class: 'pb' }, pb);
+    const r = S('rect', { x: 640, y: 42 + k * 54, width: 244, height: 44, rx: 8, fill: 'none', stroke: '#9aa6b2', 'stroke-width': 2 }, g);
+    const tx = S('text', { x: 656, y: 69 + k * 54, 'font-size': 14, 'font-weight': 600, fill: 'currentColor', text: t[0] }, g);
+    return { r, tx, t };
+  });
+  const cur = document.getElementById('cur'), old = document.getElementById('old'), neu = document.getElementById('neu'), lr = document.getElementById('lr');
+  const nan = document.getElementById('nan'), back = document.getElementById('back'), ph = document.getElementById('ph');
+  const thr = document.getElementById('thr'), thrT = document.getElementById('thrT'), alarm = document.getElementById('alarm');
+  const gn = s => 9 + 3 * Math.sin(s * 2.3);
+  const setBars = (upTo, mode, from) => {
+    for (let s = 0; s <= 60; s += 2) {
+      let h = (s <= upTo && s >= (from || 0)) ? gn(s) : 0;
+      if (from && s <= upTo && s < from) h = gn(s);
+      let fill = '#9aa6b2';
+      if (s === 36 && upTo >= 36 && mode) { h = mode === 'clip' ? 18 : 48; fill = mode === 'clip' ? '#ffc400' : '#d93a1f'; }
+      bars[s].setAttribute('height', h); bars[s].setAttribute('y', 300 - h); bars[s].setAttribute('fill', fill);
+    }
+  };
+  const steps = [
+    { zh: '开工：新产线慢慢提速。学习率（灰色虚线 LR）在前几步从 0 线性升到峰值，loss 从高处开始下降。', en: 'Start-up: the new line ramps up slowly. The learning rate (grey dashed LR) climbs linearly from 0 to its peak while the loss starts falling.' },
+    { zh: '平稳生产：loss 稳步下降，返修单（梯度范数）大小差不多。每隔固定步数拍一张快照（蓝色 ckpt）。', en: 'Steady production: loss falls, correction notes (grad norms) stay similar in size. A snapshot (blue ckpt) is taken every N steps.' },
+    { zh: '一批脏原料（红色箱子）进厂：这一步梯度范数约是平时的 1000 倍，按它更新后 loss 猛地蹿上去——loss spike。', en: 'A batch of dirty material (red crate) arrives: its gradient norm is ~1000× normal, and after the update the loss shoots up: a loss spike.' },
+    { zh: '质检员报警：拿这张返修单和最近的均值 μ、波动 σ 比，z 远大于阈值 3（红色虚线）。', en: 'The inspector raises the alarm: compared with the recent mean μ and spread σ, this note has z far above the threshold of 3 (red dashed line).' },
+    { zh: '良性处理：把返修单裁剪到阈值（黄色），方向不变、幅度变小。loss 几步内回落，训练继续。', en: 'Benign case: the note is clipped to the threshold (yellow): same direction, smaller size. Loss falls back within a few steps and training goes on.' },
+    { zh: '恶性情况：没拦住或账本（Adam 动量）已被污染，loss 继续上冲直到秤爆表——NaN。', en: 'Malignant case: the spike gets through or the ledgers (Adam moments) are polluted; loss keeps climbing until the scale overflows: NaN.' },
+    { zh: '启动应急预案：退回 spike 之前最近的快照（step 28 的 ckpt），参数、优化器状态、RNG、数据位置一起恢复；之后的产量作废（灰色）。', en: 'Emergency playbook: roll back to the last snapshot before the spike (ckpt at step 28), restoring weights, optimizer state, RNG and data position together. Work after it is thrown away (grey).' },
+    { zh: '跳过那几批脏料（打叉的箱子）重新开工。新曲线（绿色）平稳越过原来的 spike 位置，继续按时拍快照。', en: 'Skip the dirty batches (crossed crates) and restart. The new curve (green) passes the old spike point smoothly and keeps taking snapshots.' }
+  ];
+  const render = i => {
+    const L = FA.lang() === 'en' ? 1 : 0;
+    const lit = [[0], [1], [], [2], [3], [2], [4], [5]][i];
+    boxes.forEach((b, k) => {
+      const on = lit.includes(k);
+      b.r.setAttribute('fill', on ? '#ffc400' : 'none'); b.r.setAttribute('stroke', on ? '#be123c' : '#9aa6b2');
+      b.tx.textContent = b.t[L]; b.tx.setAttribute('fill', on ? '#1b2026' : 'currentColor');
+    });
+    lr.setAttribute('points', pts(0, i === 0 ? 8 : 60, s => lrF(s) * 7));
+    lr.setAttribute('stroke-width', i === 0 ? 3 : 1.5); lr.setAttribute('opacity', i === 0 ? 1 : .5);
+    lrT.setAttribute('opacity', i === 0 ? 1 : .5);
+    let end, f = base, mode = null;
+    if (i === 0) end = 8; else if (i === 1) end = 34;
+    else if (i === 2 || i === 3) { end = 36; f = fB; mode = 'raw'; }
+    else if (i === 4) { end = 46; f = fB; mode = 'clip'; }
+    else { end = 38; f = fM; mode = 'raw'; }
+    const curPts = i === 5 ? pts(0, 37, f) + ' ' + X(38) + ',40' : pts(0, end, f);
+    if (i >= 6) {
+      cur.setAttribute('points', pts(0, 28, base));
+      old.setAttribute('points', pts(28, 37, fM) + ' ' + X(38) + ',40'); old.classList.remove('hide'); old.setAttribute('opacity', i === 7 ? .35 : 1);
+    } else { cur.setAttribute('points', curPts); old.classList.add('hide'); }
+    neu.setAttribute('points', pts(28, 60, fN)); neu.classList.toggle('hide', i !== 7);
+    nan.classList.toggle('hide', i !== 5 && i !== 6); nan.setAttribute('opacity', i === 6 ? .35 : 1);
+    nan.setAttribute('x', X(38) + 10);
+    back.classList.toggle('hide', i !== 6);
+    const phS = i === 7 ? 60 : i === 6 ? 28 : end;
+    ph.style.transform = `translate(${X(phS)}px,0px)`;
+    flags[14].classList.toggle('hide', i < 1); flags[28].classList.toggle('hide', i < 1);
+    flags[42].classList.toggle('hide', !(i === 4 || i === 7)); flags[56].classList.toggle('hide', i !== 7);
+    setBars(i >= 6 ? (i === 7 ? 60 : 28) : end, i >= 6 ? null : mode);
+    if (i === 7) { bars[36].setAttribute('height', 0); bars[38].setAttribute('height', 0); bars[40].setAttribute('height', 0); }
+    thr.classList.toggle('hide', i < 3); thrT.classList.toggle('hide', i < 3);
+    alarm.classList.toggle('hide', !(i === 2 || i === 3 || i === 5)); alarm.setAttribute('x', X(36) + 8);
+    for (let s = 0; s <= 60; s += 2) {
+      const visible = s <= (i >= 6 ? 60 : end + 1);
+      crates[s].setAttribute('opacity', visible ? 1 : .25);
+      crates[s].setAttribute('fill', s === 36 && i >= 2 ? '#d93a1f' : '#c9a46a');
+      crx[s].classList.toggle('hide', !(i === 7 && s >= 36 && s <= 40));
+    }
+  };
+  FA.player('#a1', { steps, render, interval: 3000 });
+}
+</script>
+</body>
+</html>

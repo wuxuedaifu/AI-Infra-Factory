@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nsight Compute · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .bar{transform-box:fill-box;transform-origin:left center;transition:transform .9s cubic-bezier(.4,.1,.2,1)}
+#a1 .pnl{transition:opacity .5s}
+#a1 .frame{transition:stroke .4s,stroke-width .4s}
+#a1 .dot{transition:transform 1.2s cubic-bezier(.4,.1,.2,1),opacity .5s}
+#a1 .rp{transition:fill .3s}
+#a1 .hide{opacity:0}
+#a1 .dim{opacity:.18}
+</style>
+</head>
+<body data-topic="nsight-compute">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">监控录像（Nsight Systems）告诉厂长：整条线上最拖时间的是 3 号冲压机。可录像只看得到“它很慢”，看不到“为什么慢”。于是把这台机器送去<b>全面体检</b>：拆开外壳接上传感器，让它把同一批活<b>反复做好几遍</b>（每遍只能接一部分传感器），最后出一份体检报告。</p>
+    <p class="zh">报告第一页只问一个问题：<b>它是被“手速”卡住，还是被“送料”卡住？</b>机器的加工能力只用了 15%，传送带却跑到 85%——它不是干活慢，是一直在<b>等料</b>。往后翻：工人停下来的原因第一名是“等仓库来货”（Long Scoreboard）；每份料都现从远处仓库取，用一次就扔，工作台空着没用。处方很清楚：把一整块料先搬到工作台上让全班组反复用（shared memory tiling），抽屉错开一格免得打架（padding 避免 bank conflict）。复查时传送带降到 30%，加工能力升到 48%，这批活从 47 ms 缩到 15 ms（示意数字）。</p>
+    <p class="en">The CCTV (Nsight Systems) told the plant manager that stamping press #3 takes the most time. But CCTV only shows <i>that</i> it is slow, not <i>why</i>. So the machine goes for a <b>full medical check-up</b>: open the casing, attach sensors, make it <b>repeat the same batch several times</b> (only some sensors fit per run), then print a report.</p>
+    <p class="en">Page one asks one question: <b>is it limited by its hands or by its supply?</b> The machine uses 15% of its processing power while the conveyor runs at 85%. It isn't slow at work; it is <b>waiting for material</b>. Further in: the top reason workers stop is “waiting for the warehouse” (Long Scoreboard). Every piece is fetched from the distant warehouse, used once and dropped; the workbench sits empty. The prescription is clear: bring a whole block of material onto the workbench for the crew to reuse (shared-memory tiling), and shift the drawers by one so they don't clash (padding against bank conflicts). At the follow-up, the conveyor drops to 30%, processing rises to 48%, and the batch takes 15 ms instead of 47 ms (illustrative numbers).</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>Nsight Compute</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">送一台机器去体检</span><span class="en">Send one machine for a check-up</span></td><td><code>ncu -k &lt;kernel&gt; --launch-count 1</code></td><td><span class="zh">只查 nsys 选出的少数 kernel</span><span class="en">Only the few kernels nsys picked</span></td></tr>
+      <tr><td><span class="zh">同一批活反复做几遍</span><span class="en">Repeat the batch several times</span></td><td>Kernel replay</td><td><span class="zh">计数器一次采不完，运行时间会被放大很多倍</span><span class="en">Counters don't fit in one pass; runs get many times slower</span></td></tr>
+      <tr><td><span class="zh">报告第一页：手速 vs 送料</span><span class="en">Page one: hands vs supply</span></td><td>GPU Speed Of Light (SM % / Memory %)</td><td><span class="zh">离哪个上限更近</span><span class="en">Which ceiling is closer</span></td></tr>
+      <tr><td><span class="zh">机器速度 vs 传送带速度图</span><span class="en">Machine vs conveyor chart</span></td><td>Roofline</td><td><span class="zh">算术强度决定撞哪面墙</span><span class="en">Arithmetic intensity picks the wall</span></td></tr>
+      <tr><td><span class="zh">仓库 / 中转仓 / 工作台流量</span><span class="en">Warehouse / depot / workbench traffic</span></td><td>Memory Workload Analysis (DRAM / L2 / L1 / Shared)</td><td><span class="zh">命中率、合并、bank conflict</span><span class="en">Hit rates, coalescing, bank conflicts</span></td></tr>
+      <tr><td><span class="zh">车间里能同时站几排工人</span><span class="en">How many rows fit in the workshop</span></td><td>Occupancy (theoretical / achieved, limiter)</td><td><span class="zh">用来藏延迟，不是 KPI</span><span class="en">Hides latency; not a KPI</span></td></tr>
+      <tr><td><span class="zh">工人为什么停手</span><span class="en">Why workers stop</span></td><td>Warp State / Stall reasons</td><td><span class="zh">Long Scoreboard = 等全局内存</span><span class="en">Long Scoreboard = waiting on global memory</span></td></tr>
+      <tr><td><span class="zh">每个动作的耗时清单</span><span class="en">Per-motion time sheet</span></td><td>Source Counters (SASS / 源码行)</td><td><span class="zh">定位到具体代码行</span><span class="en">Points to the exact source line</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：读一份 kernel 体检报告</span><span class="en">Animation: reading one kernel check-up report</span></h2>
+  <p class="zh">病人：A100 40GB 上一个 4096×4096 FP32 朴素矩阵乘 kernel。所有读数都是示意数字，但彼此自洽：SOL 百分比、Roofline 位置、DRAM 字节数和耗时都按 A100 FP32 屋顶（19.5 TFLOPS、1,555 GB/s）推算。</p>
+  <p class="en">Patient: a naive 4096×4096 FP32 matmul kernel on an A100 40GB. All readings are illustrative but self-consistent: SOL percentages, roofline position, DRAM bytes and time are all derived from the A100 FP32 roofs (19.5 TFLOPS, 1,555 GB/s).</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 450" role="img" aria-label="Nsight Compute report animation">
+      <g id="nc-left"></g>
+      <g id="nc-panels"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>Nsight Compute（ncu）</b>是 NVIDIA 的 kernel 级分析器：读取 GPU 硬件性能计数器（经 CUPTI），给出吞吐、访存、调度、指令级的指标，并能把耗时对应到 PTX/SASS 和源码行。它回答 Nsight Systems 回答不了的问题：<b>这个 kernel 为什么慢</b>。旧工具 nvprof / Visual Profiler 不支持计算能力 8.0（Ampere）及以上的 GPU，NVIDIA 建议迁移到 Nsight Systems + Nsight Compute。</p>
+  <p class="en"><b>Nsight Compute (ncu)</b> is NVIDIA's kernel-level profiler. It reads GPU hardware counters (via CUPTI), reports throughput, memory, scheduling and instruction metrics, and maps cost to PTX/SASS and source lines. It answers what Nsight Systems can't: <b>why is this kernel slow</b>. The legacy nvprof / Visual Profiler don't support compute capability 8.0 (Ampere) and newer; NVIDIA recommends moving to Nsight Systems + Nsight Compute.</p>
+  <h3><span class="zh">读报告的顺序</span><span class="en">Order to read the report</span></h3>
+  <ol class="zh">
+    <li><b>Speed Of Light：</b>SM 吞吐 % 与 Memory 吞吐 %，哪一个接近峰值。</li>
+    <li><b>Roofline：</b>算术强度 AI = FLOPs / Bytes 落在屋脊点左边（带宽墙）还是右边（算力墙）。</li>
+    <li><b>Memory Workload：</b>DRAM / L2 / L1 / Shared 各层流量、命中率、合并访问、bank conflict。</li>
+    <li><b>Scheduler / Warp State：</b>每周期有多少 eligible warp、发射槽忙不忙、主要 stall 原因。</li>
+    <li><b>Occupancy：</b>理论与实际值，以及是被寄存器、Shared Memory 还是 Block 数限制。</li>
+    <li><b>Source / SASS：</b>热点指令对应哪一行代码。</li>
+  </ol>
+  <ol class="en">
+    <li><b>Speed Of Light:</b> SM throughput % vs memory throughput %: which is near its peak?</li>
+    <li><b>Roofline:</b> does AI = FLOPs / bytes sit left of the ridge point (bandwidth wall) or right of it (compute wall)?</li>
+    <li><b>Memory Workload:</b> traffic and hit rates per level (DRAM / L2 / L1 / shared), coalescing, bank conflicts.</li>
+    <li><b>Scheduler / Warp State:</b> eligible warps per cycle, how busy the issue slots are, top stall reasons.</li>
+    <li><b>Occupancy:</b> theoretical vs achieved, and whether registers, shared memory or block count limit it.</li>
+    <li><b>Source / SASS:</b> which source line the hot instructions belong to.</li>
+  </ol>
+  <h3><span class="zh">判断 memory-bound 还是 compute-bound</span><span class="en">Deciding memory-bound vs compute-bound</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">报告长这样</span><span class="en">Report shows</span></th><th><span class="zh">结论</span><span class="en">Verdict</span></th><th><span class="zh">优化方向</span><span class="en">Direction</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">Memory % 高、SM % 低；LSU 管线忙、FMA 闲；AI &lt; 屋脊点</span><span class="en">Memory % high, SM % low; LSU busy, FMA idle; AI &lt; ridge</span></td><td>Memory-bound</td><td><span class="zh">减少字节：融合、tiling 复用、合并访问、向量化、低精度</span><span class="en">Move fewer bytes: fusion, tiling reuse, coalescing, vector loads, lower precision</span></td></tr>
+      <tr><td><span class="zh">SM % 高；FMA/Tensor 管线忙；AI &gt; 屋脊点</span><span class="en">SM % high; FMA/Tensor pipes busy; AI &gt; ridge</span></td><td>Compute-bound</td><td><span class="zh">Tensor Core、低精度、减少冗余指令、更好的算法</span><span class="en">Tensor Cores, lower precision, fewer redundant instructions, better algorithm</span></td></tr>
+      <tr><td><span class="zh">两者都低（比如都 &lt; 60%）</span><span class="en">Both low (say &lt; 60%)</span></td><td>Latency / launch-bound</td><td><span class="zh">看 stall、eligible warp、occupancy、grid 太小、尾波、依赖链</span><span class="en">Check stalls, eligible warps, occupancy, tiny grid, tail effect, dependency chains</span></td></tr>
+    </tbody>
+  </table></div>
+  <div class="formula">AI = FLOPs / Bytes<sub>DRAM</sub> &nbsp;&nbsp; P ≤ min(P<sub>peak</sub>, AI × BW) &nbsp;&nbsp; AI<sub>ridge</sub> = P<sub>peak</sub> / BW</div>
+  <h3><span class="zh">常看的指标与 stall 原因</span><span class="en">Metrics and stall reasons worth knowing</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">指标</span><span class="en">Metric</span></th><th><span class="zh">含义</span><span class="en">Meaning</span></th><th><span class="zh">怎么读</span><span class="en">How to read it</span></th></tr></thead>
+    <tbody>
+      <tr><td>Executed IPC (Elapsed)</td><td><span class="zh">全程平均每周期执行指令数</span><span class="en">Instructions per cycle over the run</span></td><td><span class="zh">和架构的每周期发射上限比</span><span class="en">Compare with the per-cycle issue limit of the arch</span></td></tr>
+      <tr><td>SM Busy %</td><td><span class="zh">SM 忙碌时间比例</span><span class="en">Share of time SMs are busy</span></td><td><span class="zh">低说明 SM 常闲（grid 太小、尾波、等待）</span><span class="en">Low: SMs often idle (small grid, tail, waits)</span></td></tr>
+      <tr><td>Issue Slots Busy %</td><td><span class="zh">warp 调度器发射槽利用率</span><span class="en">Warp scheduler issue-slot use</span></td><td><span class="zh">低说明缺少可发射的 warp</span><span class="en">Low: too few eligible warps</span></td></tr>
+      <tr><td>L1/TEX Hit · L2 Hit</td><td><span class="zh">缓存命中率</span><span class="en">Cache hit rates</span></td><td><span class="zh">低命中 = 更多流量落到下一级</span><span class="en">Low hit rate = more traffic to the next level</span></td></tr>
+      <tr><td>Long Scoreboard</td><td><span class="zh">等全局内存（L1TEX）结果</span><span class="en">Waiting on global memory (L1TEX)</span></td><td><span class="zh">提高局部性、用 Shared Memory</span><span class="en">Improve locality, use shared memory</span></td></tr>
+      <tr><td>Short Scoreboard</td><td><span class="zh">等 Shared Memory / 特殊数学单元</span><span class="en">Waiting on shared memory / special math</span></td><td><span class="zh">减少 bank conflict、特殊函数</span><span class="en">Cut bank conflicts, special functions</span></td></tr>
+      <tr><td>Barrier (Sync)</td><td><span class="zh">在 <code>__syncthreads()</code> 等人</span><span class="en">Waiting at <code>__syncthreads()</code></span></td><td><span class="zh">负载均衡、减少同步点</span><span class="en">Balance work, fewer barriers</span></td></tr>
+      <tr><td>register spilling</td><td><span class="zh">编译时 <code>nvcc -Xptxas -v</code> 报 spill stores/loads；报告里出现 local memory 流量</span><span class="en"><code>nvcc -Xptxas -v</code> reports spill stores/loads; the report shows local-memory traffic</span></td><td><code>__launch_bounds__</code>, <code>-maxrregcount</code></td></tr>
+    </tbody>
+  </table></div>
+  <ul class="zh">
+    <li><b>面试点：</b>看 Pipe Utilization——粗略地说，FMA/ALU/Tensor 管线高而 LSU（访存指令）低偏计算密集，反之偏访存密集，再用 Memory 吞吐确认。大模型训练里多数 kernel（除 GEMM/Attention 主体外）是访存密集，优化访存比优化计算更重要。</li>
+    <li><b>不要把单个 stall 百分比当根因。</b>某类 stall 高有时只是另一个瓶颈的结果，要结合吞吐、eligible warp 和源码一起解释。</li>
+    <li><b>Occupancy 不是 KPI。</b>更多寄存器 / Shared Memory 可能换来更少访存和更高吞吐；最终以 kernel 时间和端到端时间为准。</li>
+    <li><b>Replay 的代价：</b>时间放大、cache 状态与自然运行不同、有副作用的 kernel 要小心。只用它解释机制，不拿它当吞吐基准。</li>
+    <li><b>权限：</b>出现 <code>ERR_NVGPUCTRPERM</code> 时由管理员按安全策略开放计数器；无法开放就只用 nsys 和墙钟证据，不要声称验证了 stall 原因。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Interview point:</b> look at pipe utilization. Roughly, FMA/ALU/Tensor pipes high and LSU (load/store) low leans compute-bound; the reverse leans memory-bound; confirm with memory throughput. In LLM training most kernels (apart from the GEMM/attention core) are memory-bound, so fixing memory access matters more than fixing math.</li>
+    <li><b>Don't treat one stall percentage as the root cause.</b> A high stall class can be a side effect of another bottleneck; read it together with throughput, eligible warps and source.</li>
+    <li><b>Occupancy is not a KPI.</b> More registers / shared memory can mean less memory traffic and higher throughput. Kernel time and end-to-end time decide.</li>
+    <li><b>Replay has costs:</b> inflated time, cache state unlike a natural run, care needed with kernels that have side effects. Use it to explain mechanisms, never as a throughput benchmark.</li>
+    <li><b>Permissions:</b> on <code>ERR_NVGPUCTRPERM</code>, ask an admin to enable counters per security policy. If that's impossible, rely on nsys and wall-clock evidence and don't claim you verified stall reasons.</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：只抓一个 kernel，再用 Roofline 算方向</span><span class="en">Example: capture one kernel, then do the roofline sums</span></h2>
+  <pre><code># only the first kernel inside the NVTX push/pop range "attn_fwd"
+ncu --nvtx --nvtx-include "attn_fwd/" \
+    --set full --launch-count 1 -o one_kernel \
+    python train.py
+
+# quick focused sections instead of the full set
+ncu --section SpeedOfLight --section MemoryWorkloadAnalysis \
+    --section Occupancy --section LaunchStats -k matmul -o focused ./app
+
+# before/after with the same metrics (check names with: ncu --query-metrics)
+ncu --metrics sm__throughput.avg.pct_of_peak_sustained_elapsed,\
+dram__throughput.avg.pct_of_peak_sustained_elapsed,\
+dram__bytes_read.sum,\
+l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum \
+    -k matmul -o before ./matmul_naive</code></pre>
+  <p class="zh"><b>屋脊点（A100 40GB）：</b>FP32 19.5 TFLOPS / 1.555 TB/s ≈ <b>12.5 FLOP/B</b>；BF16 Tensor Core 312 TFLOPS / 1.555 TB/s ≈ <b>200 FLOP/B</b>。</p>
+  <p class="en"><b>Ridge points (A100 40GB):</b> FP32 19.5 TFLOPS / 1.555 TB/s ≈ <b>12.5 FLOP/B</b>; BF16 Tensor Core 312 TFLOPS / 1.555 TB/s ≈ <b>200 FLOP/B</b>.</p>
+  <p class="zh"><b>向量加法 FP32：</b>每元素 1 次加法，读 2 × 4 B、写 4 B → AI = 1 / 12 ≈ 0.083 FLOP/B，远在屋脊点左边。可达上限 ≈ 0.083 × 1555 GB/s ≈ 130 GFLOP/s，只有 FP32 峰值的约 0.7%——它注定是 memory-bound，体检报告里 Memory % 接近 90% 就已经“很健康”，再调 block 大小也没用。</p>
+  <p class="en"><b>FP32 vector add:</b> 1 add per element, read 2 × 4 B and write 4 B → AI = 1 / 12 ≈ 0.083 FLOP/B, far left of the ridge. Ceiling ≈ 0.083 × 1555 GB/s ≈ 130 GFLOP/s, about 0.7% of FP32 peak. It is memory-bound by nature; Memory % near 90% already means “healthy”, and tuning block size won't help.</p>
+  <p class="zh"><b>GEMM 4096³ BF16：</b>FLOPs = 2N³ ≈ 1.37 × 10¹¹；最少字节 = 3 × N² × 2 B ≈ 100.7 MB → AI ≈ 1365 FLOP/B，远在 200 右边，是 compute-bound。若报告显示 SM % 很低，问题在 kernel 实现（没走 Tensor Core、tiling 差），而不是带宽。</p>
+  <p class="en"><b>GEMM 4096³ in BF16:</b> FLOPs = 2N³ ≈ 1.37 × 10¹¹; minimum bytes = 3 × N² × 2 B ≈ 100.7 MB → AI ≈ 1365 FLOP/B, far right of 200: compute-bound. If the report shows low SM %, the kernel implementation is at fault (no Tensor Cores, poor tiling), not bandwidth.</p>
+  <p class="zh"><b>动画里的读数是怎么来的（示意）：</b>4096³ FP32 GEMM 的 FLOPs = 2 × 4096³ ≈ 1.37 × 10¹¹。朴素版 SM 15% → 0.15 × 19.5 ≈ 2.93 TFLOP/s → 耗时 ≈ 1.37×10¹¹ / 2.93×10¹² ≈ 46.9 ms；DRAM 85% → 0.85 × 1,555 GB/s × 46.9 ms ≈ 62 GB，AI ≈ 1.37×10¹¹ / 62 GB ≈ 2.2 FLOP/B。tiled 版 SM 48% → 9.36 TFLOP/s → 14.7 ms；DRAM 30% → 0.30 × 1,555 × 14.7 ms ≈ 6.9 GB，AI ≈ 20 FLOP/B（越过屋脊点 12.5）。读法：DRAM 字节降到约 1/9 说明复用生效；SM 上升说明时间更多花在计算上。下一步是 Tensor Core（TF32/BF16）和寄存器级 tiling。</p>
+  <p class="en"><b>Where the animation's readings come from (illustrative):</b> a 4096³ FP32 GEMM has 2 × 4096³ ≈ 1.37 × 10¹¹ FLOPs. Naive: SM 15% → 0.15 × 19.5 ≈ 2.93 TFLOP/s → time ≈ 1.37×10¹¹ / 2.93×10¹² ≈ 46.9 ms; DRAM 85% → 0.85 × 1,555 GB/s × 46.9 ms ≈ 62 GB, so AI ≈ 1.37×10¹¹ / 62 GB ≈ 2.2 FLOP/B. Tiled: SM 48% → 9.36 TFLOP/s → 14.7 ms; DRAM 30% → 0.30 × 1,555 × 14.7 ms ≈ 6.9 GB, AI ≈ 20 FLOP/B (past the 12.5 ridge). Reading: DRAM bytes fall to about 1/9, so reuse works; higher SM % means more time goes into math. Next steps: Tensor Cores (TF32/BF16) and register-level tiling.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>对整个训练脚本跑 <code>--set full</code>。</b>每个 kernel 都要 replay，任务极慢、报告巨大。用 nsys 选 kernel，用 <code>-k</code>、<code>--nvtx-include</code>、<code>--launch-count</code> 限定。</li>
+    <li><b>Occupancy 没到 100% 就调大 block。</b>可能引发寄存器 spill、cache 争抢，反而更慢。</li>
+    <li><b>拿 ncu 下的时间当性能结果。</b>replay 与 cache 重置改变了执行；速度用无 Profiler 的基准测。</li>
+    <li><b>对 memory-bound kernel 去优化算术指令。</b>贴着带宽墙时，只有少搬字节才有用。</li>
+    <li><b>照抄别人机器上的 metric 名称。</b>不同架构和工具版本的 counter 不同，先 <code>ncu --query-metrics</code> / <code>--list-sections</code>。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Running <code>--set full</code> on the whole training script.</b> Every kernel gets replayed: extremely slow, huge reports. Pick kernels with nsys and limit with <code>-k</code>, <code>--nvtx-include</code>, <code>--launch-count</code>.</li>
+    <li><b>Raising block size because occupancy isn't 100%.</b> Can cause register spills and cache contention and make it slower.</li>
+    <li><b>Reporting times measured under ncu.</b> Replay and cache resets change execution; measure speed without a profiler.</li>
+    <li><b>Optimizing arithmetic in a memory-bound kernel.</b> On the bandwidth wall, only moving fewer bytes helps.</li>
+    <li><b>Copying metric names from someone else's machine.</b> Counters differ by architecture and tool version; check <code>ncu --query-metrics</code> / <code>--list-sections</code>.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：你的 kernel 是计算密集还是访存密集？怎么判断？</span><span class="en">Interview: is your kernel compute- or memory-bound, and how do you know?</span></summary><div>
+    <p class="zh">先算 AI 和屋脊点给出方向；再看 ncu 的 Speed Of Light（SM % vs Memory %）和 Pipe Utilization（FMA/Tensor vs LSU）；用 Memory Workload 确认实际 DRAM 字节是否符合预期。两边都低则是延迟 / launch 受限，去看 stall 与 eligible warp。最后改一个变量复测。</p>
+    <p class="en">Compute AI and the ridge point for direction; then read ncu's Speed Of Light (SM % vs memory %) and pipe utilization (FMA/Tensor vs LSU); confirm with Memory Workload that real DRAM bytes match expectations. If both are low, it is latency/launch-bound: look at stalls and eligible warps. Then change one variable and re-measure.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：为什么 Nsight Compute 很慢？</span><span class="en">Interview: why is Nsight Compute so slow?</span></summary><div>
+    <p class="zh">很多硬件计数器不能一次采完，工具要保存/恢复内存并多次 replay kernel；full set、多个 kernel、大显存占用和首次 context 配置都会叠加开销。</p>
+    <p class="en">Many hardware counters can't be collected in one pass, so the tool saves/restores memory and replays the kernel several times. The full set, many kernels, large memory footprints and first-time context setup all add up.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：Roofline 说是 memory-bound，下一步一定是提高 occupancy 吗？</span><span class="en">Interview: roofline says memory-bound; is raising occupancy the next step?</span></summary><div>
+    <p class="zh">不一定。先减少数据搬运：融合 kernel、提高复用（tiling）、改布局、合并访问、向量化加载。Occupancy 只影响藏延迟的能力，消除不了多余的字节。</p>
+    <p class="en">Not necessarily. First move fewer bytes: fuse kernels, increase reuse (tiling), change layout, coalesce, vectorize loads. Occupancy only affects how well latency is hidden; it can't remove unnecessary bytes.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">Nsight Compute 是单台机器的体检报告：第一页先看“手速”（SM %）和“送料”（Memory %）谁先到顶，再看工人为什么停手。</p>
+  <p class="en">Nsight Compute is one machine's check-up: on page one see whether the hands (SM %) or the supply (memory %) hit the ceiling first, then read why the workers stop.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="nsight-systems,roofline,occupancy,shared-memory,coalescing,optimization-method"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html">Nsight Compute Kernel Profiling Guide</a> — NVIDIA</li><li><a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/">CUDA C++ Best Practices Guide</a> — NVIDIA</li><li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/">CUDA C++ Programming Guide</a> — NVIDIA</li><li>Roofline: An Insightful Visual Performance Model for Multicore Architectures — S. Williams, A. Waterman, D. Patterson, Communications of the ACM, 2009</li><li><a href="https://www.nvidia.com/en-us/data-center/a100/">NVIDIA A100 Tensor Core GPU (specifications)</a> — NVIDIA</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const left = document.getElementById('nc-left'), pan = document.getElementById('nc-panels');
+  const DEPT = '#c2410c', RED = '#d93a1f', BLUE = '#1d5fd6', GRN = '#15803d', STEEL = '#22313f', GRY = '#9aa6b2';
+  const mono = 'ui-monospace,Menlo,monospace';
+  // ---------- left: the patient ----------
+  S('rect', { x: 30, y: 22, width: 170, height: 92, rx: 10, fill: STEEL }, left);
+  S('rect', { x: 46, y: 36, width: 60, height: 40, rx: 4, fill: '#ffc400' }, left);
+  S('rect', { x: 56, y: 76, width: 40, height: 22, fill: '#5b6570' }, left);
+  [0, 1].forEach(k => { S('circle', { cx: 140 + k * 36, cy: 54, r: 13, fill: '#ffffff' }, left); S('line', { x1: 140 + k * 36, y1: 54, x2: 140 + k * 36 + (k ? -7 : 8), y2: 46, stroke: RED, 'stroke-width': 2.5 }, left); });
+  S('rect', { x: 124, y: 80, width: 64, height: 12, rx: 3, fill: '#5b6570' }, left);
+  // sensor wires
+  S('text', { x: 115, y: 134, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: 'currentColor', style: 'font-family:' + mono, text: 'matmul_naive' }, left);
+  const rps = [0, 1, 2, 3, 4, 5].map(k => S('circle', { class: 'rp', cx: 42 + k * 30, cy: 158, r: 9, fill: '#ffffff', stroke: DEPT, 'stroke-width': 2 }, left));
+  const rpLbl = S('text', { x: 115, y: 186, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor' }, left);
+  // diagnosis card
+  S('rect', { x: 14, y: 200, width: 216, height: 240, rx: 10, fill: '#fff8d6', stroke: '#1b2026' }, left);
+  const dT = S('text', { x: 26, y: 224, 'font-size': 13.5, 'font-weight': 700, fill: DEPT }, left);
+  const dL = [0, 1, 2, 3, 4, 5, 6, 7].map(k => S('text', { x: 26, y: 250 + k * 23, 'font-size': 12.5, fill: '#1b2026' }, left));
+  // ---------- panels ----------
+  const panels = [];
+  const panel = (x, y, w, h, title) => {
+    const g = S('g', { class: 'pnl' }, pan);
+    const f = S('rect', { class: 'frame', x, y, width: w, height: h, rx: 8, fill: '#ffffff', stroke: GRY, 'stroke-width': 1.2 }, g);
+    S('rect', { x, y, width: w, height: 24, rx: 8, fill: STEEL }, g);
+    S('rect', { x, y: y + 14, width: w, height: 10, fill: STEEL }, g);
+    S('text', { x: x + 10, y: y + 17, 'font-size': 12.5, 'font-weight': 700, fill: '#ffffff', text: title }, g);
+    panels.push({ g, f });
+    return g;
+  };
+  const bar = (g, x, y, w, h, c) => { S('rect', { x, y, width: w, height: h, rx: 3, fill: '#e6e9ed' }, g); return S('rect', { class: 'bar', x, y, width: w, height: h, rx: 3, fill: c }, g); };
+  const txt = (g, x, y, s, o) => S('text', Object.assign({ x, y, 'font-size': 12.5, fill: '#1b2026', text: s }, o || {}), g);
+  // A: SOL
+  const A = panel(245, 12, 320, 132, 'GPU Speed Of Light');
+  txt(A, 257, 64, 'Compute (SM)'); txt(A, 257, 104, 'Memory (DRAM)');
+  const solC = bar(A, 360, 52, 140, 16, BLUE), solM = bar(A, 360, 92, 140, 16, RED);
+  const solCt = txt(A, 508, 65, '', { 'font-weight': 700 }), solMt = txt(A, 508, 105, '', { 'font-weight': 700 });
+  const solV = txt(A, 257, 134, '', { 'font-weight': 700, fill: RED });
+  // B: Roofline (A100 FP32: 19.5 TFLOPS, 1.555 TB/s)
+  const B = panel(580, 12, 310, 204, 'Roofline (A100 FP32)');
+  const OX = 625, OY = 190, px = ai => OX + 50 * (Math.log10(ai) + 2), py = p => OY - 34 * (Math.log10(p) + 2);
+  S('line', { x1: OX, y1: OY, x2: 880, y2: OY, stroke: '#1b2026' }, B); S('line', { x1: OX, y1: OY, x2: OX, y2: 46, stroke: '#1b2026' }, B);
+  txt(B, 878, 140, 'AI (FLOP/B) →', { 'text-anchor': 'end', 'font-size': 11 });
+  txt(B, 586, 52, 'TFLOP/s', { 'font-size': 11 });
+  [[0.1, '0.1'], [1, '1'], [10, '10'], [100, '100']].forEach(([v, s]) => txt(B, px(v), OY + 12, s, { 'text-anchor': 'middle', 'font-size': 10.5 }));
+  [[0.1, '0.1'], [1, '1'], [10, '10']].forEach(([v, s]) => txt(B, OX - 4, py(v) + 4, s, { 'text-anchor': 'end', 'font-size': 10.5 }));
+  const ridge = 19.5 / 1.555;
+  S('path', { d: `M${px(0.05)} ${py(0.05 * 1.555)} L${px(ridge)} ${py(19.5)} L${px(800)} ${py(19.5)}`, stroke: DEPT, 'stroke-width': 3, fill: 'none' }, B);
+  S('line', { x1: px(ridge), y1: py(19.5), x2: px(ridge), y2: OY, stroke: GRY, 'stroke-dasharray': '3 3' }, B);
+  txt(B, px(ridge) + 4, OY - 6, 'ridge ≈ 12.5', { 'font-size': 11, fill: '#5b6570' });
+  txt(B, px(0.12), py(0.6) - 4, 'memory roof', { 'font-size': 11, fill: DEPT, transform: `rotate(-34 ${px(0.12)} ${py(0.6) - 4})` });
+  txt(B, px(60), py(19.5) - 6, 'compute roof', { 'font-size': 11, fill: DEPT, 'text-anchor': 'middle' });
+  const dotG = S('g', { class: 'dot' }, B);
+  S('circle', { cx: 0, cy: 0, r: 7, fill: RED, stroke: '#ffffff', 'stroke-width': 2 }, dotG);
+  const dotT = S('text', { x: 10, y: 4, 'font-size': 11.5, 'font-weight': 700, fill: RED }, dotG);
+  const before = { ai: 2.2, p: 2.93 }, after = { ai: 20.1, p: 9.36 }; // derived from SOL % on A100 FP32
+  // C: memory workload
+  const C = panel(245, 156, 320, 118, 'Memory Workload Analysis');
+  txt(C, 257, 202, 'DRAM throughput');
+  const memD = bar(C, 380, 191, 120, 14, RED); const memDt = txt(C, 508, 203, '', { 'font-weight': 700 });
+  txt(C, 257, 232, 'DRAM bytes · time');
+  const bankT = txt(C, 420, 232, '', { 'font-weight': 700, fill: RED, style: 'font-family:' + mono });
+  const memN = txt(C, 257, 262, '', { 'font-size': 12, fill: '#5b6570' });
+  // D: occupancy
+  const D = panel(245, 286, 320, 152, 'Occupancy');
+  txt(D, 257, 334, 'Theoretical'); txt(D, 257, 368, 'Achieved');
+  const ocT = bar(D, 350, 323, 150, 14, BLUE), ocA = bar(D, 350, 357, 150, 14, BLUE);
+  const ocTt = txt(D, 508, 335, '', { 'font-weight': 700 }), ocAt = txt(D, 508, 369, '', { 'font-weight': 700 });
+  const ocN = txt(D, 257, 400, '', { 'font-size': 12, fill: '#5b6570' });
+  const ocN2 = txt(D, 257, 422, '', { 'font-size': 12, fill: '#5b6570' });
+  // E: stalls
+  const E = panel(580, 228, 310, 210, 'Warp State: stall reasons');
+  const stallNames = ['Long Scoreboard', 'Barrier', 'MIO Throttle', 'Short Scoreboard', 'Not Selected'];
+  const stB = { b: [52, 12, 9, 7, 5], a: [14, 11, 6, 6, 10] };
+  const stBars = stallNames.map((n, k) => { txt(E, 590, 270 + k * 34, n, { 'font-size': 12 }); return bar(E, 714, 259 + k * 34, 120, 14, k === 0 ? RED : GRY); });
+  const stT = stallNames.map((n, k) => txt(E, 840, 271 + k * 34, '', { 'font-size': 12, 'font-weight': 700 }));
+  const DIAG = [
+    { t: { zh: '挂号：从录像选出病人', en: 'Admission: picked from CCTV' }, l: { zh: ['nsys 显示它在 Critical', 'Path 上、耗时最多。', 'ncu -k matmul_naive', '    --set full -c 1', '计数器一次采不完，', 'kernel 被 replay 多遍。', '所以只查一个 kernel。'], en: ['nsys shows it is on the', 'critical path and costliest.', 'ncu -k matmul_naive', '    --set full -c 1', 'Counters need several', 'passes: the kernel is', 'replayed. One kernel only.'] } },
+    { t: { zh: '第一页：Speed Of Light', en: 'Page 1: Speed Of Light' }, l: { zh: ['SM 只用了 15%，', 'DRAM 已到 85%。', '离“送料”上限近、', '离“手速”上限远。', '→ 初判：memory-bound', '（等料，不是手慢）'], en: ['SM at only 15%,', 'DRAM already at 85%.', 'Close to the supply', 'ceiling, far from the', 'hands ceiling.', '→ first call: memory-bound'] } },
+    { t: { zh: 'Roofline：落在带宽墙下', en: 'Roofline: under the bandwidth wall' }, l: { zh: ['AI ≈ 2.2 FLOP/B，', '在屋脊点 12.5 左边。', '点贴近斜线：', '带宽已快用满。', '想更快只能提高 AI：', '每字节多算几次。'], en: ['AI ≈ 2.2 FLOP/B, left', 'of the 12.5 ridge.', 'The dot hugs the slope:', 'bandwidth nearly maxed.', 'To go faster, raise AI:', 'more math per byte.'] } },
+    { t: { zh: '访存：每个数搬了很多遍', en: 'Memory: each value moved many times' }, l: { zh: ['朴素矩阵乘每算一个 C', '都从显存重读 A 的一行', '和 B 的一列。', '一次 kernel 读了约 62 GB，', '而 A、B 本身只有 128 MB。', '→ 复用严重不足'], en: ['Naive matmul re-reads a', 'row of A and a column', 'of B for every C element.', 'About 62 GB read per run,', 'while A and B are 128 MB.', '→ far too little reuse'] } },
+    { t: { zh: 'Occupancy：不是主要病因', en: 'Occupancy: not the main cause' }, l: { zh: ['理论与实际都不低（示意）。', '再调大 block 帮助不大，', '还可能引发寄存器 spill。', 'Occupancy 只是藏延迟', '的手段，不是 KPI。'], en: ['Theoretical and achieved', 'are both decent (illustr.).', 'Bigger blocks won’t help', 'and may cause spills.', 'Occupancy hides latency;', 'it is not a KPI.'] } },
+    { t: { zh: '工人为什么停手', en: 'Why workers stop' }, l: { zh: ['Long Scoreboard 最高，', '约一半的停顿在等全局', '内存的数据回来。', '与 SOL、Roofline 的', '结论互相印证。'], en: ['Long Scoreboard tops it:', 'about half the stalls wait', 'for global memory.', 'This agrees with SOL and', 'the roofline.'] } },
+    { t: { zh: '诊断与处方', en: 'Diagnosis and prescription' }, l: { zh: ['诊断：memory-bound，', '数据复用不足。', '处方：Shared Memory', '  tiling，块内复用；', '  padding +1 列，', '  避免 bank conflict。', '改完复查同样指标。'], en: ['Diagnosis: memory-bound,', 'too little data reuse.', 'Rx: shared-memory tiling,', '  reuse within a tile;', '  pad +1 column to', '  avoid bank conflicts.', 'Re-check same metrics.'] } },
+    { t: { zh: '复查：同样指标对比', en: 'Follow-up: same metrics' }, l: { zh: ['SM 15% → 48%', 'DRAM 85% → 30%', 'DRAM 62 → 6.9 GB', '46.9 → 14.7 ms (3.2×)', 'AI 上升，点向右上移。', '下一步：Tensor Core、', '寄存器 tiling。'], en: ['SM 15% → 48%', 'DRAM 85% → 30%', 'DRAM 62 → 6.9 GB', '46.9 → 14.7 ms (3.2×)', 'AI up: the dot moves', 'up and right. Next:', 'Tensor Cores, reg tiling.'] } }
+  ];
+  const steps = [
+    { zh: '监控录像（nsys）选出最耗时的 kernel，送去体检。ncu 把它 replay 好几遍，每遍采一部分硬件计数器。', en: 'CCTV (nsys) picks the costliest kernel for a check-up. ncu replays it several times, collecting some hardware counters each pass.' },
+    { zh: '第一页 Speed Of Light：加工能力（SM）15%，传送带（DRAM）85%——机器在等料，初判 memory-bound。', en: 'Page 1, Speed Of Light: processing (SM) 15%, conveyor (DRAM) 85%. The machine waits for material: first call, memory-bound.' },
+    { zh: 'Roofline：算术强度约 2.2 FLOP/B，在屋脊点 12.5 左边，点贴着带宽斜线——被传送带速度卡住。', en: 'Roofline: arithmetic intensity ≈ 2.2 FLOP/B, left of the 12.5 ridge, right on the bandwidth slope. The conveyor is the limit.' },
+    { zh: '访存分析：一次 kernel 从大仓库读了约 62 GB，而 A、B 加起来才 128 MB——每份料被重复搬了几百遍。', en: 'Memory analysis: one run reads about 62 GB from the warehouse while A and B total 128 MB; each piece is hauled hundreds of times.' },
+    { zh: 'Occupancy：车间站的人不少，这不是主要病因。不要为了 100% occupancy 去乱调 block。', en: 'Occupancy: the workshop is reasonably full; this is not the main cause. Don’t chase 100% occupancy by resizing blocks.' },
+    { zh: 'Stall 原因：Long Scoreboard 最高（约 52%），工人大多在等仓库来货，和前几页结论一致。', en: 'Stall reasons: Long Scoreboard is highest (about 52%); workers mostly wait for the warehouse, matching the earlier pages.' },
+    { zh: '诊断：memory-bound、复用不足。处方：Shared Memory tiling 复用数据，padding 错开抽屉，然后复查。', en: 'Diagnosis: memory-bound with poor reuse. Prescription: shared-memory tiling for reuse, padding to stagger drawers, then re-check.' },
+    { zh: '复查：SM 升到 48%，DRAM 降到 30%，读的字节降到约 1/9，耗时 46.9 → 14.7 ms。点越过屋脊点，离算力墙更近。', en: 'Follow-up: SM up to 48%, DRAM down to 30%, bytes read cut to about 1/9, time 46.9 → 14.7 ms. The dot passes the ridge toward the compute roof.' }
+  ];
+  const set = (r, v) => { r.style.transform = `scaleX(${Math.max(0.001, v / 100)})`; };
+  const render = i => {
+    const L = FA.lang(), aft = i === 7;
+    rps.forEach((c, k) => { c.style.transitionDelay = (i === 0 ? k * .35 : 0) + 's'; c.setAttribute('fill', DEPT); });
+    rpLbl.textContent = i === 0 ? (L === 'zh' ? 'replay：同一个 kernel 跑 6 遍' : 'replay: same kernel, 6 passes') : (L === 'zh' ? '6 遍采集完成' : '6 passes collected');
+    // which panels visible / highlighted: A=0 B=1 C=2 D=3 E=4
+    const focus = [-1, 0, 1, 2, 3, 4, -1, -1][i];
+    panels.forEach((p, k) => {
+      const shown = i >= 6 || k + 1 <= i;
+      p.g.classList.toggle('dim', !shown);
+      p.f.setAttribute('stroke', k === focus ? '#ffc400' : GRY);
+      p.f.setAttribute('stroke-width', k === focus ? 4 : 1.2);
+    });
+    const sc = i >= 1 ? (aft ? 48 : 15) : 0, sm = i >= 1 ? (aft ? 30 : 85) : 0;
+    set(solC, sc); set(solM, sm);
+    solCt.textContent = i >= 1 ? sc + '%' : ''; solMt.textContent = i >= 1 ? sm + '%' : '';
+    solV.textContent = i >= 1 ? (aft ? (L === 'zh' ? '→ 更多时间花在计算上' : '→ more time spent on math') : '→ memory-bound') : '';
+    solV.setAttribute('fill', aft ? GRN : RED);
+    const d = aft ? after : before;
+    dotG.style.transform = `translate(${px(d.ai)}px,${py(d.p)}px)`;
+    dotG.classList.toggle('hide', i < 2);
+    dotT.textContent = aft ? 'tiled' : 'naive';
+    set(memD, i >= 3 ? sm : 0); memDt.textContent = i >= 3 ? sm + '%' : '';
+    bankT.textContent = i >= 3 ? (aft ? '6.9 GB · 14.7 ms' : '62 GB · 46.9 ms') : '';
+    bankT.setAttribute('fill', aft ? GRN : RED);
+    memN.textContent = i >= 3 ? (aft ? (L === 'zh' ? 'tile 在 Shared Memory 复用；padding 后 bank conflict = 0' : 'tiles reused in shared memory; 0 bank conflicts (padded)') : (L === 'zh' ? '每个 C 元素都重读整行 A、整列 B' : 'each C element re-reads a row of A and a column of B')) : '';
+    set(ocT, i >= 4 ? 66.7 : 0); set(ocA, i >= 4 ? 61 : 0);
+    ocTt.textContent = i >= 4 ? '66.7%' : ''; ocAt.textContent = i >= 4 ? '61%' : '';
+    ocN.textContent = i >= 4 ? (L === 'zh' ? 'limiter: registers（示意数字）' : 'limiter: registers (illustrative)') : '';
+    ocN2.textContent = i >= 4 ? (L === 'zh' ? '够藏延迟 → 不是主要病因' : 'enough to hide latency → not the cause') : '';
+    const sv = aft ? stB.a : stB.b;
+    stBars.forEach((r, k) => set(r, i >= 5 ? sv[k] * 2 : 0));
+    stT.forEach((t, k) => { t.textContent = i >= 5 ? sv[k] + '%' : ''; });
+    const g = DIAG[i];
+    dT.textContent = g.t[L];
+    dL.forEach((t, k) => { const s = g.l[L][k] || ''; t.textContent = s; t.style.fontFamily = /ncu|--set|→ 0|%/.test(s) && (i === 0 || i === 7) ? mono : ''; t.setAttribute('font-weight', s.startsWith('→') ? 700 : 400); });
+  };
+  FA.player('#a1', { steps, render, interval: 3400 });
+}
+</script>
+</body>
+</html>

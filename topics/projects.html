@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>动手项目路线图 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .hide{opacity:0}
+#a1 .st circle{transition:fill .4s,stroke .4s,r .4s}
+#a1 .st text{transition:opacity .4s}
+#a1 .truck{transform-origin:0 0;transition:transform 1s cubic-bezier(.4,.1,.2,1)}
+.ptab td{font-size:14.5px}
+.ptab td:first-child{white-space:nowrap;font-weight:700}
+.ptab a{white-space:nowrap}
+</style>
+</head>
+<body data-topic="projects">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">新技工进厂，第一天不会让他去管一千个分厂。练兵场有一条<b>由易到难的梯子</b>：先在一台机床上<b>磨几个模具</b>（写最简单的 kernel，测传送带到底多快）；再学会用<b>秒表和监控录像</b>看一条单机产线慢在哪；然后让<b>几个分厂协作</b>做同一张大订单，并亲手量一量城际货运干线的真实速度；接着去<b>接单交付中心</b>压测推理服务；最后在图纸上规划一个<b>千卡集群</b>。</p>
+    <p class="en">A new technician isn't put in charge of a thousand plants on day one. The training ground has a <b>ladder from easy to hard</b>: first <b>grind a few dies</b> on one machine (write the simplest kernels and measure how fast the conveyor really is); then learn to use the <b>stopwatch and CCTV</b> to see why one production line is slow; then get <b>several plants to cooperate</b> on one big order and measure the real speed of the freight lines yourself; then load-test the <b>order fulfillment center</b> (inference serving); and finally plan a <b>1000-GPU cluster</b> on paper.</p>
+    <p class="zh">每一级台阶交的东西都一样：<b>一个可复现的基线、一组数字、一个用公式算出来的“理论上限”、以及实测和上限差多少、为什么</b>。会做这四样，就会做性能工程。</p>
+    <p class="en">Every rung hands in the same things: <b>a reproducible baseline, a set of measured numbers, a theoretical limit worked out from a formula, and how far the measurement is from that limit, and why</b>. If you can do those four things, you can do performance engineering.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">练兵场</span><span class="en">Training ground</span></th><th><span class="zh">项目</span><span class="en">Projects</span></th><th><span class="zh">练的是什么</span><span class="en">What it trains</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">磨第一批模具</span><span class="en">Grinding the first dies</span></td><td>P1–P2</td><td><span class="zh">kernel 基本功、带宽测量、归约</span><span class="en">Kernel basics, bandwidth measurement, reductions</span></td></tr>
+      <tr><td><span class="zh">冲压机与专用模具</span><span class="en">Presses and special dies</span></td><td>P3–P4</td><td><span class="zh">GEMM 分块、Triton 融合、FlashAttention 思想</span><span class="en">GEMM tiling, Triton fusion, the FlashAttention idea</span></td></tr>
+      <tr><td><span class="zh">秒表与监控录像</span><span class="en">Stopwatch and CCTV</span></td><td>P5–P6</td><td><span class="zh">训练一步的时间拆分、MFU 计算与提升</span><span class="en">Splitting a training step, computing and raising MFU</span></td></tr>
+      <tr><td><span class="zh">仓库盘点</span><span class="en">Warehouse audit</span></td><td>P7</td><td><span class="zh">显存预算、重计算</span><span class="en">Memory budget, recomputation</span></td></tr>
+      <tr><td><span class="zh">几个分厂协作</span><span class="en">Plants cooperating</span></td><td>P8, P10</td><td><span class="zh">DDP/FSDP、3D 并行、流水线气泡</span><span class="en">DDP/FSDP, 3D parallelism, pipeline bubbles</span></td></tr>
+      <tr><td><span class="zh">量货运干线</span><span class="en">Measuring the freight lines</span></td><td>P9</td><td><span class="zh">nccl-tests、algbw 与 busbw</span><span class="en">nccl-tests, algbw vs busbw</span></td></tr>
+      <tr><td><span class="zh">接单交付中心</span><span class="en">Order fulfillment center</span></td><td>P11</td><td><span class="zh">TTFT/TPOT、KV Cache 容量、前缀缓存</span><span class="en">TTFT/TPOT, KV-cache capacity, prefix caching</span></td></tr>
+      <tr><td><span class="zh">千卡集群规划图</span><span class="en">1000-GPU plan</span></td><td>P12</td><td><span class="zh">并行布局、通信量、故障与 checkpoint 预算</span><span class="en">Parallel layout, comm volume, failure and checkpoint budget</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：从一台机床到千卡集群</span><span class="en">Animation: from one machine to a 1000-GPU cluster</span></h2>
+  <p class="zh">12 个站按规模排列：上排是单卡 kernel，中排是单卡训练到多卡训练，下排是通信、推理和千卡规划。卡车开到哪一段，那一段亮起来。</p>
+  <p class="en">12 stations ordered by scale: the top row is single-GPU kernels, the middle row goes from single-GPU to multi-GPU training, the bottom row is communication, serving and the 1000-GPU plan. Whichever segment the truck reaches lights up.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 440" role="img" aria-label="Hands-on project ladder route map">
+      <g id="road"></g>
+      <g id="sts"></g>
+      <g id="trk" class="truck">
+        <rect x="-20" y="-34" width="26" height="18" rx="2" fill="#ffc400" stroke="#1b2026"/>
+        <rect x="6" y="-30" width="14" height="14" rx="2" fill="#22313f"/>
+        <circle cx="-12" cy="-14" r="4" fill="#1b2026"/><circle cx="12" cy="-14" r="4" fill="#1b2026"/>
+      </g>
+      <text id="scale" x="450" y="28" text-anchor="middle" font-size="16" font-weight="800" fill="#57534e"></text>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念：12 个项目</span><span class="en">The real concept: 12 projects</span></h2>
+  <p class="zh">每个项目都只用公开工具。硬件：P1–P7 一张 NVIDIA GPU 即可（消费级也行，数字会不同）；P8–P10 需要 2–8 张卡；P12 只需纸笔和脚本。</p>
+  <p class="en">Every project uses only public tools. Hardware: P1–P7 need one NVIDIA GPU (a consumer card works; the numbers will differ); P8–P10 need 2–8 GPUs; P12 needs only paper and a script.</p>
+  <div class="scroll"><table class="ptab">
+    <thead><tr><th>#</th><th><span class="zh">项目与目标</span><span class="en">Project &amp; goal</span></th><th><span class="zh">步骤</span><span class="en">Steps</span></th><th><span class="zh">交付 / 验收</span><span class="en">Deliverable / check</span></th><th><span class="zh">练到的站点</span><span class="en">Stations</span></th></tr></thead>
+    <tbody>
+      <tr><td>P1</td><td><b><span class="zh">向量加法与带宽</span><span class="en">Vector add &amp; bandwidth</span></b><br><span class="zh">写第一个 kernel，测出显存的真实带宽</span><span class="en">Write a first kernel and measure real memory bandwidth</span></td><td><span class="zh">CUDA 写 <code>C=A+B</code>；用 CUDA Event 计时；N 从 2¹⁰ 扫到 2²⁸；算有效带宽 = 12N 字节 / 时间；再试 float4 版本</span><span class="en">Write <code>C=A+B</code> in CUDA; time with CUDA events; sweep N from 2¹⁰ to 2²⁸; effective bandwidth = 12N bytes / time; then try a float4 version</span></td><td><span class="zh">带宽–N 曲线；大 N 时达到规格带宽的多大比例；小 N 时为什么上不去（启动开销）</span><span class="en">Bandwidth vs N plot; fraction of spec bandwidth at large N; why small N can't get there (launch overhead)</span></td><td><a href="cuda-kernel.html">Kernel</a> · <a href="coalescing.html">Coalescing</a> · <a href="memory-hierarchy.html">Memory</a> · <a href="roofline.html">Roofline</a></td></tr>
+      <tr><td>P2</td><td><b><span class="zh">并行求和</span><span class="en">Parallel sum</span></b><br><span class="zh">体会原子操作、Shared Memory 与 warp shuffle</span><span class="en">Feel the cost of atomics, shared memory and warp shuffles</span></td><td><span class="zh">v0 每元素一次全局 <code>atomicAdd</code> → v1 块内 Shared Memory 树形归约 → v2 <code>__shfl_down_sync</code> → 对比 <code>torch.sum</code> / CUB</span><span class="en">v0 one global <code>atomicAdd</code> per element → v1 shared-memory tree per block → v2 <code>__shfl_down_sync</code> → compare with <code>torch.sum</code> / CUB</span></td><td><span class="zh">各版本耗时与带宽；与 FP64 参考值的误差；Nsight Compute 截图说明 v0 慢在哪</span><span class="en">Time and bandwidth per version; error against an FP64 reference; Nsight Compute evidence of why v0 is slow</span></td><td><a href="reduction.html">Reduction</a> · <a href="shared-memory.html">Shared Mem</a> · <a href="warp-simt.html">Warp</a> · <a href="nsight-compute.html">Ncu</a></td></tr>
+      <tr><td>P3</td><td><b><span class="zh">分块 GEMM</span><span class="en">Tiled GEMM</span></b><br><span class="zh">从朴素矩阵乘走到 cuBLAS 的一半以上</span><span class="en">Go from a naive matmul to over half of cuBLAS</span></td><td><span class="zh">朴素 → Shared Memory 分块 → 每线程算多个输出（寄存器分块）→ 向量化加载；每一版都用 Nsight Compute 看 DRAM 流量和 occupancy</span><span class="en">Naive → shared-memory tiles → several outputs per thread (register tiling) → vectorized loads; check DRAM traffic and occupancy in Nsight Compute each time</span></td><td><span class="zh">GFLOP/s 表 + 占 cuBLAS 的百分比；用算术强度解释每一步为什么变快</span><span class="en">GFLOP/s table + % of cuBLAS; explain each speed-up with arithmetic intensity</span></td><td><a href="gemm.html">GEMM</a> · <a href="shared-memory.html">Bank</a> · <a href="occupancy.html">Occupancy</a> · <a href="tensor-core.html">Tensor Core</a></td></tr>
+      <tr><td>P4</td><td><b><span class="zh">Triton：融合 softmax 与迷你 FlashAttention</span><span class="en">Triton: fused softmax &amp; FlashAttention-lite</span></b><br><span class="zh">用高层 DSL 写融合 kernel</span><span class="en">Write fused kernels in a high-level DSL</span></td><td><span class="zh">照 Triton 官方教程写 fused softmax；再写一个只做前向的 attention：按 K/V 分块循环、online softmax，不存 N×N 矩阵；与 <code>F.scaled_dot_product_attention</code> 对比</span><span class="en">Follow the official Triton tutorial for fused softmax; then write a forward-only attention that loops over K/V blocks with online softmax and never stores the N×N matrix; compare with <code>F.scaled_dot_product_attention</code></span></td><td><span class="zh">与 PyTorch 结果的最大误差；不同序列长度下的耗时和峰值显存曲线</span><span class="en">Max error vs PyTorch; time and peak memory across sequence lengths</span></td><td><a href="triton.html">Triton</a> · <a href="kernel-fusion.html">Fusion</a> · <a href="flash-attention.html">FlashAttention</a></td></tr>
+      <tr><td>P5</td><td><b><span class="zh">给一步训练拍片子</span><span class="en">X-ray one training step</span></b><br><span class="zh">GPT-2 small（124M）单卡训练</span><span class="en">GPT-2 small (124M) on one GPU</span></td><td><span class="zh">加 NVTX 标记（数据、前向、反向、优化器）；<code>torch.profiler</code> 看算子表，Nsight Systems 看时间线；找出隐式同步（<code>.item()</code>、打印）和数据等待；一次只改一个变量</span><span class="en">Add NVTX ranges (data, forward, backward, optimizer); read the op table in <code>torch.profiler</code> and the timeline in Nsight Systems; find hidden syncs (<code>.item()</code>, prints) and data waits; change one variable at a time</span></td><td><span class="zh">一步时间的饼图（前后对比）；保存原始 trace 文件</span><span class="en">Pie chart of one step (before/after); raw trace files saved</span></td><td><a href="pytorch-profiler.html">Profiler</a> · <a href="nsight-systems.html">Nsys</a> · <a href="dataloader.html">DataLoader</a> · <a href="eager-overhead.html">Eager</a></td></tr>
+      <tr><td>P6</td><td><b><span class="zh">把 MFU 算出来再提上去</span><span class="en">Compute MFU, then raise it</span></b><br><span class="zh">接着 P5 的模型</span><span class="en">Same model as P5</span></td><td><span class="zh">按 6N + 注意力项算每 token FLOPs；依次打开 BF16 autocast、SDPA/FlashAttention、<code>torch.compile</code>、更大的 batch；每步复测 3 次</span><span class="en">Compute FLOPs per token as 6N plus the attention term; turn on BF16 autocast, SDPA/FlashAttention, <code>torch.compile</code>, a larger batch, one at a time; re-measure 3 times each</span></td><td><span class="zh">MFU 阶梯表；每一项的单独贡献；loss 曲线与基线一致</span><span class="en">MFU ladder table; each change's own contribution; loss curve matches the baseline</span></td><td><a href="mfu.html">MFU</a> · <a href="mixed-precision.html">AMP</a> · <a href="torch-compile.html">compile</a> · <a href="flash-attention.html">FA</a></td></tr>
+      <tr><td>P7</td><td><b><span class="zh">显存预算</span><span class="en">Memory budget</span></b><br><span class="zh">一张卡最多能训多大的模型</span><span class="en">What's the largest model one GPU can train?</span></td><td><span class="zh">先按 16 字节/参数 + 激活估算；再用 <code>torch.cuda.max_memory_allocated</code> 和 memory snapshot 实测；打开激活重计算，看“显存换时间”</span><span class="en">Estimate with 16 bytes/param + activations; measure with <code>torch.cuda.max_memory_allocated</code> and a memory snapshot; enable activation recomputation and see memory traded for time</span></td><td><span class="zh">估算与实测偏差 &lt; 15% 的表格；重计算前后的显存和步时</span><span class="en">Estimate vs measured within 15%; memory and step time with and without recompute</span></td><td><a href="memory-breakdown.html">Memory</a> · <a href="recompute.html">Recompute</a> · <a href="offload.html">Offload</a></td></tr>
+      <tr><td>P8</td><td><b><span class="zh">DDP → FSDP</span><span class="en">DDP → FSDP</span></b><br><span class="zh">2–8 卡扩展，并能断点续训</span><span class="en">Scale to 2–8 GPUs and resume from checkpoints</span></td><td><span class="zh">DDP：扫 <code>bucket_cap_mb</code>，在 Nsight Systems 里看 All-Reduce 和反向是否重叠；FSDP：分片后测每卡显存；用 Distributed Checkpoint 保存、kill 进程、恢复</span><span class="en">DDP: sweep <code>bucket_cap_mb</code> and check in Nsight Systems whether All-Reduce overlaps backward; FSDP: measure per-GPU memory after sharding; save with Distributed Checkpoint, kill the job, resume</span></td><td><span class="zh">扩展效率 = N 卡吞吐 /（N × 单卡吞吐）；恢复后 loss 曲线无缝衔接</span><span class="en">Scaling efficiency = N-GPU throughput / (N × one-GPU throughput); loss curve continues seamlessly after resume</span></td><td><a href="data-parallel.html">DDP</a> · <a href="fsdp.html">FSDP</a> · <a href="comm-overlap.html">Overlap</a> · <a href="checkpoint.html">Ckpt</a></td></tr>
+      <tr><td>P9</td><td><b><span class="zh">量一量货运干线</span><span class="en">Measure the freight lines</span></b><br><span class="zh">用 nccl-tests 测集合通信</span><span class="en">Benchmark collectives with nccl-tests</span></td><td><span class="zh">编译 nccl-tests，跑 <code>all_reduce_perf -b 8 -e 4G -f 2 -g N</code>；先节点内（NVLink/PCIe），再跨节点；对比 <code>NCCL_ALGO=Ring</code> 和 <code>Tree</code>；打开 <code>NCCL_DEBUG=INFO</code> 看用了哪条路径</span><span class="en">Build nccl-tests and run <code>all_reduce_perf -b 8 -e 4G -f 2 -g N</code>; intra-node first (NVLink/PCIe), then across nodes; compare <code>NCCL_ALGO=Ring</code> and <code>Tree</code>; use <code>NCCL_DEBUG=INFO</code> to see which path was taken</span></td><td><span class="zh">busbw–消息大小曲线；与链路规格的比值；小消息看延迟、大消息看带宽</span><span class="en">busbw vs message size; ratio to the link spec; small messages show latency, large ones bandwidth</span></td><td><a href="collectives.html">Collectives</a> · <a href="ring-tree.html">Ring/Tree</a> · <a href="nccl.html">NCCL</a> · <a href="interconnect.html">NVLink</a></td></tr>
+      <tr><td>P10</td><td><b><span class="zh">3D 并行与流水线气泡</span><span class="en">3D parallelism &amp; pipeline bubbles</span></b><br><span class="zh">用 Megatron-LM（或 DeepSpeed）</span><span class="en">With Megatron-LM (or DeepSpeed)</span></td><td><span class="zh">选一个 1–7B 配置；GPU 数 = TP × PP × DP，TP 留在节点内；固定 PP，改 micro-batch 数 m，把实测气泡与 (p−1)/(m+p−1) 对比；记录 MFU</span><span class="en">Pick a 1–7B config; #GPUs = TP × PP × DP with TP inside a node; fix PP, vary the micro-batch count m, compare the measured bubble with (p−1)/(m+p−1); record MFU</span></td><td><span class="zh">气泡–m 曲线（实测 vs 公式）；不同 TP/PP 组合的 MFU 表</span><span class="en">Bubble vs m (measured vs formula); MFU table across TP/PP layouts</span></td><td><a href="tensor-parallel.html">TP</a> · <a href="pipeline-parallel.html">PP</a> · <a href="hybrid-parallel.html">3D</a></td></tr>
+      <tr><td>P11</td><td><b><span class="zh">推理服务压测</span><span class="en">Serving benchmark</span></b><br><span class="zh">vLLM + 一个 7–8B 模型</span><span class="en">vLLM + a 7–8B model</span></td><td><span class="zh">固定输入/输出长度，并发从 1 扫到 64，记 TTFT、TPOT 的 P50/P99 和输出 tokens/s，找“拐点”；用公式算 KV Cache 容量并和引擎日志对比；构造共享前缀的请求，对比前缀缓存开/关</span><span class="en">Fix input/output lengths, sweep concurrency 1→64, record TTFT and TPOT P50/P99 and output tokens/s, find the knee; compute KV-cache capacity by formula and compare with the engine log; build shared-prefix requests and compare prefix caching on/off</span></td><td><span class="zh">吞吐–延迟曲线；在给定 SLO 下的最大并发；容量公式与实测一致</span><span class="en">Throughput–latency curve; max concurrency under a stated SLO; capacity formula matches the log</span></td><td><a href="inference-arch.html">Prefill/Decode</a> · <a href="continuous-batching.html">Batching</a> · <a href="kv-cache.html">KV Cache</a> · <a href="paged-attention.html">Paged</a> · <a href="metrics.html">Metrics</a></td></tr>
+      <tr><td>P12</td><td><b><span class="zh">千卡集群设计练习</span><span class="en">Scale-out design exercise</span></b><br><span class="zh">纸上规划 1024 卡训练 70B</span><span class="en">Plan 70B training on 1024 GPUs on paper</span></td><td><span class="zh">选并行布局（TP 节点内、PP、DP、ZeRO 级别）；算每步每卡通信量和所需带宽；画网络拓扑与放置；按作业 MTBF 和 Young 公式定 checkpoint 间隔；列出慢节点与故障处理</span><span class="en">Choose the layout (TP in-node, PP, DP, ZeRO stage); compute per-GPU communication per step and required bandwidth; draw the network and placement; set the checkpoint interval from job MTBF and Young's formula; list straggler and failure handling</span></td><td><span class="zh">一份 2–4 页设计文档：每个数字都能由前面的公式推出来</span><span class="en">A 2–4 page design doc where every number follows from a formula on the page</span></td><td><a href="cluster-network.html">Network</a> · <a href="hybrid-parallel.html">3D</a> · <a href="zero.html">ZeRO</a> · <a href="high-availability.html">HA</a> · <a href="checkpoint.html">Ckpt</a></td></tr>
+    </tbody>
+  </table></div>
+
+  <h3><span class="zh">所有项目共用的测量纪律</span><span class="en">Measurement rules for every project</span></h3>
+  <ul class="zh">
+    <li><b>先热身再计时</b>：GPU 是异步的，用 CUDA Event 或 <code>torch.cuda.synchronize()</code>；重复多次，报 P50 和 P95，不只报平均值。</li>
+    <li><b>一次只改一个变量</b>，每次都检查正确性（数值误差、loss 曲线）。</li>
+    <li><b>先算上限再优化</b>：带宽上限、算力上限、通信上限，知道离天花板还有多远。</li>
+    <li><b>保存原始数据</b>：命令、版本、trace、JSON，而不只是截图。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Warm up, then time</b>: the GPU is asynchronous, so use CUDA events or <code>torch.cuda.synchronize()</code>; repeat and report P50 and P95, not just the mean.</li>
+    <li><b>Change one variable at a time</b>, and check correctness every time (numerical error, loss curve).</li>
+    <li><b>Work out the limit before optimizing</b>: bandwidth, compute and communication ceilings tell you how much headroom is left.</li>
+    <li><b>Keep raw data</b>: commands, versions, traces, JSON, not just screenshots.</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：P1 和 P6 的“理论上限”怎么算</span><span class="en">Example: working out the limits for P1 and P6</span></h2>
+  <p class="zh"><b>P1 向量加法（示意）。</b>每个元素读 A、B 各 4 字节、写 C 4 字节，共 12 字节。N = 2²⁸ ≈ 2.68×10⁸ 时搬运 12 × 2.68×10⁸ ≈ 3.22 GB。A100 80GB SXM 的规格带宽约 2.0 TB/s，所以理论最短约 3.22 / 2000 ≈ <b>1.6 ms</b>。如果你测到 2.0 ms，有效带宽 ≈ 1.6 TB/s，约为规格的 80%——对简单流式 kernel 来说这是正常水平。</p>
+  <p class="en"><b>P1 vector add (illustrative).</b> Each element reads 4 bytes of A and 4 of B and writes 4 of C: 12 bytes. At N = 2²⁸ ≈ 2.68×10⁸ that's 12 × 2.68×10⁸ ≈ 3.22 GB moved. The A100 80GB SXM spec bandwidth is about 2.0 TB/s, so the floor is about 3.22 / 2000 ≈ <b>1.6 ms</b>. If you measure 2.0 ms, effective bandwidth ≈ 1.6 TB/s, about 80% of spec, which is normal for a simple streaming kernel.</p>
+  <p class="zh"><b>P6 MFU（示意）。</b>GPT-2 small：N ≈ 124M 参数，L = 12 层，d = 768，序列 T = 1024。每个训练 token 的 FLOPs ≈ 6N + 12·L·d·T = 7.44×10⁸ + 1.13×10⁸ ≈ 8.57×10⁸。假设单张 A100（BF16 稠密峰值 312 TFLOPS）上一步处理 16 × 1024 = 16,384 个 token、耗时 0.08 s：吞吐 = 204,800 tokens/s，实际算力 = 204,800 × 8.57×10⁸ ≈ 1.76×10¹⁴ FLOP/s，MFU ≈ 1.76×10¹⁴ / 3.12×10¹⁴ ≈ <b>56%</b>。只用 6N 会算成约 49%，所以报告时要写明用的是哪个公式。</p>
+  <p class="en"><b>P6 MFU (illustrative).</b> GPT-2 small: N ≈ 124M parameters, L = 12 layers, d = 768, sequence T = 1024. Training FLOPs per token ≈ 6N + 12·L·d·T = 7.44×10⁸ + 1.13×10⁸ ≈ 8.57×10⁸. Suppose one step on one A100 (BF16 dense peak 312 TFLOPS) processes 16 × 1024 = 16,384 tokens in 0.08 s: throughput = 204,800 tokens/s, achieved compute = 204,800 × 8.57×10⁸ ≈ 1.76×10¹⁴ FLOP/s, MFU ≈ 1.76×10¹⁴ / 3.12×10¹⁴ ≈ <b>56%</b>. Using 6N alone gives about 49%, so always state which formula you used.</p>
+  <div class="formula">MFU = (FLOPs per token × tokens/s) / (N_gpu × peak FLOP/s)　·　FLOPs/token ≈ 6N + 12·L·d·T</div>
+  <pre><code># P9: nccl-tests, 8 GPUs in one node
+./build/all_reduce_perf -b 8 -e 4G -f 2 -g 8
+# busbw = algbw * 2*(n-1)/n for all-reduce, so it can be compared with the link speed
+NCCL_DEBUG=INFO NCCL_ALGO=Tree ./build/all_reduce_perf -b 8 -e 4G -f 2 -g 8</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>跳级。</b>没做过 P5 就去调 P10 的并行配置，只能凭感觉改参数。</li>
+    <li><b>不同步就计时。</b>kernel 启动是异步的，CPU 计时量到的只是“下单时间”。</li>
+    <li><b>一次打开所有优化。</b>最后说不清每一项贡献多少。</li>
+    <li><b>不算上限。</b>不知道天花板在哪，就不知道 60% 是好是坏。</li>
+    <li><b>只报最好的一次。</b>没有重复和 P95，结论不可信。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Skipping rungs.</b> Tuning P10's parallel layout without having done P5 means changing settings by feel.</li>
+    <li><b>Timing without syncing.</b> Kernel launches are asynchronous; CPU timing only measures “placing the order”.</li>
+    <li><b>Turning on every optimization at once.</b> You can't tell what each one contributed.</li>
+    <li><b>Not working out the limit.</b> Without knowing the ceiling you can't tell whether 60% is good or bad.</li>
+    <li><b>Reporting only the best run.</b> Without repeats and P95, the result isn't credible.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：讲一个你做过的性能优化。</span><span class="en">Interview: walk me through an optimization you did.</span></summary><div>
+    <p class="zh">按“目标 → 基线 → 证据 → 瓶颈 → 改动 → 结果 → 边界”讲：指标怎么定义、在什么硬件上、用什么工具看到了什么、为什么判断它是主瓶颈、改了哪一个变量、快了多少且怎么验证正确性、换个规模是否还成立。每一步都有数字，并能和理论上限对照。</p>
+    <p class="en">Go goal → baseline → evidence → bottleneck → change → result → limits: how the metric is defined, on what hardware, what the tools showed, why that was the main bottleneck, which single variable you changed, how much faster it got and how correctness was checked, and whether it holds at another scale. Numbers at every step, compared against the theoretical limit.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：nccl-tests 里 algbw 和 busbw 有什么区别？</span><span class="en">Interview: what's the difference between algbw and busbw in nccl-tests?</span></summary><div>
+    <p class="zh">algbw = 数据量 / 时间，是“用户看到的”速度；busbw 按算法实际在链路上搬的量做了修正（All-Reduce 乘 2(n−1)/n），因此和卡数无关，可以直接和 NVLink / 网卡的硬件带宽比较。</p>
+    <p class="en">algbw = data size / time, the speed the user sees; busbw corrects for what the algorithm actually moves over the links (×2(n−1)/n for All-Reduce), so it doesn't depend on GPU count and can be compared directly with NVLink or NIC bandwidth.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">练兵场一级一级爬：先磨模具、再拿秒表、再带几个分厂、再量干线、再进交付中心、最后画千卡图纸——每一级都交“基线、实测、上限、差距”。</p>
+  <p class="en">Climb the training ground one rung at a time: grind dies, use the stopwatch, lead several plants, measure the freight lines, run fulfillment, then draw the 1000-GPU plan, and at every rung hand in baseline, measurement, limit and gap.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="interview,perf-loop,mfu,roofline,gemm,triton,fsdp,nccl,kv-cache,cluster-network"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/">CUDA C++ Programming Guide</a> — NVIDIA</li><li><a href="https://triton-lang.org/">Triton documentation and tutorials</a> — OpenAI / Triton project</li><li><a href="https://github.com/NVIDIA/nccl-tests">nccl-tests</a> — NVIDIA (see its PERFORMANCE.md for algbw/busbw)</li><li><a href="https://arxiv.org/abs/2104.04473">Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM</a> — Narayanan et al., 2021</li><li><a href="https://arxiv.org/abs/2309.06180">Efficient Memory Management for Large Language Model Serving with PagedAttention (vLLM)</a> — Kwon et al., 2023</li><li><a href="https://docs.pytorch.org/docs/stable/">PyTorch documentation</a> — torch.profiler, FSDP, Distributed Checkpoint</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const st = [
+    ['向量加法', 'Vector add'], ['并行求和', 'Parallel sum'], ['分块 GEMM', 'Tiled GEMM'], ['Triton 融合', 'Triton fusion'],
+    ['单步剖析', 'Profile a step'], ['MFU 提升', 'Raise MFU'], ['显存预算', 'Memory budget'], ['DDP → FSDP', 'DDP → FSDP'],
+    ['nccl-tests', 'nccl-tests'], ['3D 并行', '3D parallel'], ['推理压测', 'Serving bench'], ['千卡设计', '1024-GPU plan']
+  ];
+  // stations follow the road: row 2 is drawn right to left by pos()
+  const zones = [[0, 1], [2, 3], [4, 5], [6], [7], [8, 9], [10], [11]];
+  const zcol = ['#0f8a8a', '#7a3fd1', '#c2410c', '#b45309', '#15803d', '#0369a1', '#0e7490', '#57534e'];
+  const scale = [['起点：练兵场门口', 'Start: the training-ground gate'], ['1 GPU · 磨第一批模具', '1 GPU · first dies'], ['1 GPU · 冲压机与专用模具', '1 GPU · presses and special dies'], ['1 GPU · 秒表与 MFU', '1 GPU · stopwatch and MFU'], ['1 GPU · 仓库盘点', '1 GPU · warehouse audit'], ['2–8 GPU · 分厂协作', '2–8 GPUs · plants cooperate'], ['2–64 GPU · 干线与 3D 并行', '2–64 GPUs · freight lines and 3D'], ['1–8 GPU · 接单交付中心', '1–8 GPUs · fulfillment center'], ['1024 GPU · 图纸上的集群', '1024 GPUs · the cluster on paper']];
+  const pos = i => { const r = Math.floor(i / 4), c = r % 2 === 0 ? i % 4 : 3 - (i % 4); return [110 + c * 220, 100 + r * 125]; };
+  const road = document.getElementById('road'), sts = document.getElementById('sts');
+  const d = 'M20 100 L770 100 C 880 100, 880 225, 770 225 L110 225 C 0 225, 0 350, 110 350 L870 350';
+  S('path', { d, fill: 'none', stroke: '#9aa6b2', 'stroke-width': 18, 'stroke-linecap': 'round', opacity: .35 }, road);
+  S('path', { d, fill: 'none', stroke: '#9aa6b2', 'stroke-width': 2, 'stroke-dasharray': '10 8' }, road);
+  S('text', { x: 14, y: 130, 'font-size': 12, fill: 'currentColor', text: 'START' }, road);
+  const els = st.map((_, i) => {
+    const [x, y] = pos(i);
+    const g = S('g', { class: 'st' }, sts);
+    const c = S('circle', { cx: x, cy: y, r: 17, fill: '#fff', stroke: '#9aa6b2', 'stroke-width': 3 }, g);
+    const n = S('text', { x, y: y + 5, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 800, fill: '#1b2026', text: 'P' + (i + 1) }, g);
+    const t = S('text', { x, y: y + 38, 'text-anchor': 'middle', 'font-size': 13, fill: 'currentColor', text: '' }, g);
+    return { c, n, t };
+  });
+  const trk = document.getElementById('trk'), sc = document.getElementById('scale');
+  const steps = [
+    { zh: '练兵场有 12 级台阶，按规模从一张卡排到一千张卡。前面的台阶是后面的基础，不建议跳。', en: 'The training ground has 12 rungs, ordered by scale from one GPU to a thousand. Each rung builds on the earlier ones, so don\'t skip.' },
+    { zh: 'P1–P2：磨第一批模具。写向量加法测出显存真实带宽；写并行求和，体会原子操作、Shared Memory 和 warp shuffle 的代价差别。', en: 'P1–P2: the first dies. A vector add measures real memory bandwidth; a parallel sum shows the cost difference between atomics, shared memory and warp shuffles.' },
+    { zh: 'P3–P4：冲压机与专用模具。分块 GEMM 逼近 cuBLAS；用 Triton 写融合 softmax 和不存 N×N 矩阵的迷你 FlashAttention。', en: 'P3–P4: presses and special dies. A tiled GEMM chases cuBLAS; Triton gives a fused softmax and a FlashAttention-lite that never stores the N×N matrix.' },
+    { zh: 'P5–P6：拿起秒表。给 GPT-2 small 的一步训练拍片子，找出同步和数据等待；再把 MFU 算出来，逐项打开优化看它怎么涨。', en: 'P5–P6: pick up the stopwatch. X-ray one GPT-2 small training step to find syncs and data waits; then compute MFU and watch it rise as optimizations go on one by one.' },
+    { zh: 'P7：仓库盘点。先用公式估显存，再实测对比；打开激活重计算，看显存怎么换成时间。', en: 'P7: warehouse audit. Estimate memory with a formula, then measure and compare; turn on activation recomputation and watch memory turn into time.' },
+    { zh: 'P8：几个分厂协作。DDP 看通信能不能藏在反向后面，FSDP 看分片省下多少显存，再练一次“杀掉进程—从 checkpoint 恢复”。', en: 'P8: plants cooperate. With DDP, check whether communication hides behind backward; with FSDP, measure the memory saved by sharding; then practice kill-and-resume from a checkpoint.' },
+    { zh: 'P9–P10：量干线、排产线。nccl-tests 量出 NVLink 和网络的真实 busbw；Megatron-LM 上调 TP×PP×DP，把流水线气泡和公式对上。', en: 'P9–P10: measure the freight lines, lay out the lines. nccl-tests gives real NVLink and network busbw; on Megatron-LM, tune TP×PP×DP and match the pipeline bubble to the formula.' },
+    { zh: 'P11：接单交付中心。vLLM 压测，画吞吐–延迟曲线找拐点，用公式核对 KV Cache 容量，试前缀缓存。', en: 'P11: the fulfillment center. Load-test vLLM, plot throughput vs latency to find the knee, check KV-cache capacity against the formula, try prefix caching.' },
+    { zh: 'P12：图纸上的千卡集群。并行布局、每步通信量、网络放置、checkpoint 间隔和故障预案，每个数字都要能推导出来。', en: 'P12: the 1000-GPU cluster on paper. Parallel layout, per-step communication, network placement, checkpoint interval and failure plans, with every number derivable.' }
+  ];
+  const render = i => {
+    const en = FA.lang() === 'en' ? 1 : 0;
+    const cur = i === 0 ? [] : zones[i - 1];
+    const doneSet = new Set(zones.slice(0, Math.max(0, i - 1)).flat());
+    els.forEach((e, k) => {
+      const zi = zones.findIndex(z => z.includes(k));
+      const on = cur.includes(k), done = doneSet.has(k);
+      e.c.setAttribute('fill', on ? zcol[zi] : done ? '#e6edf3' : '#fff');
+      e.c.setAttribute('stroke', on || done ? zcol[zi] : '#9aa6b2');
+      e.c.setAttribute('r', on ? 21 : 17);
+      e.n.setAttribute('fill', on ? '#fff' : '#1b2026');
+      e.t.textContent = st[k][en];
+      e.t.setAttribute('opacity', on ? 1 : .65);
+      e.t.setAttribute('font-weight', on ? 700 : 400);
+    });
+    const last = i === 0 ? null : cur[cur.length - 1];
+    const [x, y] = last === null ? [24, 100] : pos(last);
+    trk.style.transform = `translate(${x}px,${y - 8}px)`;
+    sc.textContent = scale[i][en];
+  };
+  FA.player('#a1', { steps, render, interval: 3000 });
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI Infra 超级工厂</title>
+<meta name="claude:search" content="An interactive bilingual (Chinese and English) mind map of AI infrastructure knowledge: GPU hardware, CUDA, kernels, profiling, memory optimization, distributed training, collective communication, compilers, data, reliability and LLM inference. Every concept is explained as part of a factory, with a page per topic holding a factory story, a mapping table, a step-by-step animation, the real concept, worked examples and interview questions. Also called a study atlas or concept map.">
+<link rel="stylesheet" href="assets/site.css">
+<script src="assets/topics.js"></script>
+<script src="assets/site.js"></script>
+<style>
+.hero{background:var(--yellow);color:var(--yellow-ink);padding:clamp(26px,4vw,52px) max(5vw,16px) clamp(22px,3vw,34px)}
+.hero-in{max-width:1240px;margin:auto;display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);gap:20px 48px;align-items:end}
+.hero h1{font:800 clamp(34px,5.2vw,58px)/1.04 var(--disp);letter-spacing:-.025em;margin:0 0 12px;text-wrap:balance}
+.hero p{font-size:18px;margin:0;max-width:36em}
+.figs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border:2px solid var(--yellow-ink);background:#fff8d6}
+.figs div{padding:10px 14px;border-right:1px solid #1b202655}
+.figs div:last-child{border-right:0}
+.figs b{display:block;font:800 clamp(26px,3vw,36px)/1.1 var(--disp)}
+.figs span{font-size:14px}
+@media(max-width:760px){.hero-in{grid-template-columns:minmax(0,1fr)}}
+.bar{max-width:1240px;margin:0 auto;padding:18px max(4vw,16px) 6px;display:flex;flex-wrap:wrap;gap:10px 14px;align-items:center}
+.bar input{font:16px var(--sans);padding:9px 14px;min-height:44px;border:1.5px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink);flex:1 1 220px;max-width:420px}
+.bar input:focus{outline:3px solid var(--blue);outline-offset:1px}
+.seg{display:inline-flex;border:1.5px solid var(--line);border-radius:10px;overflow:hidden}
+.seg button,.bar>button{font:600 14px var(--sans);background:var(--bg);color:var(--ink);border:0;padding:0 14px;min-height:44px;cursor:pointer}
+.bar>button{border:1.5px solid var(--line);border-radius:10px}
+.seg button.on{background:var(--steel);color:#fff}
+.bar .prog{margin-left:auto;font-size:14px;color:var(--mute);display:flex;align-items:center;gap:10px}
+.bar .prog i{display:block;width:120px;height:8px;border-radius:4px;background:var(--line);overflow:hidden}
+.bar .prog i b{display:block;height:100%;background:var(--green)}
+.mapwrap{max-width:1400px;margin:auto;padding:0 max(2vw,12px)}
+#map{display:block;width:100%}
+#map .ln{fill:none;stroke-width:2.2;opacity:.75}
+#map .leaf rect{fill:var(--bg);stroke-width:1.6;transition:fill .2s}
+#map .leaf text{fill:var(--ink);font:14px var(--sans)}
+#map .leaf:hover rect,#map .leaf:focus rect{fill:var(--panel);stroke-width:2.6}
+#map .leaf:focus{outline:none}
+#map .leaf.done rect{fill:color-mix(in srgb,var(--green) 14%,var(--bg))}
+#map .leaf .ck{fill:var(--green);font:700 14px var(--sans)}
+#map .leaf.dim{opacity:.18}
+#map .dept{cursor:pointer}
+#map .dept text{fill:#fff;font:700 14.5px var(--sans)}
+#map .dept .sub{font:500 12px var(--sans);fill:#ffffffdd}
+#map .root text{font:800 21px var(--disp);fill:var(--yellow-ink)}
+#map .root .sub{font:600 13px var(--sans)}
+#tip{position:fixed;z-index:30;pointer-events:none;max-width:320px;background:var(--steel);color:#fff;border-radius:10px;padding:12px 14px;font-size:14px;line-height:1.5;opacity:0;transition:opacity .15s;border-top:5px solid var(--yellow)}
+#tip.on{opacity:1}
+#tip b{display:block;font-size:15px;margin-bottom:4px}
+#tip em{display:block;font-style:normal;color:#b8c4cf;margin-top:6px}
+.outline{max-width:1240px;margin:auto;padding:4px max(4vw,16px) 0;display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,290px),1fr));gap:14px}
+.card{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--bg)}
+.card h3{margin:0;padding:12px 14px;color:#fff;font-size:16px;line-height:1.35}
+.card h3 small{display:block;font-weight:500;font-size:13px;opacity:.9}
+.card ol{margin:0;padding:8px 14px 12px 2.2em}
+.card li{margin:5px 0;font-size:15px}
+.card li a{color:var(--ink);text-decoration:none}
+.card li a:hover{text-decoration:underline}
+.card li.done a::after{content:" ✓";color:var(--green);font-weight:700}
+.card li.dim{opacity:.25}
+.band2{max-width:1240px;margin:auto;padding:clamp(30px,4vw,56px) max(4vw,16px) 10px}
+.band2 h2{font:800 clamp(24px,3vw,32px)/1.15 var(--disp);letter-spacing:-.015em;margin:0 0 8px}
+.band2>p{color:var(--mute);margin:0 0 16px;max-width:46em}
+.route{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:0;border:2px solid var(--steel);border-radius:12px;overflow:hidden}
+.route div{padding:14px 16px;border-right:1px solid var(--line);position:relative}
+.route div:last-child{border-right:0}
+.route b{display:block;font-size:16px;margin:4px 0}
+.route .k{font:800 13px var(--disp);color:var(--red)}
+.route a{font-size:14px;margin-right:8px;white-space:nowrap}
+.how{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:14px}
+.how div{background:var(--panel);border-radius:10px;padding:14px 16px}
+.how b{display:block;margin-bottom:4px}
+footer{max-width:1240px;margin:30px auto 0;padding:20px max(4vw,16px) 40px;color:var(--mute);font-size:14px;border-top:1px solid var(--line)}
+html.vlist .mapwrap{display:none}
+html:not(.vlist) .outline{display:none}
+</style>
+</head>
+<body>
+<header class="fa-top">
+  <a class="home" href="index.html"><i></i><span class="zh">AI Infra 超级工厂</span><span class="en">AI Infra Super Factory</span></a>
+  <span class="crumb"><span class="zh">AI 基础设施知识地图</span><span class="en">A map of AI infrastructure</span></span>
+  <span id="langslot"></span>
+</header>
+
+<section class="hero">
+  <div class="hero-in">
+    <div>
+      <h1><span class="zh">把 AI Infra 装进一座工厂</span><span class="en">AI Infra, explained as a factory</span></h1>
+      <p class="zh">GPU、CUDA、分布式训练和大模型推理的核心知识点，按工厂的部门重新组织。训练大模型就是造产品，推理就是接单交货。点地图上任何一个工位，进去看故事、对照表、动画、真实概念和例题。</p>
+      <p class="en">The core ideas of GPUs, CUDA, distributed training and LLM inference, organized as departments of one factory. Training a model is making a product; inference is taking orders and delivering. Click any station on the map for its story, mapping table, animation, the real concept and worked examples.</p>
+    </div>
+    <div class="figs">
+      <div><b id="n-dept">13</b><span class="zh">个部门</span><span class="en">departments</span></div>
+      <div><b id="n-top">68</b><span class="zh">个工位</span><span class="en">stations</span></div>
+      <div><b>2</b><span class="zh">种语言</span><span class="en">languages</span></div>
+    </div>
+  </div>
+</section>
+
+<div class="bar">
+  <input id="q" type="search" autocomplete="off" placeholder="搜索：warp、ZeRO、KV cache…" aria-label="Search">
+  <span class="seg" role="group"><button type="button" id="v-map" class="on"><span class="zh">思维导图</span><span class="en">Mind map</span></button><button type="button" id="v-list"><span class="zh">列表</span><span class="en">List</span></button></span>
+  <button type="button" id="fold"><span class="zh">全部折叠</span><span class="en">Collapse all</span></button>
+  <span class="prog"><span id="ptext"></span><i><b id="pbar"></b></i></span>
+</div>
+
+<div class="mapwrap"><svg id="map" role="tree" aria-label="AI Infra mind map"></svg></div>
+<div class="outline" id="outline"></div>
+<div id="tip"></div>
+
+<section class="band2">
+  <h2><span class="zh">整座工厂的总对照表</span><span class="en">The whole factory at a glance</span></h2>
+  <p class="zh">先记住这张表，后面每一页都在这套比喻上展开。</p>
+  <p class="en">Learn this table first; every page builds on the same picture.</p>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">AI 系统</span><span class="en">AI system</span></th><th><span class="zh">为什么像</span><span class="en">Why it fits</span></th></tr></thead>
+    <tbody id="world"></tbody>
+  </table></div>
+</section>
+
+<section class="band2">
+  <h2><span class="zh">推荐学习路线：六个阶段</span><span class="en">Suggested route: six stages</span></h2>
+  <p class="zh">从“会看指标”到“能优化推理系统”。每个阶段都有一个产出，学完能拿出东西来。</p>
+  <p class="en">From reading metrics to optimizing an inference system. Each stage ends with something you can show.</p>
+  <div class="route" id="route"></div>
+</section>
+
+<section class="band2">
+  <h2><span class="zh">每一页怎么读</span><span class="en">How to read each page</span></h2>
+  <div class="how">
+    <div><b><span class="zh">1 · 工厂故事</span><span class="en">1 · Factory story</span></b><span class="zh">先用生活场景建立画面：问题是什么，诀窍是什么，代价是什么。</span><span class="en">Build the picture first: the problem, the trick, the cost.</span></div>
+    <div><b><span class="zh">2 · 对照表 + 动画</span><span class="en">2 · Mapping + animation</span></b><span class="zh">把画面一一映射到真实术语，再一步步看机制动起来。</span><span class="en">Map each image to the real term, then watch the mechanism step by step.</span></div>
+    <div><b><span class="zh">3 · 真实概念 + 例题</span><span class="en">3 · Real concept + example</span></b><span class="zh">回到工程师需要的深度：公式、代码、真实数字。</span><span class="en">Back to engineering depth: formulas, code, real numbers.</span></div>
+    <div><b><span class="zh">4 · 误区 + 面试题</span><span class="en">4 · Pitfalls + interview</span></b><span class="zh">自测一遍，再用“一句话记住”收尾，点“已掌握”。</span><span class="en">Test yourself, end on the one-line summary, mark it learned.</span></div>
+  </div>
+</section>
+
+<footer>
+  <span class="zh">AI Infra 超级工厂是一个开源学习项目，每页末尾列出公开参考资料（论文与官方文档）。标注“示意”的数字是为讲解自行推导的，真实性能请在自己的硬件上实测。学习进度只保存在本浏览器。发现错误或想补充新工位？欢迎到 GitHub 提 Issue 或 PR。</span>
+  <span class="en">AI Infra Factory is an open-source learning project; every page ends with public references (papers and official docs). Numbers marked illustrative are derived for teaching; measure real performance on your own hardware. Progress is saved in this browser only. Found a mistake or want to add a station? Issues and pull requests are welcome on GitHub.</span>
+</footer>
+
+<script>
+{
+  const D = window.FA_DEPTS, root = document.documentElement;
+  const esc = FA.esc, L = (zh, en) => FA.lang() === 'en' ? (en || zh) : zh;
+  document.getElementById('langslot').innerHTML = FA.langButtons();
+  FA.bindLang(document.querySelector('.fa-top'));
+  const total = D.reduce((a, d) => a + d.topics.length, 0);
+  document.getElementById('n-dept').textContent = D.length;
+  document.getElementById('n-top').textContent = total;
+
+  const WORLD = [
+    ['一座工厂', 'A factory', '一块 GPU', 'One GPU', '有很多车间并行干活', 'Many workshops work in parallel'],
+    ['车间 / 工人 / 班组', 'Workshop / worker / crew', 'SM / Thread / Block', 'SM / thread / block', '老板只下一张工单，工人按编号各干一份', 'One order; each worker takes their numbered share'],
+    ['工人的手 → 工作台 → 大仓库', 'Hands → workbench → warehouse', '寄存器 → Shared Memory → HBM', 'Registers → shared memory → HBM', '越近越快越小，越远越慢越大', 'Closer is faster and smaller'],
+    ['机器速度 vs 传送带速度', 'Machine speed vs conveyor speed', 'FLOPs vs 带宽 (Roofline)', 'FLOPs vs bandwidth (roofline)', '料送不上来，机器再快也空转', 'Starved machines idle however fast'],
+    ['生产图纸 / 返修单 / 工艺账本', 'Blueprints / correction notes / ledgers', '参数 / 梯度 / 优化器状态', 'Params / gradients / optimizer states', '仓库里最占地方的三样东西', 'The three things filling the warehouse'],
+    ['半成品', 'Work in progress', '激活值', 'Activations', '返修时要用，所以先留着', 'Kept because rework needs them'],
+    ['试做 → 找茬 → 改图纸', 'Try → find faults → fix the blueprint', '前向 → 反向 → 优化器更新', 'Forward → backward → optimizer step', '一次训练 step 就是一轮改进', 'One training step is one improvement round'],
+    ['多个分厂 / 工业园区', 'Branch plants / industrial parks', '多 GPU / 多节点', 'Multiple GPUs / nodes', '一座厂装不下，就拆给很多座', 'Too big for one plant, split it'],
+    ['园区传送带 / 城际货运', 'Park conveyors / intercity freight', 'NVLink / InfiniBand', 'NVLink / InfiniBand', '园区内快，跨城慢且贵', 'Fast inside the park, slow across cities'],
+    ['物流公司', 'Logistics company', 'NCCL 集合通信', 'NCCL collectives', '分厂之间按标准方式送货对账', 'Standard ways plants ship and reconcile'],
+    ['秒表 / 监控录像 / 体检', 'Stopwatch / CCTV / check-up', 'Profiler / Nsight Systems / Nsight Compute', 'Profiler / Nsight Systems / Nsight Compute', '先测量再改，不靠猜', 'Measure before changing'],
+    ['接单 → 读懂订单 → 逐件出货', 'Take order → read it → ship item by item', '推理：Prefill → Decode', 'Inference: prefill → decode', '订单笔记（KV Cache）省得重读', 'Order notes (KV cache) avoid re-reading'],
+    ['设备综合效率 OEE', 'Overall equipment effectiveness', 'MFU', 'MFU', '机器时间里真正在造产品的比例', 'Share of machine time making product']
+  ];
+  const ROUTE = [
+    ['建立性能语言', 'Speak performance', ['metrics', 'mfu', 'roofline', 'bottleneck'], '瓶颈假设清单', 'A bottleneck hypothesis list'],
+    ['理解硬件边界', 'Know the hardware', ['gpu-arch', 'memory-hierarchy', 'tensor-core', 'interconnect'], '硬件能力边界表', 'A hardware limits table'],
+    ['进入 Kernel 优化', 'Optimize kernels', ['cuda-kernel', 'coalescing', 'gemm', 'kernel-fusion'], '优化前后 Benchmark', 'Before/after benchmarks'],
+    ['分布式训练方案', 'Distributed training', ['data-parallel', 'zero', 'collectives', 'hybrid-parallel'], '多卡训练方案', 'A multi-GPU training plan'],
+    ['Compiler 与 Runtime', 'Compiler & runtime', ['pytorch-profiler', 'torch-compile', 'cuda-graph'], '运行时回归门禁', 'A runtime regression gate'],
+    ['LLM 推理优化', 'LLM inference', ['inference-arch', 'continuous-batching', 'kv-cache', 'pd-disaggregation'], '端到端推理优化报告', 'An end-to-end inference report']
+  ];
+  const tmap = {}; D.forEach(d => d.topics.forEach(t => tmap[t.id] = t));
+  const svg = document.getElementById('map'), tip = document.getElementById('tip');
+  const collapsed = new Set();
+  let query = '';
+
+  const match = t => !query || [t.t, t.t_en, t.f, t.f_en, t.s, t.s_en, t.id].join(' ').toLowerCase().includes(query);
+  const done = () => FA.done();
+
+  function statics() {
+    document.getElementById('world').innerHTML = WORLD.map(r => `<tr><td>${esc(L(r[0], r[1]))}</td><td>${esc(L(r[2], r[3]))}</td><td>${esc(L(r[4], r[5]))}</td></tr>`).join('');
+    document.getElementById('route').innerHTML = ROUTE.map((r, i) => `<div><span class="k">${L('阶段', 'Stage')} ${i + 1}</span><b>${esc(L(r[0], r[1]))}</b>` +
+      r[2].map(id => `<a href="topics/${id}.html">${esc(L(tmap[id].t, tmap[id].t_en))}</a>`).join(' ') +
+      `<p style="margin:8px 0 0;font-size:14px;color:var(--mute)">${L('产出：', 'Output: ')}${esc(L(r[3], r[4]))}</p></div>`).join('');
+    document.getElementById('q').placeholder = L('搜索：warp、ZeRO、KV cache…', 'Search: warp, ZeRO, KV cache…');
+  }
+
+  function progress() {
+    const n = done().length;
+    document.getElementById('ptext').textContent = L(`已掌握 ${n} / ${total}`, `${n} / ${total} learned`);
+    document.getElementById('pbar').style.width = (100 * n / total) + '%';
+  }
+
+  function outline() {
+    const dn = done();
+    document.getElementById('outline').innerHTML = D.map((d, di) => `<div class="card" id="o-${d.id}"><h3 style="background:${d.color}">${esc(L(d.factory, d.factory_en))}<small>${di + 1} · ${esc(L(d.name, d.name_en))}</small></h3><ol>` +
+      d.topics.map(t => `<li class="${dn.includes(t.id) ? 'done' : ''} ${match(t) ? '' : 'dim'}"><a href="topics/${t.id}.html">${esc(L(t.t, t.t_en))}</a></li>`).join('') + '</ol></div>').join('');
+  }
+
+  function fit(text, max, px) {
+    // rough width: CJK ~1em, latin ~0.55em
+    let w = 0, out = '';
+    for (const ch of text) {
+      const cw = /[⺀-￿]/.test(ch) ? px : px * 0.56;
+      if (w + cw > max) return out.trimEnd() + '…';
+      w += cw; out += ch;
+    }
+    return text;
+  }
+
+  function draw() {
+    const W = Math.max(svg.clientWidth, 1000);
+    const cx = W / 2, ROW = 33, GAP = 16, DW = 168, DH = 44, RW = 190;
+    const dX = 118 + DW / 2 + 22;            // dept centre offset from root centre
+    const lX = dX + DW / 2 + 46;             // leaf start offset
+    const LW = Math.min(330, W / 2 - lX - 8);
+    // split depts into right/left halves by topic count
+    let acc = 0, split = 0;
+    for (let i = 0; i < D.length; i++) { acc += D[i].topics.length; if (acc >= total / 2) { split = i + 1; break; } }
+    const sides = [D.slice(0, split), D.slice(split)];
+    const hOf = d => collapsed.has(d.id) ? DH + GAP : d.topics.length * ROW + GAP;
+    const sideH = sides.map(s => s.reduce((a, d) => a + hOf(d), 0));
+    const H = Math.max(...sideH) + 40;
+    svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    svg.style.height = (H * svg.clientWidth / W) + 'px';
+    const cy = H / 2, dn = done();
+    let lines = '', nodes = '';
+    sides.forEach((s, si) => {
+      const dir = si === 0 ? 1 : -1;
+      let y = (H - sideH[si]) / 2;
+      s.forEach(d => {
+        const h = hOf(d);
+        const dcx = cx + dir * dX, dcy = y + (h - GAP) / 2;
+        lines += `<path class="ln" stroke="${d.color}" d="M${cx + dir * RW / 2} ${cy} C ${cx + dir * (RW / 2 + 40)} ${cy}, ${dcx - dir * (DW / 2 + 40)} ${dcy}, ${dcx - dir * DW / 2} ${dcy}"/>`;
+        nodes += `<g class="dept" data-d="${d.id}" tabindex="0" role="button" aria-expanded="${!collapsed.has(d.id)}"><rect x="${dcx - DW / 2}" y="${dcy - DH / 2}" width="${DW}" height="${DH}" rx="10" fill="${d.color}"/>` +
+          `<text x="${dcx}" y="${dcy - 3}" text-anchor="middle">${esc(fit(L(d.factory, d.factory_en), DW - 20, 14.5))}</text>` +
+          `<text class="sub" x="${dcx}" y="${dcy + 14}" text-anchor="middle">${esc(fit((collapsed.has(d.id) ? '+ ' : '') + L(d.name, d.name_en), DW - 16, 12))}</text></g>`;
+        if (!collapsed.has(d.id)) d.topics.forEach((t, ti) => {
+          const ly = y + ti * ROW + ROW / 2;
+          const x0 = si === 0 ? cx + lX : cx - lX - LW;
+          const ex = si === 0 ? x0 : x0 + LW;
+          lines += `<path class="ln" stroke="${d.color}" stroke-width="1.6" d="M${dcx + dir * DW / 2} ${dcy} C ${dcx + dir * (DW / 2 + 28)} ${dcy}, ${ex - dir * 28} ${ly}, ${ex} ${ly}"/>`;
+          const isDone = dn.includes(t.id);
+          const label = fit(L(t.t, t.t_en), LW - (isDone ? 40 : 22), 14);
+          nodes += `<a class="leaf${isDone ? ' done' : ''}${match(t) ? '' : ' dim'}" href="topics/${t.id}.html" data-t="${t.id}" data-c="${d.color}">` +
+            `<rect x="${x0}" y="${ly - 13}" width="${LW}" height="26" rx="13" stroke="${d.color}"/>` +
+            `<text x="${x0 + 12}" y="${ly + 5}">${esc(label)}</text>` +
+            (isDone ? `<text class="ck" x="${x0 + LW - 22}" y="${ly + 5}">✓</text>` : '') + '</a>';
+        });
+        y += h;
+      });
+    });
+    nodes += `<g class="root"><rect x="${cx - RW / 2}" y="${cy - 40}" width="${RW}" height="80" rx="16" fill="#ffc400" stroke="#1b2026" stroke-width="2"/>` +
+      `<text x="${cx}" y="${cy - 2}" text-anchor="middle">${esc(L('AI Infra 超级工厂', 'AI Infra Factory'))}</text>` +
+      `<text class="sub" x="${cx}" y="${cy + 21}" text-anchor="middle" fill="#1b2026">${esc(L('训练造产品 · 推理接单', 'Train = make · Infer = deliver'))}</text></g>`;
+    svg.innerHTML = lines + nodes;
+  }
+
+  function all() { statics(); progress(); outline(); if (!root.classList.contains('vlist')) draw(); }
+
+  // view mode: list on narrow screens or by choice
+  let pref = null;
+  try { pref = localStorage.getItem('fa-view'); } catch (e) {}
+  const setView = v => {
+    root.classList.toggle('vlist', v === 'list');
+    document.getElementById('v-map').classList.toggle('on', v !== 'list');
+    document.getElementById('v-list').classList.toggle('on', v === 'list');
+    document.getElementById('fold').style.display = v === 'list' ? 'none' : '';
+    if (v !== 'list') draw();
+  };
+  const autoView = () => pref || (window.innerWidth < 900 ? 'list' : 'map');
+  document.getElementById('v-map').addEventListener('click', () => { pref = 'map'; try { localStorage.setItem('fa-view', pref); } catch (e) {} setView(pref); });
+  document.getElementById('v-list').addEventListener('click', () => { pref = 'list'; try { localStorage.setItem('fa-view', pref); } catch (e) {} setView(pref); });
+
+  svg.addEventListener('click', e => {
+    const g = e.target.closest('.dept'); if (!g) return;
+    const id = g.dataset.d; collapsed.has(id) ? collapsed.delete(id) : collapsed.add(id); draw();
+  });
+  svg.addEventListener('keydown', e => {
+    const g = e.target.closest('.dept'); if (!g || (e.key !== 'Enter' && e.key !== ' ')) return;
+    e.preventDefault(); const id = g.dataset.d; collapsed.has(id) ? collapsed.delete(id) : collapsed.add(id); draw();
+    const again = svg.querySelector(`.dept[data-d="${id}"]`); again && again.focus();
+  });
+  document.getElementById('fold').addEventListener('click', () => {
+    const anyOpen = D.some(d => !collapsed.has(d.id));
+    D.forEach(d => anyOpen ? collapsed.add(d.id) : collapsed.delete(d.id));
+    document.querySelector('#fold .zh').textContent = anyOpen ? '全部展开' : '全部折叠';
+    document.querySelector('#fold .en').textContent = anyOpen ? 'Expand all' : 'Collapse all';
+    draw();
+  });
+  const showTip = (a, x, y) => {
+    const t = tmap[a.dataset.t]; if (!t) return;
+    tip.style.borderTopColor = a.dataset.c;
+    tip.innerHTML = `<b>${esc(L(t.t, t.t_en))}</b>${esc(L(t.f, t.f_en))}<em>${esc(L(t.s, t.s_en))}</em>`;
+    const r = tip.getBoundingClientRect();
+    tip.style.left = Math.min(x + 16, innerWidth - r.width - 10) + 'px';
+    tip.style.top = Math.min(y + 16, innerHeight - r.height - 10) + 'px';
+    tip.classList.add('on');
+  };
+  svg.addEventListener('mousemove', e => { const a = e.target.closest('.leaf'); a ? showTip(a, e.clientX, e.clientY) : tip.classList.remove('on'); });
+  svg.addEventListener('mouseleave', () => tip.classList.remove('on'));
+  svg.addEventListener('focusin', e => { const a = e.target.closest('.leaf'); if (a) { const r = a.getBoundingClientRect(); showTip(a, r.left, r.bottom); } });
+  svg.addEventListener('focusout', () => tip.classList.remove('on'));
+  document.getElementById('q').addEventListener('input', e => { query = e.target.value.trim().toLowerCase(); outline(); if (!root.classList.contains('vlist')) draw(); });
+  document.addEventListener('fa-lang', all);
+  window.addEventListener('pageshow', all);
+  const ro = new ResizeObserver(() => { if (!root.classList.contains('vlist')) draw(); });
+  ro.observe(svg.parentElement);
+  if (location.hash) { const d = D.find(x => x.id === location.hash.slice(1)); if (d) D.forEach(x => x.id !== d.id && collapsed.add(x.id)); }
+  setView(autoView());
+  all();
+}
+</script>
+</body>
+</html>

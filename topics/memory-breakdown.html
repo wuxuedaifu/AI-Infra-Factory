@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>显存都去哪了 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .seg{transform-box:fill-box;transform-origin:left;transition:transform .8s cubic-bezier(.4,.1,.2,1),opacity .4s}
+#a1 .fade{transition:opacity .5s}
+#a1 .hide{opacity:0}
+#a1 .yard{transition:fill .5s,stroke .5s}
+#a2 .calc{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px 18px;padding:12px 14px;border-top:1px solid var(--line);background:var(--panel);font-size:14.5px}
+#a2 .calc label{display:flex;flex-direction:column;gap:4px;font-weight:600}
+#a2 .calc select,#a2 .calc input[type=range]{width:100%;min-height:34px;font:inherit}
+#a2 .calc .chk{flex-direction:row;align-items:center;gap:8px;font-weight:500}
+#a2 .out{padding:12px 16px;border-top:1px solid var(--line);font-size:15.5px}
+#a2 .seg2{transition:width .4s,x .4s}
+</style>
+</head>
+<body data-topic="memory-breakdown">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">仓库管理员老周接到通知：下周要在 GPU 工厂里“训练”一套 70 亿零件的新产品（7B 模型）。老板说：“图纸用 FP16 存，一个零件 2 字节，14 GB，仓库 80 GB，绰绰有余。”老周摇头，拿出盘点表一项项算。</p>
+    <p class="zh">图纸本身 14 GB；每轮试做后质检员要给每个零件写一张<b>返修单</b>（梯度），又是 14 GB；最占地方的是<b>工艺账本</b>（Adam 优化器）：一本 FP32 精确图纸副本、一本“最近改动趋势”(m)、一本“改动波动”(v)，每本都是 4 字节一个零件，三本共 84 GB。光这些就 <b>112 GB</b>，仓库已经塞爆了。</p>
+    <p class="zh">还没完：试做时每道工序都要留一箱<b>半成品</b>（激活值），返修时要对照着找问题。订单越长（序列长度）、一次做得越多（batch），半成品堆得越高，轻松再占几十 GB。再加上仓库本身的货架、通道（CUDA context、碎片）几个 GB。老周的结论：<b>先盘清楚每一类货占多少，才知道该把哪类搬走、拆分或现做。</b></p>
+    <p class="en">Zhou, the warehouse manager, hears that next week the GPU factory will “train” a new product with 7 billion parts (a 7B model). The boss says: “Blueprints in FP16 are 2 bytes per part, so 14 GB. The warehouse holds 80 GB. Plenty.” Zhou shakes his head and starts an inventory.</p>
+    <p class="en">The blueprints are 14 GB. After every trial run the inspectors write a <b>correction note</b> for every part (the gradients): another 14 GB. The biggest item is the <b>process ledgers</b> of the Adam optimizer: an exact FP32 copy of the blueprints, a book of “recent trend” (m) and a book of “how jumpy it is” (v). Each costs 4 bytes per part, 84 GB for the three. That is already <b>112 GB</b>, and the warehouse is overflowing.</p>
+    <p class="en">And there's more. During the trial run every station keeps a crate of <b>work-in-progress</b> (activations) so that rework can compare against it. Longer orders (sequence length) and bigger batches mean taller piles, easily tens of GB. Shelving and aisles (CUDA context, fragmentation) take a few GB too. Zhou's rule: <b>first know how much each kind of stock takes, then decide what to move out, split up, or remake on demand.</b></p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">训练显存</span><span class="en">Training memory</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">大仓库容量</span><span class="en">Warehouse capacity</span></td><td>HBM 80 GB (A100/H100)</td><td><span class="zh">硬上限，超过就 OOM</span><span class="en">Hard limit; exceed it and you OOM</span></td></tr>
+      <tr><td><span class="zh">生产图纸（FP16 版）</span><span class="en">Blueprints (FP16 copy)</span></td><td><span class="zh">模型参数 2Φ</span><span class="en">Parameters 2Φ</span></td><td><span class="zh">前向/反向真正用的那份</span><span class="en">The copy forward/backward actually use</span></td></tr>
+      <tr><td><span class="zh">返修单</span><span class="en">Correction notes</span></td><td><span class="zh">梯度 2Φ</span><span class="en">Gradients 2Φ</span></td><td><span class="zh">每个参数一张，和图纸一样大</span><span class="en">One per parameter, same size as blueprints</span></td></tr>
+      <tr><td><span class="zh">工艺账本：精确图纸副本</span><span class="en">Ledger: exact blueprint copy</span></td><td>FP32 master weights 4Φ</td><td><span class="zh">小步更新不被舍入吃掉</span><span class="en">Tiny updates aren't rounded away</span></td></tr>
+      <tr><td><span class="zh">工艺账本：趋势 / 波动</span><span class="en">Ledger: trend / jumpiness</span></td><td>Adam m, v <span class="zh">各</span><span class="en">each</span> 4Φ</td><td><span class="zh">最容易被低估的大头</span><span class="en">The big item people forget</span></td></tr>
+      <tr><td><span class="zh">半成品堆</span><span class="en">Work-in-progress piles</span></td><td><span class="zh">激活值</span><span class="en">Activations</span></td><td><span class="zh">随 batch × 序列长度增长</span><span class="en">Grows with batch × sequence length</span></td></tr>
+      <tr><td><span class="zh">货架、通道、零碎空位</span><span class="en">Shelving, aisles, odd gaps</span></td><td><span class="zh">CUDA context、临时 workspace、碎片</span><span class="en">CUDA context, workspaces, fragmentation</span></td><td><span class="zh">约几 GB，常被忽略</span><span class="en">A few GB, often ignored</span></td></tr>
+      <tr><td><span class="zh">盘点工具</span><span class="en">Inventory tools</span></td><td><code>nvidia-smi</code>、<code>torch.cuda.max_memory_allocated</code>、nsys</td><td><span class="zh">看峰值，不看静态</span><span class="en">Look at the peak, not a snapshot</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：给 7B 模型盘一次仓库</span><span class="en">Animation: an inventory for a 7B model</span></h2>
+  <p class="zh">Adam + 混合精度，Φ = 7×10⁹，micro-batch 1，序列 2048。每一步往仓库里搬一类货。</p>
+  <p class="en">Adam with mixed precision, Φ = 7×10⁹, micro-batch 1, sequence 2048. Each step moves one kind of stock into the warehouse.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 400" role="img" aria-label="Stacked memory bar of a 7B model">
+      <defs>
+        <pattern id="hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="8" height="8" fill="none"/><line x1="0" y1="0" x2="0" y2="8" stroke="#d93a1f" stroke-width="2" opacity=".35"/></pattern>
+      </defs>
+      <!-- warehouse -->
+      <polygon points="30,100 224,56 418,100" fill="#b45309" opacity=".18" stroke="#b45309" stroke-width="2"/>
+      <rect x="30" y="100" width="388" height="150" fill="none" stroke="#b45309" stroke-width="2.5"/>
+      <text x="224" y="90" text-anchor="middle" font-size="14" font-weight="700" fill="currentColor">HBM 80 GB</text>
+      <rect class="yard" id="yard" x="418" y="100" width="452" height="150" fill="none" stroke="#9aa6b2" stroke-width="1.5" stroke-dasharray="6 5"/>
+      <text id="yardT" x="860" y="242" text-anchor="end" font-size="13" font-weight="700" fill="#d93a1f"></text>
+      <g id="segs"></g>
+      <g id="brk"></g>
+      <g id="axis"></g>
+      <text id="head" x="880" y="40" text-anchor="end" font-size="19" font-weight="800" fill="currentColor"></text>
+      <text id="tot" x="880" y="66" text-anchor="end" font-size="14" fill="currentColor"></text>
+      <g id="leg"></g>
+    </svg>
+  </div></div>
+
+  <h3><span class="zh">自己算：换模型、换序列长度</span><span class="en">Try it: change the model and the sequence length</span></h3>
+  <div class="anim" id="a2"><div class="stage">
+    <svg viewBox="0 0 900 150" role="img" aria-label="Memory calculator bar">
+      <g id="c-bar"></g>
+      <line id="c-cap" x1="0" y1="20" x2="0" y2="110" stroke="#d93a1f" stroke-width="2.5" stroke-dasharray="5 4"/>
+      <text id="c-capT" x="0" y="16" font-size="13" font-weight="700" fill="#d93a1f" text-anchor="middle">80 GB</text>
+      <g id="c-axis"></g>
+    </svg>
+  </div>
+    <div class="calc">
+      <label><span><span class="zh">模型</span><span class="en">Model</span></span>
+        <select id="c-model">
+          <option value="0">1.3B (h=2048, L=24)</option>
+          <option value="1" selected>7B (h=4096, L=32)</option>
+          <option value="2">13B (h=5120, L=40)</option>
+          <option value="3">34B (h=8192, L=48)</option>
+          <option value="4">70B (h=8192, L=80)</option>
+        </select></label>
+      <label><span><span class="zh">序列长度 s</span><span class="en">Sequence length s</span> = <b id="c-sv"></b></span><input id="c-s" type="range" min="9" max="15" step="1" value="11"></label>
+      <label><span>micro-batch b = <b id="c-bv"></b></span><input id="c-b" type="range" min="0" max="4" step="1" value="0"></label>
+      <label class="chk"><input id="c-fa" type="checkbox"> FlashAttention</label>
+      <label class="chk"><input id="c-rc" type="checkbox"> <span class="zh">全量重计算</span><span class="en">Full recompute</span></label>
+    </div>
+    <div class="out" id="c-out"></div>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh">训练时显存分两大类：<b>模型状态</b>（参数、梯度、优化器状态，大小只和参数量 Φ 有关）和<b>剩余状态</b>（激活值、临时缓冲、碎片，大小和 batch、序列长度、实现有关）。优化显存之前，先判断是哪一类在占大头。</p>
+  <p class="en">Training memory has two families: <b>model states</b> (parameters, gradients, optimizer states; size depends only on the parameter count Φ) and <b>residual states</b> (activations, temporary buffers, fragmentation; size depends on batch, sequence length and implementation). Before optimizing, find out which family dominates.</p>
+  <h3><span class="zh">每个参数要几字节（Adam）</span><span class="en">Bytes per parameter (Adam)</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">设置</span><span class="en">Setup</span></th><th><span class="zh">参数</span><span class="en">Params</span></th><th><span class="zh">梯度</span><span class="en">Grads</span></th><th><span class="zh">优化器状态</span><span class="en">Optimizer</span></th><th class="num"><span class="zh">合计</span><span class="en">Total</span></th><th class="num">7B</th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">纯 FP32</span><span class="en">Pure FP32</span></td><td>4</td><td>4</td><td>8 (m, v)</td><td class="num">16 B</td><td class="num">112 GB</td></tr>
+      <tr><td><span class="zh">混合精度（标准，ZeRO 论文口径）</span><span class="en">Mixed precision (standard, ZeRO paper)</span></td><td>2 (FP16)</td><td>2 (FP16)</td><td>12 (FP32 master 4 + m 4 + v 4)</td><td class="num">16 B</td><td class="num">112 GB</td></tr>
+      <tr><td><span class="zh">推理（只要图纸）</span><span class="en">Inference (blueprints only)</span></td><td>2</td><td>—</td><td>—</td><td class="num">2 B</td><td class="num">14 GB + KV cache</td></tr>
+    </tbody>
+  </table></div>
+  <div class="formula">M_states = Φ × (2 + 2 + 12) = 16Φ bytes</div>
+  <p class="zh">注意：混合精度<b>没有</b>让模型状态变小，16Φ 和纯 FP32 一样；它省的是激活值和带宽、换来的是 Tensor Core 速度。常见的“12Φ”算法漏掉了 FP32 主权重（2+2+8）；做容量规划请按 16Φ，并把每项字节数当作可变输入（8-bit 优化器、BF16 梯度都会改变它）。</p>
+  <p class="en">Note: mixed precision does <b>not</b> shrink model states; 16Φ equals pure FP32. What it saves is activation memory and bandwidth, and it buys Tensor Core speed. The common “12Φ” figure (2+2+8) forgets the FP32 master weights. Plan capacity with 16Φ and treat each byte count as an input (8-bit optimizers or BF16 gradients change it).</p>
+  <h3><span class="zh">激活值：和 batch、序列长度成正比</span><span class="en">Activations: proportional to batch and sequence</span></h3>
+  <p class="zh">GPT 类 Transformer 每层（FP16，无张量并行、无重计算）的激活值约为（Korthikanti 等 2022 的估算式）：</p>
+  <p class="en">For a GPT-style Transformer, activations per layer (FP16, no tensor parallelism, no recompute) are about (estimate from Korthikanti et al. 2022):</p>
+  <div class="formula">M_act/layer ≈ s · b · h · (34 + 5 · a · s / h) bytes</div>
+  <p class="zh">s 序列长度、b micro-batch、h 隐藏维度、a 注意力头数。<code>5as/h</code> 那项来自 s×s 的注意力矩阵（softmax、dropout），随 s² 增长；FlashAttention 不存这张大表，就只剩 <code>34sbh</code>。</p>
+  <p class="en">s is sequence length, b micro-batch, h hidden size, a attention heads. The <code>5as/h</code> term comes from the s×s attention matrix (softmax, dropout) and grows with s². FlashAttention never stores that matrix, leaving only <code>34sbh</code>.</p>
+  <h3><span class="zh">关键事实</span><span class="en">Key facts</span></h3>
+  <ul class="zh">
+    <li>Adam 的优化器状态占模型状态的 12/16 = <b>75%</b>；把它切分或卸载收益最大（ZeRO-1、Offload）。</li>
+    <li>激活值的峰值出现在<b>反向刚开始</b>时：前向所有层的半成品都还在仓库里。</li>
+    <li><code>nvidia-smi</code> 看到的是进程占用（含缓存池与 context），≥ <code>memory_reserved</code> ≥ <code>memory_allocated</code>。判断 OOM 要看 <code>max_memory_allocated</code> 峰值。</li>
+    <li>PyTorch 缓存分配器会保留已释放的块；reserved 远大于 allocated 多半是缓存复用或碎片，不一定是泄漏。</li>
+  </ul>
+  <ul class="en">
+    <li>Adam states are 12/16 = <b>75%</b> of model states, so sharding or offloading them pays off most (ZeRO-1, offload).</li>
+    <li>Activation memory peaks <b>at the start of backward</b>: every layer's WIP from the forward pass is still in the warehouse.</li>
+    <li><code>nvidia-smi</code> shows the whole process (cache pool and context included), which is ≥ <code>memory_reserved</code> ≥ <code>memory_allocated</code>. Judge OOM risk by the <code>max_memory_allocated</code> peak.</li>
+    <li>PyTorch's caching allocator keeps freed blocks. Reserved far above allocated is usually caching or fragmentation, not necessarily a leak.</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：7B 模型到底要多少</span><span class="en">Example: what a 7B model really needs</span></h2>
+  <p class="zh">Llama 规模的 7B：h = 4096，L = 32 层，a = 32 头，Φ ≈ 7×10⁹。</p>
+  <p class="en">A Llama-sized 7B: h = 4096, L = 32 layers, a = 32 heads, Φ ≈ 7×10⁹.</p>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">项目</span><span class="en">Item</span></th><th><span class="zh">算式</span><span class="en">Arithmetic</span></th><th class="num"><span class="zh">结果</span><span class="en">Result</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">参数 FP16</span><span class="en">Params FP16</span></td><td>7×10⁹ × 2 B</td><td class="num">14 GB</td></tr>
+      <tr><td><span class="zh">梯度 FP16</span><span class="en">Grads FP16</span></td><td>7×10⁹ × 2 B</td><td class="num">14 GB</td></tr>
+      <tr><td>FP32 master + m + v</td><td>7×10⁹ × 12 B</td><td class="num">84 GB</td></tr>
+      <tr><td><span class="zh">模型状态小计</span><span class="en">Model states</span></td><td>16Φ</td><td class="num"><b>112 GB</b></td></tr>
+      <tr><td><span class="zh">激活（s=2048, b=1）</span><span class="en">Activations (s=2048, b=1)</span></td><td>2048·4096·(34+80) ≈ 0.96 GB × 32</td><td class="num">≈ 30 GB</td></tr>
+      <tr><td><span class="zh">同上 + FlashAttention</span><span class="en">Same + FlashAttention</span></td><td>2048·4096·34 ≈ 0.29 GB × 32</td><td class="num">≈ 9 GB</td></tr>
+      <tr><td><span class="zh">context / workspace / 碎片</span><span class="en">Context / workspace / fragmentation</span></td><td><span class="zh">随驱动、库、workspace 而变，示意</span><span class="en">varies with driver, libraries, workspaces; illustrative</span></td><td class="num">≈ 5 GB</td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">结论：单张 80 GB 卡连模型状态（112 GB）都放不下，与序列长度无关。出路是把 16Φ 切到多卡（ZeRO/FSDP，8 卡 ZeRO-3 时 112/8 = 14 GB）、把账本搬到 CPU（Offload），再用重计算/FlashAttention 压激活。把 s 从 2048 提到 8192 时，无 FlashAttention 的激活会从约 30 GB 涨到约 380 GB（s² 项爆炸）。</p>
+  <p class="en">Conclusion: a single 80 GB card can't even hold the model states (112 GB), whatever the sequence length. The way out: split the 16Φ across GPUs (ZeRO/FSDP; with ZeRO-3 on 8 GPUs, 112/8 = 14 GB each), move the ledgers to the CPU (offload), and squeeze activations with recompute/FlashAttention. Raising s from 2048 to 8192 pushes activations without FlashAttention from about 30 GB to about 380 GB (the s² term explodes).</p>
+  <pre><code>import torch
+torch.cuda.reset_peak_memory_stats()
+loss = model(batch).loss
+loss.backward()
+optimizer.step()
+gib = 1024 ** 3
+print("peak allocated", torch.cuda.max_memory_allocated() / gib)  # what tensors really used
+print("peak reserved ", torch.cuda.max_memory_reserved() / gib)   # what the cache pool held
+print(torch.cuda.memory_summary(abbreviated=True))                # block breakdown, OOM count
+# shell: watch -n 1 nvidia-smi ;  nsys profile --cuda-memory-usage=true python train.py</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>只算参数。</b>“7B × 2 字节 = 14 GB 就能训”——那是推理。训练要 16Φ = 112 GB 起步。</li>
+    <li><b>以为混合精度把显存减半。</b>参数和梯度变 2 字节，但多了一份 FP32 主权重，模型状态仍是 16Φ。</li>
+    <li><b>用训练开始前的 nvidia-smi 判断够不够。</b>峰值在反向开头和 optimizer.step 时出现。</li>
+    <li><b>以为激活只和模型大小有关。</b>它和 b × s 成正比，注意力部分还和 s² 成正比；长序列时激活远超参数。</li>
+    <li><b>OOM 后在循环里狂调 empty_cache()。</b>它只归还空闲缓存块，不释放活着的张量，还会增加同步开销。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Counting only parameters.</b> “7B × 2 bytes = 14 GB, so I can train”: that's inference. Training starts at 16Φ = 112 GB.</li>
+    <li><b>Thinking mixed precision halves memory.</b> Params and grads drop to 2 bytes, but an FP32 master copy is added; model states stay 16Φ.</li>
+    <li><b>Judging from nvidia-smi before training starts.</b> The peak comes at the start of backward and at optimizer.step.</li>
+    <li><b>Thinking activations depend only on model size.</b> They scale with b × s, and the attention part with s². With long sequences activations dwarf the parameters.</li>
+    <li><b>Calling empty_cache() in a loop after an OOM.</b> It only returns idle cached blocks, never frees live tensors, and adds sync overhead.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：7B 模型用 Adam 混合精度训练，单卡至少要多少显存？</span><span class="en">Interview: minimum memory to train a 7B model with Adam and mixed precision on one GPU?</span></summary><div>
+    <p class="zh">模型状态 16Φ = 112 GB（FP16 参数 14 + FP16 梯度 14 + FP32 主权重/m/v 84），再加激活（与 b、s 相关，s=2048 时约 9–30 GB）和几 GB 开销。单张 80 GB 放不下，需要 ZeRO/FSDP 分片、Offload 或 LoRA 等只训少量参数的方法。</p>
+    <p class="en">Model states are 16Φ = 112 GB (FP16 params 14 + FP16 grads 14 + FP32 master/m/v 84), plus activations (depends on b and s; about 9–30 GB at s=2048) and a few GB of overhead. One 80 GB card can't hold it; you need ZeRO/FSDP sharding, offload, or a method like LoRA that trains few parameters.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：为什么激活峰值在反向开始时？怎么降？</span><span class="en">Interview: why do activations peak at the start of backward, and how do you lower it?</span></summary><div>
+    <p class="zh">每层的激活要留到它自己的反向算完才能释放，而反向从最后一层开始，所以那一刻所有层的激活都还在。降法：激活重计算（只留检查点）、FlashAttention（不存 s×s 矩阵）、减小 micro-batch 配合梯度累积、序列/上下文并行、把检查点卸载到 CPU。</p>
+    <p class="en">Each layer's activations are kept until that layer's backward is done, and backward starts at the last layer, so at that moment every layer's activations are alive. Fixes: activation recompute (keep only checkpoints), FlashAttention (no s×s matrix), smaller micro-batches with gradient accumulation, sequence/context parallelism, offloading checkpoints to the CPU.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">盘仓库先看账本：图纸 2、返修单 2、工艺账本 12，一个零件 16 字节；半成品另算，订单越长堆得越高。</p>
+  <p class="en">Inventory first: blueprints 2, correction notes 2, ledgers 12, so 16 bytes per part; WIP is extra and piles higher with longer orders.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="mixed-precision,zero,fsdp,recompute,offload,flash-attention,kv-cache"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/1910.02054">ZeRO: Memory Optimizations Toward Training Trillion Parameter Models</a> — Rajbhandari et al. (Microsoft), 2019</li><li><a href="https://arxiv.org/abs/2205.05198">Reducing Activation Recomputation in Large Transformer Models</a> — Korthikanti et al. (NVIDIA), 2022</li><li><a href="https://arxiv.org/abs/1710.03740">Mixed Precision Training</a> — Micikevicius et al., 2017</li><li><a href="https://docs.pytorch.org/docs/stable/notes/cuda.html">CUDA semantics: memory management</a> — PyTorch docs</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const L = (zh, en) => FA.lang() === 'en' ? en : zh;
+  const X0 = 30, PX = 4.85;                      // 1 GB = 4.85 user units; 80 GB = warehouse width
+  const items = [
+    { gb: 14, c: '#1d5fd6', zh: '参数 FP16 · 图纸', en: 'Params FP16 · blueprints', b: '2Φ' },
+    { gb: 14, c: '#15803d', zh: '梯度 FP16 · 返修单', en: 'Grads FP16 · notes', b: '2Φ' },
+    { gb: 28, c: '#7c2d12', zh: 'FP32 主权重 · 账本1', en: 'FP32 master · ledger 1', b: '4Φ' },
+    { gb: 28, c: '#b45309', zh: 'Adam m · 账本2', en: 'Adam m · ledger 2', b: '4Φ' },
+    { gb: 28, c: '#d97706', zh: 'Adam v · 账本3', en: 'Adam v · ledger 3', b: '4Φ' },
+    { gb: 30, c: '#7a3fd1', zh: '激活 · 半成品', en: 'Activations · WIP', b: '≈30 GB' },
+    { gb: 5, c: '#9aa6b2', zh: 'context/碎片', en: 'context/fragments', b: '≈5 GB' }
+  ];
+  const segs = document.getElementById('segs'), leg = document.getElementById('leg');
+  let acc = 0;
+  items.forEach((it, k) => {
+    const x = X0 + acc * PX, w = it.gb * PX;
+    it.r = S('rect', { class: 'seg', x, y: 150, width: w, height: 56, fill: it.c, stroke: '#fff', 'stroke-width': 1.5 }, segs);
+    it.t = S('text', { class: 'fade', x: x + w / 2, y: 183, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#fff', text: it.gb }, segs);
+    acc += it.gb;
+    const lx = 40 + (k % 4) * 215, ly = 318 + Math.floor(k / 4) * 34;
+    it.lg = S('g', { class: 'fade' }, leg);
+    S('rect', { x: lx, y: ly - 13, width: 16, height: 16, rx: 3, fill: it.c }, it.lg);
+    it.lt = S('text', { x: lx + 22, y: ly, 'font-size': 13, fill: 'currentColor' }, it.lg);
+  });
+  const ax = document.getElementById('axis');
+  for (let g = 0; g <= 160; g += 20) {
+    S('line', { x1: X0 + g * PX, y1: 258, x2: X0 + g * PX, y2: 264, stroke: 'currentColor', opacity: .6 }, ax);
+    S('text', { x: X0 + g * PX, y: 280, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', opacity: .75, text: g + (g === 160 ? ' GB' : '') }, ax);
+  }
+  S('line', { x1: X0, y1: 258, x2: X0 + 160 * PX, y2: 258, stroke: 'currentColor', opacity: .4 }, ax);
+  // cure brackets for the last step
+  const brk = document.getElementById('brk');
+  const bracket = (g0, g1, y, up, col) => {
+    const g = S('g', { class: 'fade' }, brk), x0 = X0 + g0 * PX + 3, x1 = X0 + g1 * PX - 3, d = up ? 6 : -6;
+    S('path', { d: `M${x0} ${y + d}V${y}H${x1}V${y + d}`, fill: 'none', stroke: col, 'stroke-width': 2.5 }, g);
+    g.tx = S('text', { x: (x0 + x1) / 2, y: up ? y - 6 : y + 17, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: col }, g);
+    return g;
+  };
+  const cures = [
+    { g: bracket(0, 112, 132, true, '#1d5fd6'), zh: 'ZeRO / FSDP：分到 N 个分厂 ÷N', en: 'ZeRO / FSDP: split over N plants ÷N' },
+    { g: bracket(112, 142, 132, true, '#7a3fd1'), zh: '重计算', en: 'recompute' },
+    { g: bracket(28, 112, 216, false, '#b45309'), zh: 'Offload：账本搬去 CPU', en: 'Offload: ledgers to CPU' },
+    { g: bracket(112, 142, 216, false, '#7a3fd1'), zh: 'FlashAttention', en: 'FlashAttention' }
+  ];
+  const head = document.getElementById('head'), tot = document.getElementById('tot');
+  const yard = document.getElementById('yard'), yardT = document.getElementById('yardT');
+  const steps = [
+    { zh: '空仓库：一张 A100/H100 的 HBM 只有 80 GB。我们要训练 7B 模型，看看每类货各占多少。', en: 'An empty warehouse: one A100/H100 has 80 GB of HBM. We want to train a 7B model; let us see what each kind of stock takes.' },
+    { zh: '生产图纸：FP16 参数，7×10⁹ × 2 字节 = 14 GB。推理只需要这一项（外加 KV cache）。', en: 'Blueprints: FP16 parameters, 7×10⁹ × 2 bytes = 14 GB. Inference needs only this (plus the KV cache).' },
+    { zh: '返修单：反向传播给每个参数一个梯度，FP16 也是 14 GB。', en: 'Correction notes: backward gives every parameter a gradient, FP16, another 14 GB.' },
+    { zh: '工艺账本 1：一份 FP32 精确图纸（master weights），4 字节/参数 = 28 GB，保证小步更新不被舍入吃掉。', en: 'Ledger 1: an exact FP32 copy of the blueprints (master weights), 4 bytes/param = 28 GB, so tiny updates are not rounded away.' },
+    { zh: '工艺账本 2：Adam 一阶动量 m（改动趋势），FP32，又是 28 GB。仓库已经满了。', en: 'Ledger 2: Adam first moment m (the trend), FP32, another 28 GB. The warehouse is now full.' },
+    { zh: '工艺账本 3：Adam 二阶矩 v（波动），28 GB。模型状态合计 16Φ = 112 GB，超出 32 GB，OOM！', en: 'Ledger 3: Adam second moment v (jumpiness), 28 GB. Model states total 16Φ = 112 GB, 32 GB over: OOM!' },
+    { zh: '还有半成品：每层激活值留到反向用，s=2048、b=1 约 30 GB；再加 context、碎片约 5 GB，总计约 147 GB。', en: 'Then the WIP: every layer keeps activations for backward, about 30 GB at s=2048, b=1; plus about 5 GB of context and fragments, roughly 147 GB in total.' },
+    { zh: '对症下药：模型状态靠 ZeRO/FSDP 分到多个分厂，账本可以 Offload 到 CPU，半成品靠重计算现做，FlashAttention 不存注意力大表。', en: 'Pick the cure: shard model states across plants with ZeRO/FSDP, offload the ledgers to the CPU, remake WIP with recompute, and let FlashAttention skip the big attention matrix.' }
+  ];
+  const render = i => {
+    const shown = i <= 5 ? i : (i === 6 ? 7 : 7);
+    let sum = 0;
+    items.forEach((it, k) => {
+      const on = k < shown;
+      it.r.style.transform = on ? 'scaleX(1)' : 'scaleX(0)';
+      it.t.classList.toggle('hide', !on);
+      it.lg.classList.toggle('hide', !on);
+      it.lt.textContent = L(it.zh, it.en) + '  ' + it.b;
+      if (on) sum += it.gb;
+    });
+    const last = items[shown - 1];
+    head.textContent = i === 0 ? L('7B 模型，Adam，混合精度', '7B model, Adam, mixed precision')
+      : i === 7 ? L('四种对策', 'Four cures')
+      : i === 6 ? L('+ 激活 30 + 开销 5', '+ activations 30 + overhead 5')
+      : '+ ' + last.gb + ' GB  ' + L(last.zh, last.en);
+    tot.textContent = i === 0 ? L('仓库容量 80 GB', 'Capacity 80 GB') : L('合计 ', 'Total ') + sum + ' GB / 80 GB';
+    const over = sum > 80;
+    yard.setAttribute('fill', over ? 'url(#hatch)' : 'none');
+    yard.setAttribute('stroke', over ? '#d93a1f' : '#9aa6b2');
+    yardT.textContent = over && i !== 7 ? L('仓库外：放不下 = OOM', 'Outside: does not fit = OOM') : '';
+    cures.forEach(c => { c.g.classList.toggle('hide', i !== 7); c.g.tx.textContent = L(c.zh, c.en); });
+  };
+  FA.player('#a1', { steps, render, interval: 2800 });
+}
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const L = (zh, en) => FA.lang() === 'en' ? en : zh;
+  const M = [[1.3, 2048, 24, 16], [7, 4096, 32, 32], [13, 5120, 40, 40], [34, 8192, 48, 64], [70, 8192, 80, 64]];
+  const $ = id => document.getElementById(id);
+  const bar = $('c-bar'), axis = $('c-axis');
+  const cols = ['#1d5fd6', '#15803d', '#b45309', '#7a3fd1', '#9aa6b2'];
+  const rects = cols.map(c => S('rect', { class: 'seg2', x: 20, y: 30, width: 0, height: 60, fill: c, stroke: '#fff', 'stroke-width': 1 }, bar));
+  const calc = () => {
+    const [P, h, Ly, a] = M[+$('c-model').value];
+    const s = 2 ** +$('c-s').value, b = 2 ** +$('c-b').value;
+    $('c-sv').textContent = s; $('c-bv').textContent = b;
+    const fa = $('c-fa').checked, rc = $('c-rc').checked;
+    const perLayer = s * b * h * (34 + (fa ? 0 : 5 * a * s / h));   // bytes
+    const act = (rc ? Ly * 2 * s * b * h + perLayer : Ly * perLayer) / 1e9;
+    const parts = [2 * P, 2 * P, 12 * P, act, 5];
+    const total = parts.reduce((x, y) => x + y, 0);
+    const maxGB = Math.max(160, Math.ceil(total / 80) * 80);
+    const px = 860 / maxGB;
+    let x = 20;
+    parts.forEach((g, k) => { rects[k].setAttribute('x', x); rects[k].setAttribute('width', Math.max(0, g * px)); x += g * px; });
+    const cx = 20 + 80 * px;
+    $('c-cap').setAttribute('x1', cx); $('c-cap').setAttribute('x2', cx); $('c-capT').setAttribute('x', cx);
+    axis.innerHTML = '';
+    const stepG = maxGB <= 160 ? 20 : maxGB <= 800 ? 100 : 500;
+    for (let g = 0; g <= maxGB; g += stepG) S('text', { x: 20 + g * px, y: 128, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', opacity: .75, text: g }, axis);
+    S('text', { x: 880, y: 146, 'text-anchor': 'end', 'font-size': 12, fill: 'currentColor', opacity: .75, text: 'GB' }, axis);
+    const f = v => v < 10 ? v.toFixed(1) : Math.round(v);
+    $('c-out').innerHTML = L(
+      `<b style="color:#1d5fd6">参数 ${f(2 * P)}</b> + <b style="color:#15803d">梯度 ${f(2 * P)}</b> + <b style="color:#b45309">优化器 ${f(12 * P)}</b> + <b style="color:#7a3fd1">激活 ${f(act)}</b> + 开销 5 = <b>${f(total)} GB</b>，约等于 <b>${Math.ceil(total / 80)}</b> 张 80 GB 卡的容量（不分片时单卡放不下就 OOM）。估算式：GPT 类，FP16 激活，无张量并行。`,
+      `<b style="color:#1d5fd6">params ${f(2 * P)}</b> + <b style="color:#15803d">grads ${f(2 * P)}</b> + <b style="color:#b45309">optimizer ${f(12 * P)}</b> + <b style="color:#7a3fd1">activations ${f(act)}</b> + overhead 5 = <b>${f(total)} GB</b>, about <b>${Math.ceil(total / 80)}</b> × 80 GB cards worth (without sharding, one card that can't hold it OOMs). Estimate: GPT-style, FP16 activations, no tensor parallelism.`);
+  };
+  ['c-model', 'c-s', 'c-b', 'c-fa', 'c-rc'].forEach(id => { $(id).addEventListener('input', calc); $(id).addEventListener('change', calc); });
+  document.addEventListener('fa-lang', calc);
+  calc();
+}
+</script>
+</body>
+</html>

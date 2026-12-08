@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Warp 与分支发散 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .lane{transform-origin:0 0;transition:transform .7s cubic-bezier(.4,.1,.2,1),opacity .5s}
+#a1 .lane circle{transition:fill .45s,opacity .45s}
+#a1 .pc{transition:transform .6s cubic-bezier(.4,.1,.2,1)}
+#a1 .mbit{transition:fill .4s}
+#a1 .slot{transition:opacity .4s}
+#a1 .slot .bar{transition:width .5s}
+#a1 .hide{opacity:0}
+#a1 .code{font-family:var(--mono)}
+</style>
+</head>
+<body data-topic="warp-simt">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">车间里的工人不是一个个单独指挥的，而是<b>32 人站成一排</b>，由一位领班喊口令：“取料！”“加工！”“入库！”。整排人<b>只听同一个口令</b>（一个指令指针），每人手里的料不同。这样领班只喊一次，32 个人一起动，省下了给每人配一个领班的成本。这一排就是 <b>Warp</b>，这种干法叫 <b>SIMT</b>。</p>
+    <p class="zh">麻烦出在口令带条件的时候：“红箱子的人刷漆，其余的人抛光。”领班一次只能喊一种动作，于是先喊“刷漆”，拿蓝箱子的 16 人<b>原地站着等</b>（被掩码屏蔽）；再喊“抛光”，刚才刷漆的 16 人又站着等。两段活<b>串行</b>干完，整排人才重新<b>汇合</b>继续齐步走。干活的总时间是两条路径之和，一半人手白白空站——这就是<b>分支发散（Warp Divergence）</b>。</p>
+    <p class="zh">诀窍是<b>按排分活</b>：让“刷漆还是抛光”只取决于你在哪一排（<code>threadIdx.x / 32</code>），而不是你在排里的第几个。这样每一排要么全刷漆、要么全抛光，谁也不用等。</p>
+    <p class="en">Workers aren't directed one by one. They stand in <b>rows of 32</b>, and one foreman shouts the commands: “Fetch!” “Machine!” “Store!”. The whole row <b>follows the same command</b> (one instruction pointer), each on their own material. One shout moves 32 people, so the factory saves the cost of a foreman per worker. That row is a <b>warp</b>, and this way of working is <b>SIMT</b>.</p>
+    <p class="en">Trouble starts when the command has a condition: “red crates get painted, the rest get polished.” The foreman can only shout one action at a time. First “paint”: the 16 people with blue crates <b>stand still and wait</b> (they're masked off). Then “polish”: now the painters stand idle. The two jobs run <b>one after the other</b>, and only then does the row <b>reconverge</b> and march on together. Total time is the sum of both paths, and half the row was idle each time. That is <b>warp divergence</b>.</p>
+    <p class="en">The trick is to <b>split work by row</b>: make “paint or polish” depend on which row you're in (<code>threadIdx.x / 32</code>), not on your position inside the row. Then every row is all-paint or all-polish, and nobody waits.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>GPU / CUDA</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">32 人一排齐步走</span><span class="en">A row of 32 in lockstep</span></td><td>Warp (32 threads)</td><td><span class="zh">硬件调度和发射指令的基本单位</span><span class="en">The basic unit the hardware schedules and issues</span></td></tr>
+      <tr><td><span class="zh">排里的位置</span><span class="en">Position in the row</span></td><td>Lane = <code>threadIdx.x % 32</code></td><td><span class="zh">Warp 号 = <code>threadIdx.x / 32</code></span><span class="en">Warp id = <code>threadIdx.x / 32</code></span></td></tr>
+      <tr><td><span class="zh">领班的一声口令</span><span class="en">One shout from the foreman</span></td><td><span class="zh">一条指令（共享 PC）</span><span class="en">One instruction (shared PC)</span></td><td><span class="zh">同一时刻全排执行同一条指令</span><span class="en">The whole row runs the same instruction at once</span></td></tr>
+      <tr><td><span class="zh">谁该干、谁站着等的名单</span><span class="en">List of who works and who waits</span></td><td>Active mask</td><td><span class="zh">被屏蔽的 lane 不写回结果</span><span class="en">Masked lanes don't write results</span></td></tr>
+      <tr><td><span class="zh">“红箱刷漆、其余抛光”</span><span class="en">“Red crates paint, others polish”</span></td><td>Warp divergence</td><td><span class="zh">两条路径串行，耗时相加</span><span class="en">Both paths run serially; their times add up</span></td></tr>
+      <tr><td><span class="zh">干完重新排好队</span><span class="en">Lining up again afterwards</span></td><td>Reconvergence</td><td><span class="zh">分支结束后恢复 32 人齐步</span><span class="en">After the branch, all 32 march together again</span></td></tr>
+      <tr><td><span class="zh">按排分活</span><span class="en">Splitting work by row</span></td><td><span class="zh">Warp 对齐的条件</span><span class="en">Warp-uniform condition</span></td><td><span class="zh">整排同进同出，无发散</span><span class="en">Whole warp takes one path: no divergence</span></td></tr>
+      <tr><td><span class="zh">车间里的几位调度员</span><span class="en">The workshop's dispatchers</span></td><td>Warp scheduler<span class="zh">（H100 每 SM 4 个）</span><span class="en"> (4 per SM on H100)</span></td><td><span class="zh">每周期挑一排就绪的发口令</span><span class="en">Each cycle picks a ready warp to issue</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：一排工人遇到 if/else</span><span class="en">Animation: a row of workers meets an if/else</span></h2>
+  <p class="zh">32 个 lane 执行同一段代码。看左上角的口令指针、右上角的 active mask，以及下方每条指令占用的发射槽有几人真在干活。</p>
+  <p class="en">32 lanes run one piece of code. Watch the instruction pointer (top left), the active mask (top right), and how many lanes do real work in each issue slot (bottom).</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 430" role="img" aria-label="Warp divergence animation">
+      <rect x="20" y="14" width="410" height="160" rx="10" fill="#22313f"/>
+      <g id="code"></g>
+      <g class="pc" id="pc"><path d="M30 0 L44 8 L30 16 Z" fill="#ffc400"/></g>
+      <rect x="450" y="14" width="430" height="160" rx="10" fill="none" stroke="currentColor" stroke-opacity=".35" stroke-dasharray="6 5"/>
+      <text x="466" y="40" font-size="14" font-weight="700" fill="currentColor">active mask</text>
+      <g id="mask"></g>
+      <text id="hex" x="466" y="122" font-size="16" font-weight="700" fill="#0f8a8a" class="code"></text>
+      <text id="cnt" x="466" y="152" font-size="14" fill="currentColor"></text>
+      <g id="lanes"></g>
+      <text id="rowlab" x="450" y="282" text-anchor="middle" font-size="13" fill="currentColor" opacity=".75"></text>
+      <text id="slotlab" x="20" y="326" font-size="13" font-weight="700" fill="currentColor"></text>
+      <g id="slots"></g>
+      <text id="eff" x="450" y="404" text-anchor="middle" font-size="16" font-weight="700" fill="#d93a1f"></text>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>SIMT（Single Instruction, Multiple Threads）</b>：SM 把分配给它的 Block 切成每 32 个线程一组的 <b>Warp</b>。Warp 调度器在每个发射周期挑一个<b>就绪</b>的 Warp 发射一条指令，这条指令在 32 个 lane 上同时执行，各自操作自己寄存器里的数据。</p>
+  <p class="en"><b>SIMT (single instruction, multiple threads)</b>: an SM cuts each block it receives into <b>warps</b> of 32 threads. Every issue cycle, a warp scheduler picks one <b>ready</b> warp and issues one instruction, which runs on all 32 lanes at once, each on the data in its own registers.</p>
+  <h3><span class="zh">发散是怎么执行的</span><span class="en">How divergence is executed</span></h3>
+  <ul class="zh">
+    <li>Volta 之前：一个 Warp 共用<b>一个 PC + 一个 active mask</b>。遇到分支时，硬件先执行一条路径（不走这条路的 lane 被屏蔽），再执行另一条，最后在汇合点恢复全掩码。</li>
+    <li>Volta（sm_70）起：<b>独立线程调度</b>，每个线程有自己的 PC 和调用栈，发散的线程可以交错推进；但同一时刻发射的仍是一条指令，发散的代价没有消失。需要 lane 之间交换数据时，用带 mask 的 <code>__shfl_sync</code> 等 <code>_sync</code> 原语，或用 <code>__syncwarp()</code> 显式汇合，不要再假设“同一 Warp 天然同步”。</li>
+    <li>控制流（<code>if / switch / for / while</code>）只在<b>同一 Warp 内</b>条件不一致时才发散；不同 Warp 走不同路径没有任何代价。</li>
+  </ul>
+  <ul class="en">
+    <li>Before Volta: a warp shares <b>one PC and one active mask</b>. At a branch, the hardware runs one path (lanes not on it are masked), then the other, and restores the full mask at the reconvergence point.</li>
+    <li>From Volta (sm_70): <b>independent thread scheduling</b>. Each thread has its own PC and call stack, so diverged threads can interleave. But only one instruction is issued at a time, so divergence still costs. When lanes exchange data, use masked <code>_sync</code> primitives such as <code>__shfl_sync</code>, or reconverge explicitly with <code>__syncwarp()</code>. Don't assume a warp is “naturally in sync”.</li>
+    <li>Control flow (<code>if / switch / for / while</code>) only diverges when the condition differs <b>inside one warp</b>. Different warps taking different paths costs nothing.</li>
+  </ul>
+  <div class="formula">η_branch ≈ active lane-cycles / (32 × issued warp-cycles)</div>
+  <h3><span class="zh">不是所有 if 都慢</span><span class="en">Not every if is slow</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">情况</span><span class="en">Case</span></th><th><span class="zh">会发散吗</span><span class="en">Diverges?</span></th><th><span class="zh">说明</span><span class="en">Note</span></th></tr></thead>
+    <tbody>
+      <tr><td><code>if (threadIdx.x % 2 == 0)</code></td><td><span class="zh">是，每个 Warp 都 16/16</span><span class="en">Yes, every warp splits 16/16</span></td><td><span class="zh">两条路径都要跑，约慢一倍</span><span class="en">Both paths run, about 2× the time</span></td></tr>
+      <tr><td><code>if ((threadIdx.x / 32) % 2 == 0)</code></td><td><span class="zh">否</span><span class="en">No</span></td><td><span class="zh">条件按 Warp 对齐</span><span class="en">Condition is warp-aligned</span></td></tr>
+      <tr><td><code>if (blockIdx.x % 2 == 0)</code></td><td><span class="zh">否</span><span class="en">No</span></td><td><span class="zh">整个 Block 同进同出</span><span class="en">The whole block goes one way</span></td></tr>
+      <tr><td><code>if (idx &lt; n)</code></td><td><span class="zh">只有尾部一个 Warp</span><span class="en">Only the tail warp</span></td><td><span class="zh">影响可以忽略</span><span class="en">Negligible</span></td></tr>
+      <tr><td><span class="zh">分支体只有一两条指令</span><span class="en">Branch body of 1–2 instructions</span></td><td><span class="zh">常被编译成 Predication</span><span class="en">Often compiled to predication</span></td><td><span class="zh">两边都发射，用谓词决定是否写回，没有真正跳转</span><span class="en">Both sides issue; a predicate decides who writes back, no real jump</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">Warp 调度与延迟隐藏</span><span class="en">Warp scheduling and latency hiding</span></h3>
+  <p class="zh">每个 SM 有多个 Warp 调度器（H100 每 SM 4 个）。一个 Warp 发出 Global Memory 读请求后要等<b>数百个时钟周期</b>，调度器不会干等，而是立刻切到另一个就绪的 Warp。Warp 的上下文（寄存器）一直留在 SM 上，所以切换几乎零成本。这就是 GPU 靠“人多”而不是靠大缓存和分支预测来掩盖延迟的原因，详见 <a href="occupancy.html">Occupancy</a>。</p>
+  <p class="en">Each SM has several warp schedulers (4 per SM on H100). After a warp issues a global memory load it waits <b>several hundred clock cycles</b>. The scheduler doesn't wait; it switches to another ready warp. Warp state (registers) stays resident on the SM, so switching is almost free. That's why a GPU hides latency with “many workers” instead of big caches and branch predictors; see <a href="occupancy.html">Occupancy</a>.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：把发散改成按 Warp 对齐</span><span class="en">Example: making a branch warp-uniform</span></h2>
+  <pre><code>// Bad: odd/even lanes in the SAME warp take different paths
+__global__ void divergent(float* data, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i &lt; n) {
+        if (i % 2 == 0) data[i] = data[i] * 2.0f;   // path A: 16 lanes
+        else            data[i] = data[i] + 1.0f;   // path B: other 16 lanes
+    }
+}
+
+// Better: decide per warp (i / 32), so a whole warp takes one path
+__global__ void warpUniform(float* data, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i &lt; n) {
+        if ((i / 32) % 2 == 0) data[i] = data[i] * 2.0f;   // even warps
+        else                   data[i] = data[i] + 1.0f;   // odd warps
+    }
+}</code></pre>
+  <p class="zh">算一算（按动画里的 5 条指令计）：发散版本每个 Warp 发射 LD、CMP、A、B、ST 共 5 次，有效 lane 数是 32+32+16+16+32 = 128，占用的 lane 槽位是 5 × 32 = 160，效率 <b>128 / 160 = 80%</b>。分支体越长，效率越接近 <b>50%</b>：若 A、B 各有 20 条指令，效率约 (2×32 + 40×16) / (42×32) ≈ <b>52%</b>。按 Warp 对齐后每个 Warp 只走一条路径，效率 <b>100%</b>。注意两个版本的<b>算法含义不同</b>（哪个元素走哪条路变了）——真实工作中通常是先<b>重排数据</b>（如按类别排序、把同类任务分到同一 Warp），再让条件变得对齐。</p>
+  <p class="en">Do the sum (with the 5 instructions in the animation): the divergent version issues LD, CMP, A, B, ST, five times per warp. Useful lanes are 32+32+16+16+32 = 128 out of 5 × 32 = 160 lane slots, so efficiency is <b>128 / 160 = 80%</b>. Longer branch bodies push it toward <b>50%</b>: with 20 instructions on each side, efficiency ≈ (2×32 + 40×16) / (42×32) ≈ <b>52%</b>. Warp-aligned, each warp runs one path: <b>100%</b>. Note the two versions are <b>not the same algorithm</b> (which element takes which path changes). In real code you usually <b>reorder the data</b> first (sort by category, group similar tasks into the same warp) so the condition becomes uniform.</p>
+  <p class="zh">同样的道理也出现在 Shared Memory 规约里：交错寻址 <code>if (tid % (2*s) == 0)</code> 每轮在每个 Warp 内都发散，改成连续寻址 <code>if (tid &lt; s)</code> 后，只要 s ≥ 32，每个 Warp 就要么全干、要么全歇，见 <a href="reduction.html">并行归约</a>。</p>
+  <p class="en">The same idea shows up in shared-memory reductions: interleaved addressing <code>if (tid % (2*s) == 0)</code> diverges inside every warp each round; with sequential addressing <code>if (tid &lt; s)</code>, as long as s ≥ 32 each warp is either all working or all idle. See <a href="reduction.html">Parallel reduction</a>.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>以为“有 if 就慢”。</b>只有同一 Warp 内条件不一致才发散；短分支常被 Predication 消化。用 Nsight Compute 看 Divergent Branch / Branch Efficiency，不要只看源码猜。</li>
+    <li><b>以为 Volta 之后发散就免费了。</b>独立线程调度解决的是正确性和死锁问题（如 Warp 内自旋锁），不是吞吐问题；两条路径仍要分别发射。</li>
+    <li><b>在发散分支里调用 <code>__syncthreads()</code>。</b>Block 内线程不能一致到达 Barrier，可能死锁或未定义行为。</li>
+    <li><b>旧代码依赖“Warp 内天然同步”。</b>不带 <code>_sync</code> 的 shuffle、省略 <code>__syncwarp()</code> 的 warp 内协作，在 Volta+ 上可能出现竞态。</li>
+    <li><b>Block 大小不是 32 的倍数。</b>例如 100 线程：最后一个 Warp 只有 4 个 lane 有活，另外 28 个 lane 空跑。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>“Any if is slow.”</b> Divergence only happens when the condition differs inside one warp, and short branches are often predicated. Check Divergent Branch / Branch Efficiency in Nsight Compute instead of guessing from source.</li>
+    <li><b>“Since Volta, divergence is free.”</b> Independent thread scheduling fixes correctness and deadlocks (e.g. spin locks inside a warp), not throughput. Both paths are still issued separately.</li>
+    <li><b>Calling <code>__syncthreads()</code> inside a divergent branch.</b> Not all threads of the block reach the barrier: deadlock or undefined behaviour.</li>
+    <li><b>Old code relying on “warps are implicitly synchronous”.</b> Non-<code>_sync</code> shuffles or warp cooperation without <code>__syncwarp()</code> can race on Volta+.</li>
+    <li><b>Block size not a multiple of 32.</b> With 100 threads the last warp has 4 busy lanes and 28 idle ones.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：32 在 CUDA 里为什么是神奇数字？</span><span class="en">Interview: why is 32 a magic number in CUDA?</span></summary><div>
+    <p class="zh">Warp 大小是 32：调度、发射、分支掩码、合并访存（32 个 lane 的地址集合）、Shared Memory 的 32 个 bank、warp shuffle 都以 32 为单位。Block 取 32 的倍数、条件按 Warp 对齐、数据按 32 对齐，才能把硬件用满。</p>
+    <p class="en">The warp size is 32: scheduling, issue, the branch mask, memory coalescing (the address set of 32 lanes), the 32 shared-memory banks and warp shuffles all work in units of 32. Block sizes in multiples of 32, warp-aligned conditions and 32-aligned data keep the hardware fully used.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：如何判断 Kernel 是否存在 Warp 发散？怎么优化？</span><span class="en">Interview: how do you detect warp divergence, and how do you fix it?</span></summary><div>
+    <p class="zh">用 Nsight Compute 看 Divergent Branch、Branch Efficiency 以及 Warp State 里的相关 stall。优化：让条件只依赖 <code>threadIdx.x / 32</code> 或 <code>blockIdx</code>；把数据按类别重排使同类任务落在同一 Warp；把很短的分支写成无分支算术（<code>select</code>、<code>fmaxf</code> 等）或交给 Predication；规约中用连续寻址代替交错寻址。</p>
+    <p class="en">In Nsight Compute check Divergent Branch, Branch Efficiency and the related warp stalls. Fixes: make the condition depend only on <code>threadIdx.x / 32</code> or <code>blockIdx</code>; reorder data so similar work lands in one warp; turn tiny branches into branch-free arithmetic (<code>select</code>, <code>fmaxf</code>…) or let predication handle them; in reductions use sequential instead of interleaved addressing.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：为什么 GPU 需要数千个线程，而不是像 CPU 那样用大缓存？</span><span class="en">Interview: why does a GPU need thousands of threads instead of big caches like a CPU?</span></summary><div>
+    <p class="zh">GPU 把芯片面积省给计算单元，用海量 Warp 的快速切换来隐藏约数百个周期的显存延迟：一个 Warp 等数据时，调度器立刻发射别的 Warp 的指令。CPU 则靠大缓存、分支预测和乱序执行让单线程少等。</p>
+    <p class="en">A GPU spends its die area on compute units and hides the several-hundred-cycle memory latency by switching between many warps: while one waits for data, the scheduler issues another's instructions. A CPU instead uses big caches, branch prediction and out-of-order execution to keep one thread from waiting.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">一个 Warp 是 32 人听一个口令的一排：口令一分岔，一半人站着等；按排分活，就没人白站。</p>
+  <p class="en">A warp is a row of 32 following one command: split the command and half the row stands idle; split the work by row and nobody waits.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="cuda-kernel,occupancy,reduction,coalescing,gpu-arch"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/">CUDA C++ Programming Guide</a> — NVIDIA (living document)</li><li><a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/">CUDA C++ Best Practices Guide</a> — NVIDIA (living document)</li><li><a href="https://docs.nvidia.com/nsight-compute/">Nsight Compute documentation</a> — NVIDIA</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const TEAL = '#0f8a8a', BLUE = '#1d5fd6', ORG = '#c2410c', GREY = '#9aa6b2';
+  const code = document.getElementById('code'), pc = document.getElementById('pc');
+  const maskG = document.getElementById('mask'), lanesG = document.getElementById('lanes'), slotsG = document.getElementById('slots');
+  const hex = document.getElementById('hex'), cnt = document.getElementById('cnt'), eff = document.getElementById('eff');
+  const rowlab = document.getElementById('rowlab'), slotlab = document.getElementById('slotlab');
+  const lines = [
+    ['float x = data[i];', 0],
+    ['if (i % 2 == 0)', 0],
+    ['x = x * 2.0f;    // path A', 1],
+    ['else', 0],
+    ['x = x + 1.0f;    // path B', 1],
+    ['data[i] = x;', 0]
+  ];
+  const ltxt = lines.map(([t, ind], k) => S('text', { x: 54 + ind * 28, y: 42 + k * 23, 'font-size': 14, fill: '#e9edf1', class: 'code', text: t }, code));
+  // mask bits
+  const bits = [];
+  for (let k = 0; k < 32; k++) bits.push(S('rect', { class: 'mbit', x: 466 + k * 12.8, y: 56, width: 10.5, height: 30, rx: 2, fill: TEAL }, maskG));
+  S('text', { x: 466, y: 102, 'font-size': 12, fill: 'currentColor', opacity: .7, text: 'lane 0' }, maskG);
+  S('text', { x: 872, y: 102, 'text-anchor': 'end', 'font-size': 12, fill: 'currentColor', opacity: .7, text: 'lane 31' }, maskG);
+  // 32 lanes (workers)
+  const lanes = [];
+  for (let k = 0; k < 32; k++) {
+    const g = S('g', { class: 'lane' }, lanesG);
+    const x = 40 + k * 26.4, y = 222;
+    const c = S('circle', { cx: x, cy: y, r: 11.5, fill: TEAL }, g);
+    const t = S('text', { x: x, y: y + 4, 'text-anchor': 'middle', 'font-size': 11, 'font-weight': 700, fill: '#fff', text: k }, g);
+    lanes.push({ g, c, t });
+  }
+  // issue slots
+  const slots = [];
+  for (let j = 0; j < 5; j++) {
+    const g = S('g', { class: 'slot' }, slotsG);
+    const x = 130 + j * 150;
+    S('rect', { x, y: 306, width: 138, height: 42, rx: 6, fill: 'none', stroke: 'currentColor', 'stroke-opacity': .45 }, g);
+    const bar = S('rect', { class: 'bar', x: x + 3, y: 309, width: 0, height: 36, rx: 4, fill: TEAL, 'fill-opacity': .85 }, g);
+    const lab = S('text', { x: x + 69, y: 332, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: 'currentColor', class: 'code' }, g);
+    slots.push({ g, bar, lab });
+  }
+  const steps = [
+    { zh: '一排 32 人（一个 Warp）听同一个口令。领班喊第一条：float x = data[i]，32 个 lane 全部在干活，mask 全 1。', en: 'A row of 32 (one warp) follows one command. The foreman issues line 1, float x = data[i]: all 32 lanes work, the mask is all ones.' },
+    { zh: '第二条是比较 i % 2 == 0：每个人都算出自己的条件。偶数 lane 要走路径 A（蓝），奇数 lane 要走路径 B（橙）。同一排里出现了分歧。', en: 'Line 2 compares i % 2 == 0. Each lane computes its own condition: even lanes want path A (blue), odd lanes want path B (orange). The row now disagrees.' },
+    { zh: '领班只能先喊路径 A：16 个偶数 lane 刷漆，16 个奇数 lane 被屏蔽，站到一边等（灰色）。mask = 0x55555555，这个发射槽只有一半人干活。', en: 'The foreman issues path A first: 16 even lanes work, 16 odd lanes are masked and step aside (grey). Mask = 0x55555555; this issue slot is only half used.' },
+    { zh: '再喊路径 B：轮到奇数 lane 干活，偶数 lane 站着等。两条路径串行执行，时间相加。', en: 'Then path B: now the odd lanes work and the even lanes wait. The two paths run one after the other, so their times add up.' },
+    { zh: '分支结束，32 人在汇合点重新排齐，一起执行 data[i] = x。5 个发射槽里有效 lane 128 个，满载应是 160 个：效率 80%。', en: 'The branch ends; all 32 reconverge and run data[i] = x together. 5 issue slots did 128 useful lane-steps out of 160: 80% efficiency.' },
+    { zh: '修复：条件改成 (i / 32) % 2 == 0，按“排”分活。这一整排都走路径 A（下一排的 Warp 全走 B），没有人站着等，只需 4 个发射槽，效率 100%。', en: 'Fix: change the condition to (i / 32) % 2 == 0 and split work by row. This whole warp takes path A (the next warp takes all of B). Nobody waits, 4 issue slots, 100% efficiency.' }
+  ];
+  const plan = [
+    { line: 0, slots: [['LD', 32]] },
+    { line: 1, slots: [['LD', 32], ['CMP', 32]] },
+    { line: 2, slots: [['LD', 32], ['CMP', 32], ['A', 16]] },
+    { line: 4, slots: [['LD', 32], ['CMP', 32], ['A', 16], ['B', 16]] },
+    { line: 5, slots: [['LD', 32], ['CMP', 32], ['A', 16], ['B', 16], ['ST', 32]] },
+    { line: 5, slots: [['LD', 32], ['CMP', 32], ['A', 32], ['ST', 32]] }
+  ];
+  const render = i => {
+    const p = plan[i], zh = FA.lang() === 'zh';
+    ltxt[1].textContent = i === 5 ? 'if ((i / 32) % 2 == 0)' : 'if (i % 2 == 0)';
+    ltxt.forEach((t, k) => t.setAttribute('fill', k === p.line ? '#ffc400' : '#e9edf1'));
+    pc.style.transform = `translate(0px,${29 + p.line * 23}px)`;
+    // lane state: 'all' | 'split' | 'A' | 'B'
+    let act = k => true, col = k => TEAL;
+    if (i === 1) col = k => (k % 2 === 0 ? BLUE : ORG);
+    if (i === 2) { act = k => k % 2 === 0; col = k => BLUE; }
+    if (i === 3) { act = k => k % 2 === 1; col = k => ORG; }
+    if (i === 5) col = k => BLUE;
+    let n = 0;
+    lanes.forEach((L, k) => {
+      const a = act(k); if (a) n++;
+      L.c.setAttribute('fill', a ? col(k) : GREY);
+      L.c.setAttribute('opacity', a ? 1 : .35);
+      L.t.setAttribute('fill', a ? '#fff' : '#1b2026');
+      L.g.style.transform = a ? 'translate(0px,0px)' : 'translate(0px,26px)';
+      bits[k].setAttribute('fill', a ? (i === 2 ? BLUE : i === 3 ? ORG : i === 5 ? BLUE : TEAL) : GREY);
+      bits[k].setAttribute('fill-opacity', a ? 1 : .3);
+    });
+    const m = i === 2 ? '0x55555555' : i === 3 ? '0xAAAAAAAA' : '0xFFFFFFFF';
+    hex.textContent = 'mask = ' + m;
+    cnt.textContent = (zh ? '在干活的 lane：' : 'active lanes: ') + n + ' / 32';
+    rowlab.textContent = zh ? '一个 Warp = 32 个 lane（灰色下沉 = 被屏蔽、站着等）' : 'one warp = 32 lanes (grey and lowered = masked, waiting)';
+    slotlab.textContent = zh ? '发射槽' : 'issue slots';
+    slots.forEach((s, j) => {
+      const d = p.slots[j];
+      s.g.classList.toggle('hide', !d);
+      if (!d) return;
+      s.bar.setAttribute('width', 132 * d[1] / 32);
+      s.bar.setAttribute('fill', d[0] === 'A' ? BLUE : d[0] === 'B' ? ORG : TEAL);
+      s.lab.textContent = d[0] + '  ' + d[1] + '/32';
+    });
+    const used = p.slots.reduce((a, d) => a + d[1], 0), tot = p.slots.length * 32;
+    eff.textContent = (i >= 4) ? (zh ? 'SIMT 效率 = ' : 'SIMT efficiency = ') + used + ' / ' + tot + ' = ' + Math.round(100 * used / tot) + '%' : '';
+  };
+  FA.player('#a1', { steps, render, interval: 3000 });
+}
+</script>
+</body>
+</html>

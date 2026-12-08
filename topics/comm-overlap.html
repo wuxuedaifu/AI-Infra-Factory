@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>梯度分桶与通信重叠 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .seg{transition:opacity .45s}
+#a1 .cursor{transform-origin:0 0;transition:transform .9s cubic-bezier(.4,.1,.2,1),opacity .4s}
+#a1 .lay rect{transition:fill .4s,stroke .4s}
+#a1 .hide{opacity:0}
+#a2 .knobs{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px 18px;padding:12px 14px;border-top:1px solid var(--line);background:var(--panel)}
+#a2 label{display:flex;flex-direction:column;font-size:14px;gap:2px}
+#a2 label b{font-family:var(--mono)}
+#a2 input{width:100%}
+#a2 .out{padding:10px 14px;border-top:1px solid var(--line);font-size:15px}
+</style>
+</head>
+<body data-topic="comm-overlap">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">每一轮试生产后，分厂要“找茬”：从<b>最后一道工序往前</b>逐道检查，写返修单（反向传播，梯度从最后一层先算出来）。返修单要送去和其他分厂汇总（All-Reduce）。笨办法是等 8 道工序<b>全部查完</b>，再叫一辆大卡车统一发货——检查时卡车空等，发货时检查员空等，两段时间直接相加。</p>
+    <p class="zh">聪明的做法是<b>边生产边发货</b>：门口摆几个<b>周转箱</b>（bucket，默认约 25 MB）。第 8、7、6 道工序的单子装满第一个箱子，立刻交给物流（独立的通信 stream）发走，检查员接着查第 5 道。这样运输时间大部分<b>藏在</b>检查时间后面，最后只剩一个箱子的“尾巴”要等。</p>
+    <p class="zh">箱子大小是门学问：箱子太小，每个都要付一次发车手续费（α），车次多得吓人；箱子太大，要等很久才装满，第一车出发太晚，尾巴变长。而且物流的司机也是从车间借的人手（通信 kernel 占 SM 和显存带宽），两边同时干活时，可能都变慢一点。</p>
+    <p class="en">After every trial run, a plant “finds faults”: it inspects stations <b>from the last one backwards</b> and writes correction notes (backward pass: the last layer's gradients appear first). The notes must be summed with the other plants (all-reduce). The naive way waits until <b>all 8 stations are inspected</b>, then sends one big truck. While inspecting, the truck idles; while shipping, the inspectors idle. The two times simply add up.</p>
+    <p class="en">The smart way is to <b>ship as you produce</b>. Put a few <b>totes</b> (buckets, about 25 MB by default) at the gate. Once notes from stations 8, 7 and 6 fill the first tote, hand it to logistics (a separate comm stream) and keep inspecting station 5. Most of the shipping now <b>hides behind</b> inspection, and only the last tote's “tail” is left to wait for.</p>
+    <p class="en">Tote size is an art. Too small, and each one pays a dispatch fee (α), so you end up with a huge number of trips. Too big, and it takes ages to fill, the first truck leaves late, and the tail grows. And the drivers are borrowed from the workshops (comm kernels use SMs and memory bandwidth), so when both sides work at once, each may slow down a little.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">训练系统</span><span class="en">Training system</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">从最后一道工序往前查</span><span class="en">Inspect from the last station backwards</span></td><td><span class="zh">反向传播：后层梯度先就绪</span><span class="en">Backward: later layers' grads are ready first</span></td><td><span class="zh">给“提前发货”创造了窗口</span><span class="en">Creates the window for early shipping</span></td></tr>
+      <tr><td><span class="zh">周转箱</span><span class="en">A tote</span></td><td>Gradient bucket（<code>bucket_cap_mb</code>=25）</td><td><span class="zh">把小梯度打包，合并 α</span><span class="en">Packs small grads, merges α costs</span></td></tr>
+      <tr><td><span class="zh">检查员 / 物流两条队伍</span><span class="en">Inspectors and logistics as two queues</span></td><td><span class="zh">计算 stream / NCCL stream</span><span class="en">Compute stream / NCCL stream</span></td><td><span class="zh">不同 stream 才能并行</span><span class="en">Separate streams are what allow parallelism</span></td></tr>
+      <tr><td><span class="zh">箱子满了立刻发车</span><span class="en">Ship as soon as a tote is full</span></td><td><span class="zh">bucket 就绪即异步 All-Reduce</span><span class="en">Async all-reduce when a bucket is ready</span></td><td>s<sub>i</sub> = max(r<sub>i</sub>, e<sub>i−1</sub>)</td></tr>
+      <tr><td><span class="zh">最后一箱的尾巴</span><span class="en">The last tote's tail</span></td><td><span class="zh">暴露通信 T<sub>exposed</sub></span><span class="en">Exposed comm T<sub>exposed</sub></span></td><td><span class="zh">真正拉长 step 的部分</span><span class="en">The part that actually lengthens the step</span></td></tr>
+      <tr><td><span class="zh">每车手续费</span><span class="en">Per-trip fee</span></td><td>α × <span class="zh">桶数</span><span class="en">bucket count</span></td><td><span class="zh">桶太小的代价</span><span class="en">The cost of tiny buckets</span></td></tr>
+      <tr><td><span class="zh">司机从车间借人</span><span class="en">Drivers borrowed from workshops</span></td><td><span class="zh">NCCL kernel 占 SM / HBM / PCIe</span><span class="en">NCCL kernels use SM / HBM / PCIe</span></td><td><span class="zh">Timeline 重叠 ≠ 一定更快</span><span class="en">Overlap on a timeline ≠ guaranteed speed-up</span></td></tr>
+      <tr><td><span class="zh">攒几轮再一起发</span><span class="en">Batch several rounds, ship once</span></td><td><span class="zh">梯度累积 + <code>no_sync()</code></span><span class="en">Grad accumulation + <code>no_sync()</code></span></td><td><span class="zh">直接减少通信次数</span><span class="en">Cuts the number of syncs outright</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 1：分桶前后的时间线</span><span class="en">Animation 1: the timeline before and after bucketing</span></h2>
+  <p class="zh">示意数字（单位 ms，自拟）：前向 30、反向 60（8 层各 7.5）、梯度 All-Reduce 共 45（3 个桶分别 17、17、11）。</p>
+  <p class="en">Illustrative numbers (ms, made up for this page): forward 30, backward 60 (8 layers × 7.5), gradient all-reduce 45 in total (3 buckets of 17, 17 and 11).</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 440" role="img" aria-label="Communication overlap timeline">
+      <g id="o1"></g>
+    </svg>
+  </div></div>
+
+  <h2><span class="zh">动画 2：桶大小模拟器</span><span class="en">Animation 2: bucket-size simulator</span></h2>
+  <p class="zh">一个简化的示意模型：2 GiB 梯度（约 1B 参数的 BF16 梯度）、16 个 rank，梯度在反向过程中均匀就绪；每个桶的通信 = α + 2(N−1)/N·桶大小/B，开始时间 = max(就绪, 上一个桶结束)。拖动滑块找“尾巴”最短的桶大小。</p>
+  <p class="en">A simplified illustrative model: 2 GiB of gradients (BF16 gradients of about 1B parameters), 16 ranks, gradients becoming ready evenly during backward. Each bucket costs α + 2(N−1)/N · size / B and starts at max(ready, previous bucket done). Drag the sliders to find the bucket size with the shortest tail.</p>
+  <div class="anim" id="a2"><div class="stage">
+    <svg viewBox="0 0 900 230" role="img" aria-label="Bucket overlap simulator"><g id="o2"></g></svg>
+  </div>
+    <div class="knobs">
+      <label><span><span class="zh">桶大小</span><span class="en">Bucket size</span> = <b id="o2bv"></b> MiB</span><input id="o2b" type="range" min="0" max="10" step="1" value="5"></label>
+      <label><span><span class="zh">反向时间</span><span class="en">Backward time</span> = <b id="o2tv"></b> ms</span><input id="o2t" type="range" min="10" max="300" step="5" value="120"></label>
+      <label><span>α = <b id="o2av"></b> μs</span><input id="o2a" type="range" min="1" max="500" step="1" value="30"></label>
+      <label><span><span class="zh">带宽 B</span><span class="en">Bandwidth B</span> = <b id="o2wv"></b> GB/s</span><input id="o2w" type="range" min="5" max="200" step="5" value="40"></label>
+    </div>
+    <div class="out" id="o2out"></div>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>通信计算重叠</b>：把集合通信放到独立的 CUDA stream 上异步执行，与不依赖其结果的计算并行，从而把通信时间“藏”进计算时间。前提是两者用不同的硬件资源：计算 kernel 跑在 SM 上，通信走 NVLink / 网卡（NCCL kernel 也占少量 SM）。优化目标不是通信 kernel 本身最短，而是<b>暴露时间</b>最短：</p>
+  <p class="en"><b>Comm/compute overlap</b>: run collectives asynchronously on a separate CUDA stream, in parallel with computation that doesn't depend on them, so comm time “hides” inside compute time. It works because they use different hardware: compute kernels run on SMs, comm goes over NVLink / NICs (NCCL kernels use a few SMs too). The goal is not the shortest comm kernel but the shortest <b>exposed time</b>:</p>
+  <div class="formula">T_exposed = T_comm − T_overlapped</div>
+  <div class="formula">T_step ≈ T_compute + T_comm,tail + T_wait,straggler + T_other</div>
+  <div class="formula">T_comm ≈ K·α + S/B      (K messages, S bytes in total)</div>
+  <div class="formula">s_i = max(r_i, e_{i−1}),  e_i = s_i + c_i,  T_tail = max(0, e_K − T_backward)</div>
+  <p class="zh">r<sub>i</sub> 是第 i 个桶就绪时间，c<sub>i</sub> 是它的通信时间。调桶就是在<b>降低 c<sub>i</sub> 的总启动开销</b>（大桶）与<b>提前 r<sub>i</sub></b>（小桶）之间找平衡。</p>
+  <p class="en">r<sub>i</sub> is when bucket i is ready and c<sub>i</sub> its comm time. Tuning buckets is a balance between <b>cutting start-up cost</b> (big buckets) and <b>making r<sub>i</sub> earlier</b> (small buckets).</p>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">桶较小</span><span class="en">Smaller buckets</span></th><th><span class="zh">桶较大</span><span class="en">Larger buckets</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">更早就绪，重叠窗口大</span><span class="en">Ready earlier, bigger overlap window</span></td><td><span class="zh">启动次数少，带宽利用高</span><span class="en">Fewer launches, better bandwidth use</span></td></tr>
+      <tr><td><span class="zh">K·α 变大，大量短 NCCL kernel</span><span class="en">K·α grows; many short NCCL kernels</span></td><td><span class="zh">发起晚，尾巴可能变长</span><span class="en">Starts late; the tail may grow</span></td></tr>
+      <tr><td><span class="zh">小消息带宽低（延迟区）</span><span class="en">Small messages get low bandwidth (latency regime)</span></td><td><span class="zh">Buffer 与峰值显存增加</span><span class="en">More buffer and peak memory</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">PyTorch DDP 怎么做</span><span class="en">How PyTorch DDP does it</span></h3>
+  <ul class="zh">
+    <li>按参数<b>逆序</b>（近似反向时梯度就绪顺序）分桶，默认 <code>bucket_cap_mb=25</code>（是上限提示，不保证每桶相等）。</li>
+    <li>每个参数的 autograd hook 在梯度算好时标记“就绪”；桶内全部就绪就在 NCCL stream 上异步 All-Reduce。</li>
+    <li>第一轮迭代会按实际就绪顺序<b>重建桶</b>，所以测速要先 warmup；<code>gradient_as_bucket_view=True</code> 让梯度直接是桶的视图，省一份拷贝和显存。</li>
+    <li>梯度累积时前 A−1 个微步用 <code>no_sync()</code>，只在最后一步通信。</li>
+  </ul>
+  <ul class="en">
+    <li>Parameters are bucketed in <b>reverse order</b> (roughly the order gradients become ready), default <code>bucket_cap_mb=25</code> (a cap, not an exact size).</li>
+    <li>Each parameter's autograd hook marks it “ready”; when a whole bucket is ready, it is all-reduced asynchronously on the NCCL stream.</li>
+    <li>The first iteration <b>rebuilds buckets</b> from the real ready order, so warm up before timing. <code>gradient_as_bucket_view=True</code> makes grads views into the bucket, saving a copy and memory.</li>
+    <li>With gradient accumulation, wrap the first A−1 micro-steps in <code>no_sync()</code> so only the last one communicates.</li>
+  </ul>
+  <h3><span class="zh">其他并行方式的重叠</span><span class="en">Overlap in other parallel schemes</span></h3>
+  <ul class="zh">
+    <li><b>FSDP / ZeRO-3</b>：反向时梯度 Reduce-Scatter 与计算重叠；前向时<b>预取</b>下一层参数的 All-Gather（DeepSpeed <code>overlap_comm</code>、<code>stage3_prefetch_bucket_size</code>）。预取太激进会 OOM。</li>
+    <li><b>Megatron TP</b>：层内 All-Reduce 在关键路径上，只能和不依赖其结果的计算重叠，或把 GEMM 切块与通信流水（序列并行下拆成 Reduce-Scatter / All-Gather 后更容易）。</li>
+    <li><b>MoE</b>：专家并行的 All-to-All 量大，DeepSeek-V3 报告的 DualPipe 让一个 micro-batch 的前向/反向计算与另一个 micro-batch 的 All-to-All 互相覆盖，几乎完全隐藏跨节点 EP 通信。</li>
+  </ul>
+  <ul class="en">
+    <li><b>FSDP / ZeRO-3</b>: gradient reduce-scatter overlaps backward; in forward, the next layer's all-gather is <b>prefetched</b> (DeepSpeed <code>overlap_comm</code>, <code>stage3_prefetch_bucket_size</code>). Over-eager prefetch can OOM.</li>
+    <li><b>Megatron TP</b>: the in-layer all-reduce is on the critical path; it can only overlap work that doesn't need its result, or be pipelined with chunked GEMMs (easier once sequence parallelism splits it into reduce-scatter / all-gather).</li>
+    <li><b>MoE</b>: expert-parallel all-to-all is heavy. The DeepSeek-V3 report describes DualPipe, which overlaps one micro-batch's forward/backward compute with another's all-to-all, hiding almost all cross-node EP communication.</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：算一算能藏多少</span><span class="en">Example: how much can you hide?</span></h2>
+  <p class="zh"><b>示意例子</b>：反向 100 ms，梯度通信 40 ms。完全串行 140 ms；若 30 ms 藏到反向后面，step ≈ 110 ms（−21%）。对比：把通信本身提速 10%（36 ms）但仍串行，step 还是 136 ms（−3%）。<b>藏起来比跑快更值钱。</b>反过来，若通信（40 ms）比反向（30 ms）还长，再怎么重叠也至少露出 10 ms。</p>
+  <p class="en"><b>Illustrative example</b>: backward 100 ms, gradient comm 40 ms. Fully serial: 140 ms. Hide 30 ms behind backward and the step is about 110 ms (−21%). Compare: making comm itself 10% faster (36 ms) while staying serial gives 136 ms (−3%). <b>Hiding beats speeding up.</b> Conversely, if comm (40 ms) is longer than backward (30 ms), at least 10 ms stays exposed however well you overlap.</p>
+  <p class="zh"><b>动画 1 的数字</b>：串行 30 + 60 + 45 = 135 ms，通信占 45/135 ≈ <b>33%</b>。分 3 桶后：B1 在 52.5 ms 就绪、通信 17 ms → 69.5；B2 在 75 就绪 → 92；B3 在 90 就绪但要等 B2，92 → 103。step = 103 ms（−24%），暴露 13 ms，占比 13/103 ≈ <b>13%</b>。</p>
+  <p class="en"><b>Animation 1's numbers</b>: serial 30 + 60 + 45 = 135 ms; comm is 45/135 ≈ <b>33%</b>. With 3 buckets: B1 ready at 52.5 ms, 17 ms of comm → 69.5; B2 ready at 75 → 92; B3 ready at 90 but waits for B2, 92 → 103. Step = 103 ms (−24%), 13 ms exposed, 13/103 ≈ <b>13%</b>.</p>
+  <p class="zh"><b>桶数（示意）</b>：7B 模型 BF16 梯度 14 GB，25 MB 一桶 ≈ 560 桶；若每次额外开销 50 μs，K·α ≈ 28 ms——这就是不能把桶设成 1 MB（14,000 桶 ≈ 0.7 s 手续费）的原因。</p>
+  <p class="en"><b>Bucket count (illustrative)</b>: a 7B model's BF16 gradients are 14 GB; 25 MB buckets give about 560 of them. At 50 μs overhead each, K·α ≈ 28 ms. That's why you don't use 1 MB buckets (14,000 buckets ≈ 0.7 s of fees).</p>
+  <pre><code>import contextlib, torch
+ddp = torch.nn.parallel.DistributedDataParallel(
+    model, device_ids=[local_rank],
+    bucket_cap_mb=25,                 # sweep 4/8/16/25/50/100 and measure step time
+    gradient_as_bucket_view=True)     # grads are views into buckets: one copy less
+
+# gradient accumulation: sync only on the last micro-step
+for micro in range(accum):
+    ctx = ddp.no_sync() if micro &lt; accum - 1 else contextlib.nullcontext()
+    with ctx:                          # forward must be inside the context too
+        loss = ddp(batch[micro]) / accum   # assumes the model returns the loss
+        loss.backward()
+optimizer.step()
+
+# optional: halve bytes on the wire (verify loss / final quality!)
+from torch.distributed.algorithms.ddp_comm_hooks import default_hooks
+ddp.register_comm_hook(None, default_hooks.fp16_compress_hook)
+
+# check the overlap on a timeline, then re-measure without the profiler
+# nsys profile --trace=cuda,nvtx,osrt -o comm_overlap torchrun --nproc-per-node=8 train.py</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>异步后立刻 wait()。</b><code>async_op=True</code> 只返回 work handle；马上等待仍然是串行。反过来从不等待就会读到没算完的数据。</li>
+    <li><b>热路径里有隐式同步。</b><code>.item()</code>、打印 CUDA tensor、<code>torch.cuda.synchronize()</code> 都会切断流水线。</li>
+    <li><b>以为桶越大越好。</b>大桶发起晚，尾巴长；要按 step time 扫描。</li>
+    <li><b>Timeline 上重叠了就算成功。</b>GEMM 和 NCCL 可能抢 HBM / SM，两个都变慢；以端到端 step time 为准。</li>
+    <li><b>梯度累积却每个微步都同步。</b>忘了 <code>no_sync()</code>，通信次数没变。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Calling wait() right after the async call.</b> <code>async_op=True</code> only returns a handle; waiting immediately is still serial. Never waiting means reading unfinished data.</li>
+    <li><b>Hidden syncs on the hot path.</b> <code>.item()</code>, printing a CUDA tensor and <code>torch.cuda.synchronize()</code> all break the pipeline.</li>
+    <li><b>Assuming bigger buckets are better.</b> Big buckets start late and grow the tail; sweep and measure step time.</li>
+    <li><b>“It overlaps on the timeline, so it worked.”</b> GEMM and NCCL can fight over HBM / SMs and both slow down; trust end-to-end step time.</li>
+    <li><b>Accumulating gradients but syncing every micro-step.</b> Without <code>no_sync()</code> the number of syncs doesn't change.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：DDP 为什么要分桶？桶太小、太大分别怎样？</span><span class="en">Interview: why does DDP bucket gradients? What if buckets are too small or too big?</span></summary><div>
+    <p class="zh">分桶把大量小梯度融合成大消息，把 K 次 α 合成少数几次、提高带宽利用；同时桶一满就在反向过程中提前通信，与计算重叠。太小：启动开销放大、小消息带宽低；太大：要等更多梯度才发起，重叠窗口缩短，尾巴变长，峰值显存也增加。</p>
+    <p class="en">Bucketing fuses many small gradients into large messages, turning K latency costs into a few and improving bandwidth use; and each bucket is sent as soon as it fills, overlapping with backward. Too small: launch overhead grows and small messages get poor bandwidth. Too large: you wait for more gradients before starting, the overlap window shrinks, the tail grows, and peak memory rises.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：通信与计算重叠能达到 100% 吗？</span><span class="en">Interview: can overlap reach 100%?</span></summary><div>
+    <p class="zh">不能。第一层的梯度在反向中最后才就绪，它所在桶的通信只能露在外面；通信启动/完成有开销；还存在资源争用。所以目标是把暴露时间压到最后一个桶的尾巴附近，而不是追求 100%。</p>
+    <p class="en">No. The first layer's gradients are ready last in backward, so the comm of their bucket is always exposed; launches and completions cost something; and resources are shared. So the goal is to shrink the exposed time to roughly the last bucket's tail, not to chase 100%.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：如何证明真的重叠了？</span><span class="en">Interview: how do you prove the overlap is real?</span></summary><div>
+    <p class="zh">用 Nsight Systems 看：NCCL kernel 与计算 kernel 在时间轴上交叠、计算 stream 没有空洞、第一个 NCCL kernel 离反向开始多久、最后一个的尾巴多长。再做四组对照：Compute-only、Comm-only、Sequential、Concurrent，比较端到端 step time（关闭 profiler 后）。</p>
+    <p class="en">In Nsight Systems: NCCL and compute kernels overlap in time, the compute stream has no gaps, note how soon the first NCCL kernel starts after backward begins and how long the last one's tail is. Then compare four runs: compute-only, comm-only, sequential and concurrent, using end-to-end step time with the profiler off.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">边查边发：返修单装满一个周转箱就发车，运输藏在检查后面，只剩最后一箱的尾巴——箱子别太小（手续费），也别太大（发车太晚）。</p>
+  <p class="en">Ship while you inspect: when a tote of notes is full, send it, so shipping hides behind inspection and only the last tote's tail remains. Not too small (fees), not too big (late departure).</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="collectives,ring-tree,nccl,data-parallel,fsdp,streams-async,nsight-systems,deepseek-case"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/2006.15704">PyTorch Distributed: Experiences on Accelerating Data Parallel Training</a> — Li et al., 2020</li><li><a href="https://docs.pytorch.org/docs/stable/notes/ddp.html">Distributed Data Parallel (design notes)</a> — PyTorch docs</li><li><a href="https://arxiv.org/abs/1910.02054">ZeRO: Memory Optimizations Toward Training Trillion Parameter Models</a> — Rajbhandari et al., 2019</li><li><a href="https://arxiv.org/abs/2412.19437">DeepSeek-V3 Technical Report</a> — DeepSeek-AI, 2024</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const g = document.getElementById('o1');
+  const DEPT = '#0369a1';
+  const X0 = 120, K = 5.2, T = t => X0 + t * K;
+  const lc = '#7a3fd1', fc = '#1d5fd6', bc = ['#0369a1', '#15803d', '#c2410c'];
+  // model layers row
+  S('text', { x: 20, y: 40, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'model' }, g);
+  const lays = [];
+  for (let l = 1; l <= 8; l++) {
+    const gg = S('g', { class: 'lay' }, g);
+    const r = S('rect', { x: 120 + (l - 1) * 62, y: 22, width: 54, height: 28, rx: 5, fill: '#fff', stroke: '#9aa6b2', 'stroke-width': 2 }, gg);
+    S('text', { x: 147 + (l - 1) * 62, y: 41, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#1b2026', text: 'L' + l }, gg);
+    lays.push(r);
+  }
+  const bOf = l => l >= 6 ? 0 : (l >= 3 ? 1 : 2);
+  const bLab = [];
+  [[6, 8, 'bucket 1'], [3, 5, 'bucket 2'], [1, 2, 'bucket 3']].forEach(([a, b, n], i) => {
+    const x1 = 120 + (a - 1) * 62, x2 = 120 + b * 62 - 8;
+    const gg = S('g', { class: 'seg hide' }, g);
+    S('path', { d: `M${x1} 56 L${x1} 62 L${x2} 62 L${x2} 56`, fill: 'none', stroke: bc[i], 'stroke-width': 2.5 }, gg);
+    S('text', { x: (x1 + x2) / 2, y: 78, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: bc[i], text: n + (FA ? '' : '') }, gg);
+    bLab.push(gg);
+  });
+  const orderT = S('text', { class: 'seg', x: 640, y: 41, 'font-size': 13, fill: 'currentColor', text: '← backward order: L8 first' }, g);
+  // time axis
+  S('line', { x1: X0, y1: 418, x2: T(140), y2: 418, stroke: '#9aa6b2' }, g);
+  for (let t = 0; t <= 140; t += 20) {
+    S('line', { x1: T(t), y1: 414, x2: T(t), y2: 422, stroke: '#9aa6b2' }, g);
+    S('text', { x: T(t), y: 436, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: t + ' ms' }, g);
+  }
+  const bar = (grp, t0, t1, y, fill, label, op) => {
+    S('rect', { x: T(t0), y, width: (t1 - t0) * K - 1, height: 30, rx: 3, fill, 'fill-opacity': op || 1 }, grp);
+    if (label) S('text', { x: T(t0) + (t1 - t0) * K / 2, y: y + 20, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: '#fff', text: label }, grp);
+  };
+  // BEFORE rows
+  const before = S('g', { class: 'seg hide' }, g);
+  S('text', { x: 20, y: 112, 'font-size': 14, 'font-weight': 700, fill: '#d93a1f', text: 'BEFORE' }, before);
+  S('text', { x: 20, y: 135, 'font-size': 12, fill: 'currentColor', text: 'compute' }, before);
+  S('text', { x: 20, y: 172, 'font-size': 12, fill: 'currentColor', text: 'NCCL' }, before);
+  bar(before, 0, 30, 116, fc, 'forward');
+  for (let l = 8; l >= 1; l--) { const t0 = 30 + (8 - l) * 7.5; bar(before, t0, t0 + 7.5, 116, lc, 'L' + l); }
+  bar(before, 90, 135, 153, '#d93a1f', 'all-reduce 45 ms (all grads)');
+  S('rect', { x: T(30), y: 152, width: 60 * K, height: 32, fill: 'none', stroke: '#9aa6b2', 'stroke-dasharray': '4 3' }, before);
+  S('text', { x: T(60), y: 173, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', opacity: .7, text: 'truck idle' }, before);
+  S('text', { x: T(140) - 4, y: 106, 'text-anchor': 'end', 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'step 135 ms · comm 33%' }, before);
+  // AFTER rows
+  const after = S('g', { class: 'seg hide' }, g);
+  S('text', { x: 20, y: 232, 'font-size': 14, 'font-weight': 700, fill: '#15803d', text: 'AFTER' }, after);
+  S('text', { x: 20, y: 255, 'font-size': 12, fill: 'currentColor', text: 'compute' }, after);
+  S('text', { x: 20, y: 292, 'font-size': 12, fill: 'currentColor', text: 'NCCL' }, after);
+  const aSeg = [];
+  const fw = S('g', { class: 'seg' }, after); bar(fw, 0, 30, 236, fc, 'forward'); aSeg.push({ el: fw, t: 0 });
+  for (let l = 8; l >= 1; l--) {
+    const t0 = 30 + (8 - l) * 7.5, gg = S('g', { class: 'seg' }, after);
+    bar(gg, t0, t0 + 7.5, 236, lc, 'L' + l);
+    S('rect', { x: T(t0 + 7.5) - 7, y: 236, width: 6, height: 30, fill: bc[bOf(l)] }, gg);
+    aSeg.push({ el: gg, t: t0 });
+  }
+  const bk = [[52.5, 69.5, 'B1'], [75, 92, 'B2'], [92, 103, 'B3']];
+  const bG = bk.map(([s, e, n], i) => {
+    const gg = S('g', { class: 'seg' }, after);
+    bar(gg, s, e, 273, bc[i], n + ' AR');
+    return gg;
+  });
+  const wait = S('g', { class: 'seg' }, after);
+    const tail = S('g', { class: 'seg' }, after);
+  S('rect', { x: T(90), y: 232, width: 13 * K, height: 76, fill: '#d93a1f', 'fill-opacity': .15, stroke: '#d93a1f', 'stroke-dasharray': '5 3' }, tail);
+  S('text', { x: T(96.5), y: 326, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: '#d93a1f', text: 'exposed tail 13 ms' }, tail);
+  const sumA = S('text', { class: 'seg', x: X0, y: 226, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'step 103 ms · exposed comm 13%' }, after);
+  // cursor "now"
+  const cur = S('g', { class: 'cursor hide' }, g);
+  S('line', { x1: 0, y1: 222, x2: 0, y2: 312, stroke: '#ffc400', 'stroke-width': 3 }, cur);
+  const curT = S('text', { x: 4, y: 222, 'font-size': 12, 'font-weight': 700, fill: '#b38600', text: 'now' }, cur);
+  // compare bars
+  const cmp = S('g', { class: 'seg hide' }, g);
+  S('text', { x: 20, y: 360, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'compare' }, cmp);
+  S('rect', { x: X0, y: 346, width: 135 * K, height: 18, fill: '#d93a1f', 'fill-opacity': .8 }, cmp);
+  S('rect', { x: X0, y: 346, width: 90 * K, height: 18, fill: '#22313f', 'fill-opacity': .55 }, cmp);
+    S('rect', { x: X0, y: 372, width: 103 * K, height: 18, fill: '#15803d', 'fill-opacity': .8 }, cmp);
+  S('rect', { x: X0, y: 372, width: 90 * K, height: 18, fill: '#22313f', 'fill-opacity': .55 }, cmp);
+  S('text', { x: T(112.5), y: 360, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: '#fff', text: '135 ms' }, cmp);
+  S('text', { x: T(103) + 6, y: 386, 'font-size': 12, 'font-weight': 700, fill: 'currentColor', text: '103 ms  (−24%)' }, cmp);
+  S('text', { x: T(45), y: 400, 'text-anchor': 'middle', 'font-size': 11, fill: 'currentColor', text: 'compute 90 ms (same in both)' }, cmp);
+  const steps = [
+    { zh: '模型有 8 层。反向传播从 L8 往回算，所以 L8 的梯度（返修单）最先就绪，L1 的最后就绪。', en: 'The model has 8 layers. Backward runs from L8 back to L1, so L8\'s gradients (correction notes) are ready first and L1\'s last.' },
+    { zh: '不重叠：等反向全部结束，再一次性 All-Reduce 全部梯度。反向时“卡车”空等，通信时 GPU 空等：135 ms，通信占 33%。', en: 'No overlap: wait for backward to finish, then all-reduce every gradient at once. The "truck" idles during backward, the GPU idles during comm: 135 ms, 33% comm.' },
+    { zh: '分桶：按反向顺序把相邻层的梯度装进周转箱（L8–L6、L5–L3、L2–L1），每个约 25 MB，箱满即可发车。', en: 'Bucketing: gradients of neighbouring layers go into totes in backward order (L8–L6, L5–L3, L2–L1), about 25 MB each; a full tote can ship.' },
+    { zh: '52.5 ms：L6 算完，桶 1 满了，立刻在 NCCL stream 上异步 All-Reduce；计算 stream 不等，继续算 L5。', en: 'At 52.5 ms L6 finishes and bucket 1 is full: it is all-reduced asynchronously on the NCCL stream while the compute stream carries on with L5.' },
+    { zh: '75 ms：桶 2 就绪，物流也空了，马上发车。开始时间 = max(就绪时间, 上一桶结束时间)。', en: 'At 75 ms bucket 2 is ready and logistics is free, so it ships at once. Start = max(ready time, previous bucket\'s end).' },
+    { zh: '90 ms 反向结束，但桶 3 要等桶 2 跑完（92 ms）才能发，到 103 ms 才结束：这 13 ms 就是露在外面的尾巴。', en: 'Backward ends at 90 ms, but bucket 3 must wait for bucket 2 (done at 92 ms) and finishes at 103 ms: those 13 ms are the exposed tail.' },
+    { zh: '对比：计算一样是 90 ms，step 从 135 降到 103 ms（−24%），通信占比 33% → 13%。通信总量没变，只是被藏起来了。', en: 'Compare: compute is 90 ms in both, the step drops from 135 to 103 ms (−24%) and comm share from 33% to 13%. The comm volume didn\'t change; it got hidden.' }
+  ];
+  const nowT = [0, 0, 0, 52.5, 75, 103, 103];
+  const render = i => {
+    lays.forEach((r, k) => {
+      const l = k + 1;
+      r.setAttribute('fill', i >= 2 ? bc[bOf(l)] : '#fff');
+      r.setAttribute('fill-opacity', i >= 2 ? .25 : 1);
+      r.setAttribute('stroke', i >= 2 ? bc[bOf(l)] : '#9aa6b2');
+    });
+    bLab.forEach(b => b.classList.toggle('hide', i < 2));
+    orderT.classList.toggle('hide', i > 1);
+    before.classList.toggle('hide', i < 1);
+    after.classList.toggle('hide', i < 3);
+    const t = nowT[i];
+    aSeg.forEach(s => s.el.classList.toggle('hide', s.t >= t));
+    bG.forEach((b, k) => b.classList.toggle('hide', bk[k][0] > t || i < 3));
+    wait.classList.toggle('hide', i < 5);
+    tail.classList.toggle('hide', i < 5);
+    sumA.classList.toggle('hide', i < 5);
+    cur.classList.toggle('hide', i < 3 || i > 5);
+    cur.style.transform = `translate(${T(t)}px,0px)`;
+    curT.textContent = 'now ' + t + ' ms';
+    cmp.classList.toggle('hide', i < 6);
+  };
+  FA.player('#a1', { steps, render, interval: 3200 });
+}
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const g = document.getElementById('o2');
+  const $ = id => document.getElementById(id);
+  const sizes = [1, 2, 4, 8, 16, 25, 50, 100, 256, 512, 2048];
+  const TOTAL = 2048, N = 16, MIB = 1048576;
+  const sim = (bucket, bw, alpha, B) => {
+    const n = Math.max(1, Math.ceil(TOTAL / bucket)), gap = bw / n, f = 2 * (N - 1) / N;
+    let end = 0, pure = 0; const bars = [];
+    for (let i = 0; i < n; i++) {
+      const sz = i < n - 1 ? bucket : TOTAL - bucket * (n - 1);
+      const c = alpha / 1000 + f * sz * MIB / (B * 1e9) * 1000;
+      const s = Math.max((i + 1) * gap, end); end = s + c; pure += c; bars.push([s, end]);
+    }
+    return { n, pure, serial: bw + pure, over: Math.max(bw, end), tail: Math.max(0, end - bw), bars };
+  };
+  const upd = () => {
+    const bucket = sizes[+$('o2b').value], bw = +$('o2t').value, a = +$('o2a').value, B = +$('o2w').value;
+    $('o2bv').textContent = bucket; $('o2tv').textContent = bw; $('o2av').textContent = a; $('o2wv').textContent = B;
+    const r = sim(bucket, bw, a, B);
+    while (g.firstChild) g.removeChild(g.firstChild);
+    const x0 = 110, W = 760, sc = W / Math.max(r.serial, 1), X = t => x0 + t * sc;
+    S('text', { x: 14, y: 52, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'backward' }, g);
+    S('text', { x: 14, y: 100, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'NCCL' }, g);
+    S('rect', { x: X(0), y: 32, width: bw * sc, height: 30, rx: 3, fill: '#7a3fd1' }, g);
+    r.bars.forEach(([s, e], i) => S('rect', { x: X(s), y: 80, width: Math.max(0.6, (e - s) * sc - (r.n < 60 ? 1 : 0)), height: 30, fill: i % 2 ? '#0369a1' : '#15803d' }, g));
+    if (r.tail > 0) {
+      S('rect', { x: X(bw), y: 26, width: r.tail * sc, height: 90, fill: '#d93a1f', 'fill-opacity': .15, stroke: '#d93a1f', 'stroke-dasharray': '4 3' }, g);
+    }
+    S('line', { x1: X(r.serial), y1: 24, x2: X(r.serial), y2: 124, stroke: '#9aa6b2', 'stroke-dasharray': '5 4' }, g);
+    S('text', { x: X(r.serial), y: 140, 'text-anchor': 'end', 'font-size': 12, fill: 'currentColor', text: 'serial ' + r.serial.toFixed(1) + ' ms' }, g);
+    S('line', { x1: X(r.over), y1: 24, x2: X(r.over), y2: 124, stroke: '#15803d', 'stroke-width': 2.5 }, g);
+    S('text', { x: X(r.over) + 4, y: 160, 'font-size': 12, 'font-weight': 700, fill: '#15803d', text: 'overlapped ' + r.over.toFixed(1) + ' ms' }, g);
+    S('line', { x1: x0, y1: 190, x2: x0 + W, y2: 190, stroke: '#9aa6b2' }, g);
+    for (let k = 0; k <= 4; k++) S('text', { x: x0 + W * k / 4, y: 210, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: (r.serial * k / 4).toFixed(0) + ' ms' }, g);
+    const en = FA.lang() === 'en';
+    $('o2out').innerHTML = en
+      ? `2 GiB of gradients, 16 ranks: <b>${r.n}</b> buckets, pure comm <b>${r.pure.toFixed(1)} ms</b> (of which α ${(r.n * a / 1000).toFixed(1)} ms). Serial ${r.serial.toFixed(1)} ms → overlapped <b>${r.over.toFixed(1)} ms</b>, exposed tail <b>${r.tail.toFixed(1)} ms</b>.`
+      : `2 GiB 梯度、16 个 rank：<b>${r.n}</b> 个桶，纯通信 <b>${r.pure.toFixed(1)} ms</b>（其中 α 合计 ${(r.n * a / 1000).toFixed(1)} ms）。串行 ${r.serial.toFixed(1)} ms → 重叠后 <b>${r.over.toFixed(1)} ms</b>，暴露尾巴 <b>${r.tail.toFixed(1)} ms</b>。`;
+  };
+  ['o2b', 'o2t', 'o2a', 'o2w'].forEach(id => $(id).addEventListener('input', upd));
+  document.addEventListener('fa-lang', upd);
+  upd();
+}
+</script>
+</body>
+</html>

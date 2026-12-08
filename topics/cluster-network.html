@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>千卡集群网络 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .ln{transition:stroke .4s,stroke-width .4s,opacity .4s}
+#a1 .gp{transition:fill .4s,stroke .4s}
+#a1 .sw{transition:fill .4s,stroke .4s}
+#a1 .seg{transition:opacity .45s}
+#a1 .hide{opacity:0}
+</style>
+</head>
+<body data-topic="cluster-network">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">集团扩张到几十上百个<b>工业园区</b>（服务器），每个园区 8 个分厂（GPU）。园区内部有<b>高速传送带</b>（NVLink，H100 合计约 900 GB/s，即每个方向约 450 GB/s），园区之间只能走<b>城际货运干线</b>（InfiniBand/RoCE，每条约 400 Gb/s ≈ 每个方向 50 GB/s）——同按单向算，慢了约 9 倍。干线网是分层的：每个园区的货运站先接到<b>片区枢纽</b>（Leaf 交换机），片区枢纽再接到<b>城市总枢纽</b>（Spine）。这就是<b>胖树（Fat-Tree）</b>：越往上路越多，理论上任意两点都能满速。</p>
+    <p class="zh">聪明的布局叫 <b>rail 优化</b>：每个园区的“1 号分厂”都接 1 号枢纽，“2 号分厂”都接 2 号枢纽……于是所有园区的同号分厂之间只隔一跳。配合<b>分层汇总</b>：先在园区内用传送带把返修单分片加总，再让各园区的同号分厂沿自己的干线交换那一片，最后园区内再分发。慢干线上每条只运 1/8 的货。</p>
+    <p class="zh">千卡规模的麻烦是<b>堵车和掉队</b>。调度不看地图，把天天要碰头的张量并行班组拆到两个园区，货就被迫绕城市总枢纽，跟别人抢路；而同步训练里只要<b>一个分厂慢</b>（降频、网卡出错、数据多），所有人都得站着等它——一步的时间等于最慢的那一个。</p>
+    <p class="en">The group grows to dozens or hundreds of <b>industrial parks</b> (servers), 8 plants (GPUs) each. Inside a park runs a <b>high-speed conveyor</b> (NVLink, about 900 GB/s in total on H100, i.e. about 450 GB/s each way); between parks there are only <b>inter-city trunk lines</b> (InfiniBand/RoCE, about 400 Gb/s ≈ 50 GB/s each way), roughly 9× slower per direction. The trunk network is layered: each park's freight stations connect to <b>district hubs</b> (leaf switches), and district hubs to <b>city hubs</b> (spines). That's a <b>fat tree</b>: more roads the higher you go, so in theory any two points get full speed.</p>
+    <p class="en">The smart layout is <b>rail-optimized</b>: plant #1 of every park connects to hub #1, plant #2 to hub #2, and so on, so same-numbered plants across all parks are one hop apart. Pair it with <b>hierarchical summing</b>: first add up shards inside each park on the conveyor, then same-numbered plants swap their shard along their own trunk line, then share it back inside the park. Each slow trunk carries only 1/8 of the goods.</p>
+    <p class="en">At thousand-GPU scale the trouble is <b>traffic jams and stragglers</b>. If scheduling ignores the map and splits a tensor-parallel crew, which meets constantly, across two parks, its goods detour through the city hub and fight other traffic. And in synchronous training, if <b>one plant is slow</b> (throttled clock, flaky NIC, extra data), everyone stands and waits: a step takes as long as the slowest plant.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">集群网络</span><span class="en">Cluster network</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">工业园区</span><span class="en">Industrial park</span></td><td><span class="zh">服务器节点（8 卡）</span><span class="en">Server node (8 GPUs)</span></td><td><span class="zh">园区内 NVLink 全互联</span><span class="en">NVLink all-to-all inside</span></td></tr>
+      <tr><td><span class="zh">园区高速传送带</span><span class="en">In-park conveyor</span></td><td>NVLink / NVSwitch</td><td><span class="zh">H100 双向合计约 900 GB/s（单向约 450）</span><span class="en">About 900 GB/s total on H100 (≈ 450 each way)</span></td></tr>
+      <tr><td><span class="zh">城际干线</span><span class="en">Inter-city trunk</span></td><td>InfiniBand / RoCE NIC</td><td><span class="zh">400 Gb/s ≈ 单向 50 GB/s，约慢 9 倍</span><span class="en">400 Gb/s ≈ 50 GB/s each way, ~9× slower</span></td></tr>
+      <tr><td><span class="zh">片区枢纽 / 城市总枢纽</span><span class="en">District hub / city hub</span></td><td>Leaf / Spine switch (Fat-Tree)</td><td><span class="zh">同 Leaf 一跳，跨 Spine 多跳</span><span class="en">One hop under a leaf, more via spine</span></td></tr>
+      <tr><td><span class="zh">同号分厂接同号枢纽</span><span class="en">Same-numbered plants on the same hub</span></td><td>Rail-optimized network</td><td><span class="zh">同 rail 通信不上 Spine</span><span class="en">Same-rail traffic stays off the spine</span></td></tr>
+      <tr><td><span class="zh">先园区内加，再干线交换</span><span class="en">Sum inside the park, then swap on trunks</span></td><td>Hierarchical All-Reduce</td><td><span class="zh">慢链路只承担 1/M</span><span class="en">Slow links carry only 1/M</span></td></tr>
+      <tr><td><span class="zh">按地图分班组</span><span class="en">Assign crews by the map</span></td><td><span class="zh">拓扑感知 / 通信亲和性</span><span class="en">Topology awareness / comm affinity</span></td><td><span class="zh">TP 机内，PP 同 Leaf，DP 可跨 Spine</span><span class="en">TP in node, PP under a leaf, DP across spines</span></td></tr>
+      <tr><td><span class="zh">掉队的分厂</span><span class="en">A lagging plant</span></td><td>Straggler / <span class="zh">尾延迟</span><span class="en">tail latency</span></td><td>T<sub>step</sub> = max<sub>i</sub> T<sub>i</sub>; <span class="zh">看 P99/P50</span><span class="en">watch P99/P50</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：rail 网络上的分层 All-Reduce</span><span class="en">Animation: hierarchical all-reduce on a rail network</span></h2>
+  <p class="zh">简化为 4 个节点 × 4 张 GPU。GPU 的颜色 = 它所在的 rail（接哪个 Leaf）。</p>
+  <p class="en">Simplified to 4 nodes × 4 GPUs. A GPU's colour = its rail (which leaf it connects to).</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 440" role="img" aria-label="Cluster network animation">
+      <g id="k1links"></g>
+      <g id="k1sw"></g>
+      <g id="k1nodes"></g>
+      <g id="k1info"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <h3><span class="zh">三层距离，带宽天差地别</span><span class="en">Three distances, wildly different bandwidth</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">位置</span><span class="en">Where</span></th><th><span class="zh">链路</span><span class="en">Link</span></th><th><span class="zh">带宽（约）</span><span class="en">Bandwidth (approx.)</span></th><th><span class="zh">延迟</span><span class="en">Latency</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">同一服务器</span><span class="en">Same server</span></td><td>NVLink 4 / NVSwitch (H100)</td><td><span class="zh">900 GB/s（双向合计）</span><span class="en">900 GB/s (bidirectional total)</span></td><td><span class="zh">微秒级</span><span class="en">μs</span></td></tr>
+      <tr><td><span class="zh">同一 Leaf</span><span class="en">Same leaf</span></td><td>IB / RoCE 400 Gb/s per GPU</td><td>≈ 50 GB/s</td><td><span class="zh">数十微秒</span><span class="en">tens of μs</span></td></tr>
+      <tr><td><span class="zh">跨 Spine</span><span class="en">Across spines</span></td><td><span class="zh">多跳交换</span><span class="en">Multi-hop switching</span></td><td><span class="zh">取决于收敛比与拥塞</span><span class="en">Depends on oversubscription and congestion</span></td><td><span class="zh">更高，抖动大</span><span class="en">Higher, jittery</span></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh"><b>胖树</b>：越靠近根的层链路越多，1:1 无收敛时任意一半节点可与另一半满速通信（全二分带宽）。规模再大时，胖树的交换机层数、光模块和线缆成本快速上升，<b>Dragonfly+</b>（组内全互联、组间高基数直连）以及只保留 rail 内连接的“rail-only”设计都是业界在探索的替代方案；无论哪种，都要让通信最密的组落在同一个低跳数的区域里。</p>
+  <p class="en"><b>Fat tree</b>: links multiply toward the root; with no oversubscription (1:1), any half of the nodes can talk to the other half at full speed (full bisection bandwidth). At larger scale, switch tiers, optics and cabling cost climb quickly, and alternatives such as <b>Dragonfly+</b> (all-to-all inside a group, high-radix links between groups) or “rail-only” designs that keep only intra-rail connectivity are being explored. Either way, the densest comm groups should land inside one low-hop region.</p>
+  <h3><span class="zh">通信亲和性：近的多说，远的少说</span><span class="en">Comm affinity: talk most to your neighbours</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">并行维度</span><span class="en">Parallelism</span></th><th><span class="zh">通信特点</span><span class="en">Traffic</span></th><th><span class="zh">应放在</span><span class="en">Place it</span></th></tr></thead>
+    <tbody>
+      <tr><td>TP</td><td><span class="zh">每层多次 All-Reduce，最密、在关键路径上</span><span class="en">Several all-reduces per layer; densest, on the critical path</span></td><td><span class="zh">同一服务器（NVLink）</span><span class="en">Same server (NVLink)</span></td></tr>
+      <tr><td>EP</td><td><span class="zh">All-to-All，量大且不均</span><span class="en">All-to-all, large and uneven</span></td><td><span class="zh">同一服务器 / 超节点</span><span class="en">Same server / supernode</span></td></tr>
+      <tr><td>PP</td><td><span class="zh">相邻 stage Send/Recv，频率低</span><span class="en">Neighbour send/recv, infrequent</span></td><td><span class="zh">同一 Leaf</span><span class="en">Same leaf</span></td></tr>
+      <tr><td>DP</td><td><span class="zh">每步一次梯度同步，可与反向重叠</span><span class="en">One gradient sync per step, overlappable</span></td><td><span class="zh">可跨 Spine</span><span class="en">Can cross spines</span></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">反例：TP=8 被拆到两台服务器各 4 卡，跨机那一段 All-Reduce 从 NVLink（单向 ~450 GB/s）掉到 IB（单向 ~50 GB/s），而且每层都要等它，性能断崖。</p>
+  <p class="en">Counter-example: a TP = 8 group split as 4 + 4 across two servers pushes part of every all-reduce from NVLink (~450 GB/s each way) onto IB (~50 GB/s each way), and every layer waits for it: performance falls off a cliff.</p>
+  <h3><span class="zh">分层 All-Reduce</span><span class="en">Hierarchical all-reduce</span></h3>
+  <p class="zh">设 N 个节点、每节点 M 张卡、梯度大小 G。rail 分片版三步：①节点内 Reduce-Scatter（NVLink），每卡得到 G/M 的节点内和；②同 rail 的 N 张卡跨节点 All-Reduce 这一片；③节点内 All-Gather。</p>
+  <p class="en">N nodes, M GPUs per node, gradient size G. The rail-sharded version has three steps: (1) intra-node reduce-scatter (NVLink), so each GPU holds a G/M node-sum shard; (2) the N GPUs on the same rail all-reduce that shard across nodes; (3) intra-node all-gather.</p>
+  <div class="formula">per-GPU NVLink traffic ≈ 2·(M−1)/M · G</div>
+  <div class="formula">per-GPU (per-NIC) network traffic ≈ 2·(N−1)/N · G/M</div>
+  <p class="zh">还有一种更朴素的两层做法：节点内先 All-Reduce，每个节点选一个代表跨节点 All-Reduce，再在节点内广播。按 Ring 公式算，每个代表要过约 2(N−1)/N·G 的跨节点流量，而且只用到一张网卡；rail 分片版把同样的总量摊到 M 张网卡上，每张约 2(N−1)/N·G/M。所以多网卡机器上应首选 rail 分片：<b>大流量走快链路，慢链路每条只承担一小份</b>。NCCL 在多网卡系统上会建多个 channel，每个 channel 绑一张就近的网卡，效果上就是这样分摊。</p>
+  <p class="en">A simpler two-level scheme also exists: all-reduce inside the node, one representative per node all-reduces across nodes, then broadcasts inside the node. By the ring formula, each representative pushes about 2(N−1)/N·G across the network through a single NIC, whereas the rail-sharded version spreads the same total over M NICs, about 2(N−1)/N·G/M each. On multi-NIC servers, rail sharding is the better choice: <b>heavy traffic on fast links, only a small share on each slow link</b>. NCCL creates several channels on multi-NIC systems, each tied to a nearby NIC, which spreads the load in the same way.</p>
+  <h3><span class="zh">千卡三大瓶颈与对策</span><span class="en">Three big bottlenecks at 1000 GPUs, and fixes</span></h3>
+  <ul class="zh">
+    <li><b>拓扑错配</b>：通信组没有对齐物理拓扑，例如一个流水线组或 DP 环被调度到多个 Spine 下面，All-Reduce 每一步都要过 Spine、和别的作业抢上行链路。对策：调度时按物理位置排序 rank；必要时用 <code>NCCL_TOPO_FILE</code> 给 NCCL 一张正确的“地图”；把 TP 放机内、PP 放同 Leaf、DP 才跨 Spine。</li>
+    <li><b>小消息开销</b>：大量 KB 级消息时，固定延迟和协议开销占主导，带宽再高也用不上。对策：分桶融合、让 NCCL 选 Tree/LL、减少调用次数。</li>
+    <li><b>跨节点带宽 / 拥塞</b>：RoCE 需正确配置 PFC（无损）和 ECN（提前降速），否则丢包重传拉长尾巴；IB 上可用 SHARP（CollNet）让交换机做归约。</li>
+    <li><b>慢节点</b>：同步训练 T<sub>step</sub> = max<sub>i</sub> T<sub>i</sub>。P99 明显高于 P50 就是尾延迟的信号；按 rank 记录每步各阶段耗时（数据、前向、反向、通信），并用 Prometheus + Grafana 看 GPU 时钟/利用率、网卡带宽、错误计数和丢包。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Topology mismatch</b>: comm groups don't follow the physical layout, e.g. a pipeline group or DP ring scheduled under several spines, so every all-reduce step crosses a spine and fights other jobs for uplinks. Fix: order ranks by physical location when scheduling; if needed, give NCCL a correct “map” with <code>NCCL_TOPO_FILE</code>; keep TP in a server, PP under a leaf, and only DP across spines.</li>
+    <li><b>Small-message overhead</b>: with many KB-sized messages, fixed latency and protocol overhead dominate and extra bandwidth goes unused. Fix: bucket fusion, let NCCL pick Tree/LL, fewer calls.</li>
+    <li><b>Inter-node bandwidth / congestion</b>: RoCE needs correct PFC (lossless) and ECN (slow down early), or drops and retransmits stretch the tail; on IB, SHARP (CollNet) lets switches do the reduction.</li>
+    <li><b>Stragglers</b>: in synchronous training T<sub>step</sub> = max<sub>i</sub> T<sub>i</sub>. P99 well above P50 signals a tail problem; log per-rank time for each phase (data, forward, backward, comm) and watch GPU clocks/utilisation, NIC bandwidth, error counters and packet loss in Prometheus + Grafana.</li>
+  </ul>
+  <p class="zh">此外还有<b>梯度压缩</b>减少“运什么”：FP16/BF16 减半、1-bit（signSGD/1-bit Adam）最多 32×、Top-K 只传 5–10%（需误差补偿）、PowerSGD 低秩近似。压缩要付编解码时间、还可能影响收敛，在 NVLink 这类快链路上常常不划算，慢网络、大消息时更可能有收益。</p>
+  <p class="en">There is also <b>gradient compression</b> to shrink what you ship: FP16/BF16 halves it, 1-bit (signSGD / 1-bit Adam) up to 32×, Top-K sends only 5–10% (needs error feedback), PowerSGD uses low-rank approximation. Compression costs encode/decode time and can hurt convergence; it often doesn't pay on fast links like NVLink and is more likely to help on slow networks with large messages.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：512 卡怎么摆、分层省多少（示意）</span><span class="en">Example: placing 512 GPUs, and what hierarchy saves (illustrative)</span></h2>
+  <p class="zh"><b>摆放（自拟的示意集群）</b>：512 张 H100 = 64 台 × 8 卡，rail 优化：8 条 rail，每条 rail 用 2 台 64 口 Leaf（各接 32 台服务器的同号网卡，32 口向下、32 口向上，1:1 无收敛），共 16 台 Leaf；16 × 32 = 512 条上行，接到 8 台 64 口 Spine。并行配置 TP=8、PP=4、DP=16：TP 组 = 一台服务器内的 8 卡（NVLink）；一条流水线的 4 个 stage 放在同一组 32 台服务器内，同号卡在同一台 Leaf 下，只隔一跳；16 个 DP 副本之间的梯度同步可以跨 Spine，并且能和反向重叠。校验：8 × 4 × 16 = 512 ✓。</p>
+  <p class="en"><b>Placement (a made-up illustrative cluster)</b>: 512 H100s = 64 servers × 8, rail-optimized: 8 rails, each served by two 64-port leaves (each takes the same-numbered NIC of 32 servers, 32 ports down and 32 up, 1:1), so 16 leaves; 16 × 32 = 512 uplinks into 8 64-port spines. Parallelism TP = 8, PP = 4, DP = 16: a TP group = the 8 GPUs of one server (NVLink); the 4 stages of a pipeline sit within the same 32-server half, so same-numbered GPUs share a leaf, one hop apart; gradient sync among the 16 DP replicas may cross spines and can overlap with backward. Check: 8 × 4 × 16 = 512 ✓.</p>
+  <p class="zh"><b>分层算账（粗估，H100 SXM，每卡一张 400 Gb/s 网卡）</b>：64 节点 × 8 卡，7B 模型 BF16 梯度 G = 14 GB。</p>
+  <p class="en"><b>Hierarchy arithmetic (rough, H100 SXM, one 400 Gb/s NIC per GPU)</b>: 64 nodes × 8 GPUs, 7B model, BF16 gradients G = 14 GB.</p>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">方案</span><span class="en">Scheme</span></th><th><span class="zh">跨节点每网卡流量</span><span class="en">Network traffic per NIC</span></th><th><span class="zh">跨节点时间（50 GB/s）</span><span class="en">Network time (50 GB/s)</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">每节点一个代表、只用 1 张网卡</span><span class="en">One representative per node, 1 NIC</span></td><td>2 × 63/64 × 14 ≈ 27.6 GB</td><td>≈ 0.55 s</td></tr>
+      <tr><td><span class="zh">rail 分片，8 张网卡并行</span><span class="en">Rail-sharded, 8 NICs in parallel</span></td><td>2 × 63/64 × 14/8 ≈ 3.45 GB</td><td>≈ 69 ms</td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">rail 分片版还要加节点内 Reduce-Scatter + All-Gather：每卡 2 × 7/8 × 14 = 24.5 GB 走 NVLink，按单向约 450 GB/s 算约 54 ms，合计约 0.12 s，比单网卡代表版快约 4 倍；再配合分桶重叠，大部分还能藏进反向计算里。</p>
+  <p class="en">The rail-sharded version also pays the intra-node reduce-scatter + all-gather: 2 × 7/8 × 14 = 24.5 GB per GPU over NVLink, about 54 ms at roughly 450 GB/s one way, about 0.12 s in total: around 4× faster than the single-NIC representative scheme, and with bucketed overlap most of it can still hide behind backward.</p>
+  <pre><code># 1) Dump what NCCL thinks the topology is
+export NCCL_TOPO_DUMP_FILE=./topology.xml NCCL_DEBUG=INFO
+# 2) Baseline: inside one node, then across 4 nodes (32 GPUs) under one leaf, then across spines
+mpirun -np 8  ./all_reduce_perf -b 8 -e 128M -f 2 -g 1
+mpirun -np 32 -H node0:8,node1:8,node2:8,node3:8 ./all_reduce_perf -b 8 -e 128M -f 2 -g 1
+#    record intra/inter busbw, P50, P99, P99/P50 per message size
+# 3) Apply a hand-written topology (TP->server, PP->leaf, DP->spine) and compare
+export NCCL_TOPO_FILE=/path/to/custom_topology.xml
+# 4) In training, log per-rank phase times (data / fwd / bwd / comm) and
+#    compare max vs median every step to catch stragglers early</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>“有 400 Gb/s 网卡，每张 GPU 就有 400 Gb/s”。</b>多卡可能共享一张网卡或一条 PCIe 上行；GPU–NIC 亲和性错了还要跨 NUMA。</li>
+    <li><b>只看平均值和 rank 0。</b>同步训练由最慢 rank 决定，要看每个 rank 的 Max、P95、Max−Median 和 P99/P50。</li>
+    <li><b>让 TP 跨节点。</b>TP 每层都通信且在关键路径上，跨节点等于把传送带换成干线。</li>
+    <li><b>RoCE 不配 PFC/ECN。</b>丢包重传在千卡规模下被放大成长尾，NCCL 本身调不好。</li>
+    <li><b>以为扩容只是“加机器”。</b>交换机层数、收敛比和拓扑形态（胖树、Dragonfly+、rail-only）要在规划期就按目标规模选好，而不是等网络撑不住再改。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>“A 400 Gb/s NIC means 400 Gb/s per GPU.”</b> Several GPUs may share a NIC or a PCIe uplink; wrong GPU–NIC affinity adds a NUMA hop too.</li>
+    <li><b>Looking only at averages and rank 0.</b> Synchronous training runs at the slowest rank; track per-rank max, P95, max−median and P99/P50.</li>
+    <li><b>Letting TP span nodes.</b> TP talks every layer on the critical path; crossing nodes swaps the conveyor for a trunk line.</li>
+    <li><b>RoCE without PFC/ECN.</b> Drops and retransmits become a long tail at 1000-GPU scale, and no NCCL setting can fix it.</li>
+    <li><b>Treating scale-out as “just add servers”.</b> Switch tiers, oversubscription and topology (fat tree, Dragonfly+, rail-only) should be chosen for the target scale at planning time, not after the network hits its limit.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：为什么要做层次化 All-Reduce？</span><span class="en">Interview: why use hierarchical all-reduce?</span></summary><div>
+    <p class="zh">节点内 NVLink 与节点间 IB 带宽差约一个数量级以上，扁平环不区分它们，且步数随总卡数线性增长。分层后大流量在 NVLink 上完成，跨节点每张网卡只承担约 2G/M（rail 分片）的量，跨节点步数也只随节点数增长。</p>
+    <p class="en">Intra-node NVLink and inter-node IB differ by more than 10× in bandwidth; a flat ring treats them alike and its step count grows with total GPUs. With hierarchy, the heavy lifting happens on NVLink, each NIC carries only about 2G/M across nodes (rail-sharded), and cross-node steps grow only with node count.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：千卡任务 MFU 明显低于预期，All-Reduce 的 P99 远高于 P50，怎么查？</span><span class="en">Interview: a 1000-GPU job has much lower MFU than expected and all-reduce P99 far above P50. How do you investigate?</span></summary><div>
+    <p class="zh">①导出 NCCL 拓扑，核对通信组和物理 Leaf/Spine 的对应，看是否有组跨 Spine；②nccl-tests 分别测节点内、同 Leaf、跨 Spine 的 busbw 与 P99；③按 rank 分阶段计时找慢节点（降频、网卡错误、丢包）；④按亲和性重排 rank、手写 NCCL_TOPO_FILE；⑤再做分层 All-Reduce、重叠和压缩，每步 A/B 验证 MFU 与 P99/P50。</p>
+    <p class="en">(1) Dump the NCCL topology and check whether any comm group spans spines; (2) run nccl-tests within a node, within a leaf and across spines for busbw and P99; (3) find slow ranks with per-rank, per-phase timing (throttling, NIC errors, drops); (4) reorder ranks by affinity and hand-write NCCL_TOPO_FILE; (5) then add hierarchical all-reduce, overlap and compression, A/B-testing MFU and P99/P50 at each step.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">园区内用传送带先加好，同号分厂沿自己的干线换一小份；天天碰头的班组别拆到两个园区，最慢的那家决定全城的节奏。</p>
+  <p class="en">Sum on the conveyor inside the park, let same-numbered plants swap a small share on their own trunk; never split a crew that meets constantly across parks, because the slowest plant sets the pace for the whole city.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="collectives,ring-tree,nccl,comm-overlap,interconnect,tensor-parallel,hybrid-parallel"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li>A Scalable, Commodity Data Center Network Architecture (fat tree) — Al-Fares, Loukissas, Vahdat, SIGCOMM 2008</li><li><a href="https://arxiv.org/abs/2104.04473">Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM</a> — Narayanan et al., 2021</li><li><a href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/">NCCL User Guide</a> — NVIDIA</li><li>Rail-only: A Low-Cost High-Performance Network for Training LLMs with Trillion Parameters — Wang et al., 2023</li><li><a href="https://arxiv.org/abs/2412.19437">DeepSeek-V3 Technical Report</a> (cluster network and comm co-design) — DeepSeek-AI, 2024</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const DEPT = '#0369a1';
+  const rc = ['#1d5fd6', '#15803d', '#c2410c', '#7a3fd1'];
+  const linksG = document.getElementById('k1links'), swG = document.getElementById('k1sw');
+  const nodesG = document.getElementById('k1nodes'), info = document.getElementById('k1info');
+  const spX = [300, 600], lfX = [130, 343, 557, 770];
+  const nX = n => 25 + n * 220, gX = (n, k) => nX(n) + 35 + k * 40, GY = 262;
+  // switches
+  const spines = spX.map((x, i) => {
+    const r = S('rect', { class: 'sw', x: x - 70, y: 14, width: 140, height: 30, rx: 6, fill: '#22313f', 'fill-opacity': .12, stroke: '#9aa6b2', 'stroke-width': 2 }, swG);
+    S('text', { x, y: 34, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'Spine ' + i }, swG);
+    return r;
+  });
+  const leaves = lfX.map((x, k) => {
+    const r = S('rect', { class: 'sw', x: x - 62, y: 100, width: 124, height: 30, rx: 6, fill: rc[k], 'fill-opacity': .12, stroke: rc[k], 'stroke-width': 2 }, swG);
+    S('text', { x, y: 120, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: rc[k], text: 'Leaf / rail ' + k }, swG);
+    return r;
+  });
+  // leaf-spine links
+  const up = [];
+  lfX.forEach((x, k) => spX.forEach((sx, s) => up.push({ k, s, el: S('line', { class: 'ln', x1: x, y1: 100, x2: sx, y2: 44, stroke: '#9aa6b2', 'stroke-width': 1.5 }, linksG) })));
+  // GPU-leaf links
+  const rails = [];
+  for (let n = 0; n < 4; n++) for (let k = 0; k < 4; k++)
+    rails.push({ n, k, el: S('line', { class: 'ln', x1: gX(n, k), y1: GY - 16, x2: lfX[k] - 30 + n * 20, y2: 130, stroke: rc[k], 'stroke-width': 1.2, opacity: .35 }, linksG) });
+  // nodes
+  const nodes = [], gpus = [], gtx = [], nvs = [];
+  for (let n = 0; n < 4; n++) {
+    nodes.push(S('rect', { x: nX(n), y: 214, width: 200, height: 126, rx: 10, fill: 'none', stroke: 'currentColor', 'stroke-opacity': .45, 'stroke-width': 2, 'stroke-dasharray': '6 5' }, nodesG));
+    S('text', { x: nX(n) + 100, y: 334, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: 'currentColor', text: 'node ' + n }, nodesG);
+    nvs.push(S('rect', { class: 'sw', x: nX(n) + 15, y: 296, width: 170, height: 20, rx: 4, fill: '#22313f', 'fill-opacity': .12, stroke: '#9aa6b2', 'stroke-width': 1.5 }, nodesG));
+    S('text', { x: nX(n) + 100, y: 311, 'text-anchor': 'middle', 'font-size': 11, 'font-weight': 700, fill: 'currentColor', text: 'NVLink / NVSwitch' }, nodesG);
+    for (let k = 0; k < 4; k++) {
+      S('line', { x1: gX(n, k), y1: GY + 16, x2: gX(n, k), y2: 296, stroke: '#9aa6b2', 'stroke-width': 1.5 }, nodesG);
+      gpus.push(S('circle', { class: 'gp', cx: gX(n, k), cy: GY, r: 16, fill: rc[k], stroke: rc[k], 'stroke-width': 2 }, nodesG));
+      gtx.push(S('text', { x: gX(n, k), y: GY + 4, 'text-anchor': 'middle', 'font-size': 11, 'font-weight': 700, fill: '#fff', text: 'G' + k }, nodesG));
+    }
+  }
+  const hot = S('path', { class: 'ln hide', d: `M${gX(0, 3)} ${GY - 16} L${lfX[3] - 30} 130 L${spX[1]} 44 L${lfX[0] - 10} 100 L${gX(1, 0)} ${GY - 16}`, fill: 'none', stroke: '#d93a1f', 'stroke-width': 4 }, linksG);
+  const tpBox = S('rect', { class: 'seg hide', x: gX(0, 2) - 22, y: GY - 24, width: gX(1, 1) - gX(0, 2) + 44, height: 48, rx: 12, fill: 'none', stroke: '#d93a1f', 'stroke-width': 3, 'stroke-dasharray': '6 4' }, nodesG);
+  const info1 = S('text', { x: 450, y: 362, 'text-anchor': 'middle', 'font-size': 15, 'font-weight': 700, fill: 'currentColor', text: '' }, info);
+  const info2 = S('text', { x: 450, y: 382, 'text-anchor': 'middle', 'font-size': 13, fill: 'currentColor', text: '' }, info);
+  // straggler bars
+  const strag = S('g', { class: 'seg hide' }, info);
+  const tms = [100, 98, 140, 101];
+  tms.forEach((t, n) => {
+    S('text', { x: 190, y: 400 + n * 11, 'text-anchor': 'end', 'font-size': 10, fill: 'currentColor', text: 'node ' + n }, strag);
+    S('rect', { x: 196, y: 392 + n * 11, width: t * 3.6, height: 9, fill: n === 2 ? '#d93a1f' : DEPT }, strag);
+    if (n !== 2) S('rect', { x: 196 + t * 3.6, y: 392 + n * 11, width: (140 - t) * 3.6, height: 9, fill: '#9aa6b2', 'fill-opacity': .4 }, strag);
+  });
+  S('text', { x: 196 + 140 * 3.6 + 8, y: 412, 'font-size': 12, 'font-weight': 700, fill: '#d93a1f', text: 'T_step = max_i T_i = 140' }, strag);
+  const steps = [
+    { zh: '全景：4 个园区（节点），园区内 GPU 经 NVLink 全互联；每张 GPU 有自己的网卡，接到 Leaf，Leaf 再接 Spine，构成胖树。按单向算 NVLink 比网卡快约 9 倍。', en: 'Overview: 4 parks (nodes); GPUs inside a node are fully connected by NVLink. Each GPU has its own NIC wired to a leaf, leaves wire to spines: a fat tree. Per direction, NVLink is about 9× faster than a NIC.' },
+    { zh: 'Rail 优化：每个节点的 G0 都接 rail 0 的 Leaf，G1 都接 rail 1……同号 GPU 之间只隔一个交换机，不用上 Spine。', en: 'Rail-optimized: every node\'s G0 connects to the rail-0 leaf, every G1 to rail 1, and so on. Same-numbered GPUs are one switch apart and never need the spine.' },
+    { zh: '反例：把一个 TP 组拆成 node0 的 G2、G3 和 node1 的 G0、G1。它们不同 rail，每层的 All-Reduce 都要绕 Spine，从单向 ~450 GB/s 掉到 ~50 GB/s，还和别人抢路。', en: 'Anti-pattern: a TP group split into node0\'s G2, G3 and node1\'s G0, G1. They are on different rails, so every layer\'s all-reduce detours via a spine: ~450 GB/s each way drops to ~50 GB/s, and it fights other traffic.' },
+    { zh: '分层第 1 步：每个节点内部在 NVLink 上做 Reduce-Scatter，Gk 得到第 k 片（大小 G/M）的节点内和。大流量都在快链路上。', en: 'Hierarchy step 1: inside each node, reduce-scatter over NVLink; Gk now holds shard k (size G/M) summed over the node. The heavy traffic stays on fast links.' },
+    { zh: '分层第 2 步：同 rail 的 4 张卡跨节点 All-Reduce 自己那片，各走各的网卡和 Leaf，Spine 闲着。每张网卡只运约 2(N−1)/N · G/M。', en: 'Hierarchy step 2: the 4 GPUs on each rail all-reduce their shard across nodes, each on its own NIC and leaf; the spines sit idle. Each NIC moves only about 2(N−1)/N · G/M.' },
+    { zh: '分层第 3 步：节点内 All-Gather，把 4 片全局和拼回完整梯度。人人拿到同样的结果。', en: 'Hierarchy step 3: an intra-node all-gather stitches the 4 global shards back into the full gradient. Everyone has the same result.' },
+    { zh: '慢节点：node2 有一张卡降频，计算慢了 40%。同步集合通信里所有人都要等它，step 时间 = 最慢那个。P99/P50 变大就是信号。', en: 'Straggler: one GPU in node2 is throttled and computes 40% slower. In a synchronous collective everyone waits for it: step time = the slowest. A rising P99/P50 is the signal.' },
+    { zh: '对策：按地图摆班组（TP 在机内、PP 在同 Leaf、DP 跨 Spine，手写 NCCL_TOPO_FILE），再加分层、重叠、压缩，并持续监控慢节点。目标：最密的通信留在机内或同一 Leaf 下，尾延迟收窄。', en: 'Fix: place crews by the map (TP in a node, PP under a leaf, DP across spines; hand-write NCCL_TOPO_FILE), add hierarchy, overlap and compression, and keep watching for stragglers. Goal: the densest traffic stays inside a server or under one leaf, and the tail narrows.' }
+  ];
+  const T1 = ['per direction: NVLink ~450 GB/s  vs  NIC ~50 GB/s', 'rail k: G_k of every node → Leaf k (1 hop)', 'TP across nodes: ~450 → ~50 GB/s, via spine', 'step 1: intra-node Reduce-Scatter (NVLink)', 'step 2: per-rail All-Reduce of shard G/M (leaf only)', 'step 3: intra-node All-Gather (NVLink)', 'straggler: everyone waits for node 2', 'TP → server · PP → leaf · DP → spine'];
+  const T2 = ['fat tree: leaves → spines', '', 'congestion + long tail', 'NVLink bytes / GPU ≈ (M−1)/M · G', 'network bytes / NIC ≈ 2(N−1)/N · G/M', 'NVLink bytes / GPU ≈ (M−1)/M · G', '', 'fewer spine hops · shorter tail'];
+  const render = i => {
+    const sh = i === 3 || i === 4;
+    for (let n = 0; n < 4; n++) for (let k = 0; k < 4; k++) {
+      const idx = n * 4 + k, c = gpus[idx], t = gtx[idx];
+      let fill = rc[k], stroke = rc[k];
+      if (i === 2 && ((n === 0 && k >= 2) || (n === 1 && k <= 1))) stroke = '#d93a1f';
+      if (i === 5 || i === 7) { fill = '#22313f'; stroke = '#ffc400'; }
+      if (i === 6) { fill = n === 2 && k === 1 ? '#d93a1f' : '#9aa6b2'; stroke = fill; }
+      c.setAttribute('fill', fill); c.setAttribute('stroke', stroke);
+      t.textContent = sh ? 's' + k : (i === 5 || i === 7 ? 'Σ' : 'G' + k);
+      t.setAttribute('fill', i === 5 || i === 7 ? '#ffc400' : '#fff');
+    }
+    nvs.forEach(r => { r.setAttribute('stroke', (i === 3 || i === 5) ? '#15803d' : '#9aa6b2'); r.setAttribute('fill', (i === 3 || i === 5) ? '#15803d' : '#22313f'); r.setAttribute('fill-opacity', (i === 3 || i === 5) ? .35 : .12); });
+    rails.forEach(r => {
+      const on = i === 1 || i === 4;
+      r.el.setAttribute('stroke-width', on ? 3.5 : 1.2);
+      r.el.setAttribute('opacity', on ? 1 : (i === 2 || i === 6 ? .15 : .35));
+    });
+    up.forEach(u => {
+      const on = i === 2 && u.s === 1 && (u.k === 3 || u.k === 0);
+      u.el.setAttribute('stroke', on ? '#d93a1f' : '#9aa6b2');
+      u.el.setAttribute('stroke-width', on ? 3 : 1.5);
+      u.el.setAttribute('opacity', i === 4 ? .25 : 1);
+    });
+    spines.forEach((s, k) => { s.setAttribute('stroke', i === 2 && k === 1 ? '#d93a1f' : (i === 7 ? DEPT : '#9aa6b2')); s.setAttribute('fill', i === 2 && k === 1 ? '#d93a1f' : '#22313f'); s.setAttribute('fill-opacity', i === 2 && k === 1 ? .3 : .12); });
+    hot.classList.toggle('hide', i !== 2);
+    tpBox.classList.toggle('hide', i !== 2);
+    strag.classList.toggle('hide', i !== 6);
+    info1.textContent = T1[i]; info2.textContent = T2[i];
+  };
+  FA.player('#a1', { steps, render, interval: 3400 });
+}
+</script>
+</body>
+</html>

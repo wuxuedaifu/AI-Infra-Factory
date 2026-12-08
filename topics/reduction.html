@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>并行归约 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .cell,#a1 .wk{transition:fill .45s,stroke .45s,opacity .45s}
+#a1 .arr{transition:opacity .4s}
+#a1 .hide{opacity:0}
+#a1 .mono,#a2 .mono{font-family:var(--mono)}
+#a2 .dot{transform-origin:0 0;transition:transform .9s cubic-bezier(.4,.1,.2,1),opacity .5s}
+#a2 .ln,#a2 .badge,#a2 .cell{transition:opacity .45s,fill .45s}
+#a2 .hide{opacity:0}
+</style>
+</head>
+<body data-topic="reduction">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">月底厂长要知道全厂一百万个工人今天一共做了多少件。最笨的办法：每个工人排队跑到厂长办公室，在同一本账上加一笔——一百万人挤一扇门（对同一地址做 <code>atomicAdd</code>），几乎全是排队时间。</p>
+    <p class="zh">聪明的办法是<b>层层汇总报数</b>：一排 32 人里，后一半人把数报给前一半，前一半自己加起来；再后一半报给前一半……<b>5 轮</b>（32 → 16 → 8 → 4 → 2 → 1）以后，排头（班组长）手里就是全排的总数。每轮都是“人数减半、同时进行”，所以 N 个数只要 <b>log₂N 轮</b>，而不是 N 次。</p>
+    <p class="zh">更妙的是，同一排的人站得很近，可以<b>直接把数从手里递给旁边的人</b>（warp shuffle，寄存器互传），连工作台都不用放。各排的班组长把小计写到车间工作台上（Shared Memory），车间主任（warp 0）再汇总一次，最后只派<b>一个人</b>去厂长那里记账（每个 Block 一次 <code>atomicAdd</code>）。一百万次排队变成几千次。</p>
+    <p class="en">At month end the plant manager wants to know how many items a million workers made today. The dumb way: every worker queues at the manager's office and adds one line to the same ledger — a million people through one door (<code>atomicAdd</code> on one address), almost all of it waiting.</p>
+    <p class="en">The smart way is to <b>roll the head count up level by level</b>. In a row of 32, the back half reports to the front half, who add it in; then the back half of those report forward… After <b>5 rounds</b> (32 → 16 → 8 → 4 → 2 → 1) the row leader holds the row's total. Each round halves the people and happens all at once, so N numbers take <b>log₂N rounds</b>, not N steps.</p>
+    <p class="en">Better still, people in one row stand close enough to <b>pass numbers hand to hand</b> (warp shuffle, register to register) without touching the bench. Each row leader writes a subtotal on the workshop bench (shared memory), the foreman (warp 0) sums those, and only <b>one person</b> walks to the manager's ledger (one <code>atomicAdd</code> per block). A million queue slots become a few thousand.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>GPU / CUDA</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">层层汇总报数</span><span class="en">Rolling up the head count</span></td><td>Tree reduction</td><td><span class="zh">log₂N 轮，总共 N−1 次加法</span><span class="en">log₂N rounds, N−1 additions in total</span></td></tr>
+      <tr><td><span class="zh">后一半报给前一半</span><span class="en">Back half reports to front half</span></td><td><span class="zh">连续寻址 <code>if (tid &lt; s)</code></span><span class="en">Sequential addressing <code>if (tid &lt; s)</code></span></td><td><span class="zh">活跃线程连成一片，Warp 不发散</span><span class="en">Active threads are contiguous: no divergence</span></td></tr>
+      <tr><td><span class="zh">隔一个人报一次</span><span class="en">Every other person reports</span></td><td><span class="zh">交错寻址 <code>tid % (2s) == 0</code></span><span class="en">Interleaved <code>tid % (2s) == 0</code></span></td><td><span class="zh">每个 Warp 都发散，最慢</span><span class="en">Every warp diverges: slowest</span></td></tr>
+      <tr><td><span class="zh">每轮报完吹一次哨</span><span class="en">A whistle after each round</span></td><td><code>__syncthreads()</code></td><td><span class="zh">保证上一轮写完再读</span><span class="en">Previous round written before it's read</span></td></tr>
+      <tr><td><span class="zh">同排人手递手</span><span class="en">Passing hand to hand in a row</span></td><td><code>__shfl_down_sync</code></td><td><span class="zh">寄存器互传，无 Shared、无 barrier</span><span class="en">Register exchange, no shared memory, no barrier</span></td></tr>
+      <tr><td><span class="zh">班组长 → 车间主任 → 厂长</span><span class="en">Row leader → foreman → plant manager</span></td><td>warp → block → grid</td><td><span class="zh">分层归约</span><span class="en">Hierarchical reduction</span></td></tr>
+      <tr><td><span class="zh">去厂长账本上记一笔</span><span class="en">One line in the manager's ledger</span></td><td><code>atomicAdd</code> on global memory</td><td><span class="zh">同一地址的原子操作会串行</span><span class="en">Atomics on one address serialize</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 1：工作台上的树形求和（16 个数）</span><span class="en">Animation 1: tree sum on the workbench (16 numbers)</span></h2>
+  <p class="zh">一个 Block 的 16 个线程把数放到 Shared Memory（工作台）上，然后按连续寻址两两相加。最后一步对比交错寻址。</p>
+  <p class="en">The 16 threads of a block put their numbers in shared memory (the bench), then add pairs with sequential addressing. The last step compares interleaved addressing.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 420" role="img" aria-label="Tree reduction animation">
+      <defs><marker id="ra" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#d93a1f"/></marker></defs>
+      <text id="code1" x="450" y="30" text-anchor="middle" font-size="15" font-weight="700" fill="#0f8a8a" class="mono"></text>
+      <g id="wks"></g>
+      <text id="smlab" x="22" y="134" font-size="12" fill="currentColor" opacity=".8"></text>
+      <g id="cells"></g>
+      <g id="arrs"></g>
+      <line id="bar" x1="40" y1="344" x2="860" y2="344" stroke="#d93a1f" stroke-width="2" stroke-dasharray="7 5"/>
+      <text id="barlab" x="860" y="336" text-anchor="end" font-size="12" fill="#d93a1f" class="mono">__syncthreads()</text>
+      <text id="info1" x="450" y="384" text-anchor="middle" font-size="16" font-weight="700" fill="currentColor"></text>
+      <text id="info2" x="450" y="408" text-anchor="middle" font-size="13" fill="currentColor" opacity=".8"></text>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 2：班组长 → 车间主任 → 厂长</span><span class="en">Animation 2: row leader → foreman → plant manager</span></h2>
+  <p class="zh">一个 128 线程的 Block = 4 个 Warp（每个圆点代表 4 个 lane）。对比“人人去记账”和分层汇总。</p>
+  <p class="en">A 128-thread block = 4 warps (each dot stands for 4 lanes). Compare “everyone writes to the ledger” with hierarchical roll-up.</p>
+  <div class="anim" id="a2"><div class="stage">
+    <svg viewBox="0 0 900 380" role="img" aria-label="Hierarchical reduction animation">
+      <g id="lines2"></g>
+      <g id="warps"></g>
+      <rect x="500" y="96" width="220" height="150" rx="10" fill="#22313f" opacity=".08"/>
+      <text id="benchlab" x="510" y="118" font-size="13" font-weight="700" fill="currentColor"></text>
+      <g id="wsum"></g>
+      <g transform="translate(770,120)">
+        <rect x="0" y="0" width="110" height="110" rx="10" fill="#22313f"/>
+        <circle cx="55" cy="30" r="14" fill="#ffc400"/>
+        <rect x="35" y="48" width="40" height="22" rx="7" fill="#ffc400"/>
+      </g>
+      <text id="mgr" x="825" y="256" text-anchor="middle" font-size="13" font-weight="700" fill="currentColor"></text>
+      <text id="gtot" x="825" y="214" text-anchor="middle" font-size="18" font-weight="700" fill="#fff" class="mono"></text>
+      <text id="bsum" x="610" y="232" text-anchor="middle" font-size="15" font-weight="700" fill="#1d5fd6" class="mono"></text>
+      <text id="atom" x="450" y="320" text-anchor="middle" font-size="16" font-weight="700" fill="#d93a1f"></text>
+      <text id="code2" x="450" y="350" text-anchor="middle" font-size="14" fill="#0f8a8a" class="mono"></text>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>归约（Reduction）</b>把 N 个数用一个满足结合律的运算（加、最大值、最小值……）合成一个数。并行版本组织成一棵二叉树：每轮活跃线程减半，共 <b>log₂N 轮</b>、<b>N−1 次运算</b>，和串行一样多的工作量，但深度从 N 降到 log₂N。Softmax 的 max 和 sum、LayerNorm/RMSNorm 的均值方差、loss 求和、梯度范数都是归约，手写 LayerNorm kernel 里通常就有一个 <code>blockReduceSum</code>。</p>
+  <p class="en">A <b>reduction</b> combines N numbers into one with an associative operator (sum, max, min…). The parallel version is a binary tree: each round halves the active threads, giving <b>log₂N rounds</b> and <b>N−1 operations</b> — the same work as serial, but depth falls from N to log₂N. The max and sum in softmax, the mean and variance in LayerNorm/RMSNorm, loss sums and gradient norms are all reductions; a hand-written LayerNorm kernel usually contains a <code>blockReduceSum</code>.</p>
+  <h3><span class="zh">三个版本，一步步变快</span><span class="en">Three versions, each faster than the last</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">版本</span><span class="en">Version</span></th><th><span class="zh">关键代码</span><span class="en">Key line</span></th><th><span class="zh">问题 / 优点</span><span class="en">Problem / strength</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">交错寻址</span><span class="en">Interleaved</span></td><td><code>if (tid % (2*s) == 0)</code></td><td><span class="zh">活跃线程零散，每个 Warp 都发散；取模也慢</span><span class="en">Scattered active threads, every warp diverges; modulo is slow</span></td></tr>
+      <tr><td><span class="zh">连续寻址</span><span class="en">Sequential</span></td><td><code>if (tid &lt; s)</code>, <code>s = blockDim/2 … 1</code></td><td><span class="zh">活跃线程连续，整个 Warp 同进同出（直到 s &lt; 32）</span><span class="en">Contiguous active threads; whole warps in or out (until s &lt; 32)</span></td></tr>
+      <tr><td>Warp shuffle</td><td><code>__shfl_down_sync(0xffffffff, v, off)</code></td><td><span class="zh">Warp 内寄存器互传，不用 Shared、不用 barrier</span><span class="en">Register exchange in a warp; no shared memory, no barrier</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">Warp shuffle</span><span class="en">Warp shuffle</span></h3>
+  <p class="zh"><code>__shfl_down_sync(mask, v, off)</code> 让 lane i 读到 lane i+off 寄存器里的 v。偏移 16、8、4、2、1 五次后，lane 0 持有 32 个值之和。<code>mask</code> 必须包含所有参与的 lane（满 Warp 用 <code>0xffffffff</code>）。限制：只在一个 Warp 内；跨 Warp 仍需 Shared Memory；Volta 之后必须用 <code>_sync</code> 版本。</p>
+  <p class="en"><code>__shfl_down_sync(mask, v, off)</code> lets lane i read v from lane i+off's register. After offsets 16, 8, 4, 2, 1, lane 0 holds the sum of all 32. <code>mask</code> must include every participating lane (<code>0xffffffff</code> for a full warp). Limits: only within one warp; crossing warps still needs shared memory; since Volta you must use the <code>_sync</code> versions.</p>
+  <h3><span class="zh">要点</span><span class="en">Key points</span></h3>
+  <ul class="zh">
+    <li><b>归约是访存受限的</b>：每个元素只读一次、做一次加法，目标是逼近显存带宽，所以读入要合并、可用 <code>float4</code> 向量化，每个线程先在寄存器里累加多个元素（grid-stride loop）再进入树。</li>
+    <li><b>分层</b>：线程内累加 → Warp 内 shuffle → Block 内经 Shared Memory → Block 之间用 <code>atomicAdd</code> 或第二个 kernel。</li>
+    <li><b>原子操作</b>要减少争用：先本地归约，每个 Block 只做一次原子更新（附录 B 的建议）。</li>
+    <li><b>浮点不满足严格结合律</b>：并行求和的顺序和串行不同，结果会有微小差异；float 原子加的顺序不确定，结果不可逐位复现。需要确定性时用固定的树形顺序或两阶段 kernel；低精度输入通常用 FP32 累加。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Reductions are memory-bound</b>: each element is read once for one add, so the goal is to approach DRAM bandwidth. Coalesce the loads, vectorize with <code>float4</code>, and have each thread sum several elements in registers (grid-stride loop) before entering the tree.</li>
+    <li><b>Hierarchy</b>: per-thread accumulation → warp shuffle → shared memory across the block → <code>atomicAdd</code> or a second kernel across blocks.</li>
+    <li><b>Atomics</b>: cut contention by reducing locally first and doing one atomic update per block (as Appendix B advises).</li>
+    <li><b>Floating point isn't strictly associative</b>: a parallel sum adds in a different order from a serial one, so results differ slightly; float atomics have nondeterministic order, so results aren't bit-reproducible. For determinism use a fixed tree order or a two-pass kernel; accumulate low-precision inputs in FP32.</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：Warp shuffle + Block 归约 + 一次原子加</span><span class="en">Example: warp shuffle + block reduce + one atomic</span></h2>
+  <pre><code>__inline__ __device__ float warpReduceSum(float v) {
+    for (int off = 16; off &gt; 0; off &gt;&gt;= 1)            // 5 rounds: 32 -&gt; 1
+        v += __shfl_down_sync(0xffffffff, v, off);
+    return v;                                         // lane 0 holds the warp sum
+}
+
+__global__ void sumKernel(const float* in, float* out, int n) {
+    __shared__ float warpSum[32];                     // one slot per warp (&lt;= 1024 threads)
+    float v = 0.0f;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i &lt; n; i += blockDim.x * gridDim.x)
+        v += in[i];                                   // coalesced grid-stride accumulation
+    int lane = threadIdx.x &amp; 31, wid = threadIdx.x &gt;&gt; 5;
+    v = warpReduceSum(v);                             // row leader gets the row total
+    if (lane == 0) warpSum[wid] = v;                  // write subtotal on the bench
+    __syncthreads();
+    if (wid == 0) {                                   // foreman: warp 0 sums subtotals
+        v = (lane &lt; (blockDim.x + 31) / 32) ? warpSum[lane] : 0.0f;
+        v = warpReduceSum(v);
+        if (lane == 0) atomicAdd(out, v);             // ONE atomic per block
+    }
+}   // note: *out must be zeroed (cudaMemset) before the launch</code></pre>
+  <p class="zh"><b>算一算</b>：N = 2²⁰ = 1,048,576 个 float（4 MiB），每 Block 256 线程。若每线程只处理一个元素，需要 4096 个 Block。最笨的“人人原子加”要对同一地址做 <b>1,048,576</b> 次原子操作；分层后每个 Block 一次，共 <b>4096</b> 次，少了 256 倍。Block 内树的深度：shuffle 5 轮 + 汇总 8 个 Warp 再 3 轮 = log₂256 = <b>8 轮</b>。读 4 MiB 在 A100 80GB（约 2.0 TB/s）上的带宽下限约 <b>2 µs</b>，这么小的数据量下 launch 开销（约几 µs）就和它同量级了。</p>
+  <p class="en"><b>Do the sum</b>: N = 2²⁰ = 1,048,576 floats (4 MiB), 256 threads per block. With one element per thread that's 4096 blocks. The dumb “everyone does an atomic” approach performs <b>1,048,576</b> atomics on one address; hierarchical reduction does one per block, <b>4096</b> total, 256× fewer. Tree depth inside a block: 5 shuffle rounds + 3 more to combine 8 warps = log₂256 = <b>8 rounds</b>. Reading 4 MiB at about 2.0 TB/s (A100 80GB) has a floor of about <b>2 µs</b>; at this size the launch overhead (a few µs) is the same order of magnitude.</p>
+  <p class="zh">动画 1 里的 16 个数：3,1,7,0,4,1,6,3 | 2,5,1,4,0,2,8,3。第 1 轮 (s=8) 得 5,6,8,4,4,3,14,6；第 2 轮 (s=4) 得 9,9,22,10；第 3 轮 (s=2) 得 31,19；第 4 轮 (s=1) 得 <b>50</b>。共 8+4+2+1 = 15 次加法。</p>
+  <p class="en">The 16 numbers in animation 1: 3,1,7,0,4,1,6,3 | 2,5,1,4,0,2,8,3. Round 1 (s=8) gives 5,6,8,4,4,3,14,6; round 2 (s=4) gives 9,9,22,10; round 3 (s=2) gives 31,19; round 4 (s=1) gives <b>50</b>. 8+4+2+1 = 15 additions in total.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>每个线程直接 <code>atomicAdd</code> 到同一个地址。</b>结果正确但全部串行排队，比树形归约慢几个数量级。</li>
+    <li><b>漏掉每轮之间的 <code>__syncthreads()</code>，或把它放进 <code>if (tid &lt; s)</code> 里。</b>前者读到旧值，后者可能挂死。</li>
+    <li><b>不带 mask 的 <code>__shfl_down</code>，或在 Warp 部分 lane 已退出时用 <code>0xffffffff</code>。</b>Volta+ 上是未定义行为；边界线程应补 0 继续参与。</li>
+    <li><b>期待浮点归约结果逐位一致。</b>顺序不同结果就有微小差异，原子加还不确定；需要可复现时固定归约顺序。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Every thread doing <code>atomicAdd</code> to one address.</b> Correct, but fully serialized; orders of magnitude slower than a tree.</li>
+    <li><b>Missing the <code>__syncthreads()</code> between rounds, or putting it inside <code>if (tid &lt; s)</code>.</b> The first reads stale values, the second can hang.</li>
+    <li><b>Mask-less <code>__shfl_down</code>, or <code>0xffffffff</code> after some lanes have exited.</b> Undefined on Volta+; let out-of-range threads contribute 0 and stay in.</li>
+    <li><b>Expecting bit-identical float reductions.</b> A different order gives slightly different results, and atomics are nondeterministic; fix the order when you need reproducibility.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：为什么连续寻址比交错寻址快？</span><span class="en">Interview: why is sequential addressing faster than interleaved?</span></summary><div>
+    <p class="zh">交错寻址 <code>tid % (2s) == 0</code> 让活跃线程零散分布在每个 Warp 里，每轮每个 Warp 都发散，取模运算也慢，而且每个 Warp 里只有少数 lane 在干活。（若为了消除发散改成 <code>index = 2*s*tid</code> 让前面的线程干活，又会出现跨步访问导致的 bank conflict；连续寻址同时避开了这两个问题。）连续寻址 <code>tid &lt; s</code> 让活跃线程连在一起，只要 s ≥ 32，每个 Warp 要么全干要么全歇，不发散；访问也是连续的。</p>
+    <p class="en">Interleaved <code>tid % (2s) == 0</code> scatters active threads across every warp, so every warp diverges each round; modulo is slow, and only a few lanes per warp do useful work. (Fixing divergence with <code>index = 2*s*tid</code> so the low threads work instead introduces strided access and bank conflicts; sequential addressing avoids both.) Sequential <code>tid &lt; s</code> keeps active threads contiguous: while s ≥ 32 each warp is all-on or all-off, no divergence, and access is contiguous.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：Warp shuffle 比 Shared Memory 归约好在哪？有什么限制？</span><span class="en">Interview: why is a warp shuffle better than a shared-memory reduction, and what are its limits?</span></summary><div>
+    <p class="zh">数据在寄存器之间直接交换，不占 Shared Memory、不需要 <code>__syncthreads()</code>，延迟和指令都更少。限制：只能在一个 Warp 内；跨 Warp 仍要经过 Shared Memory；mask 必须正确；用多了会增加寄存器压力。</p>
+    <p class="en">Data moves register to register, with no shared memory and no <code>__syncthreads()</code>, so latency and instruction count drop. Limits: only inside one warp; crossing warps still goes through shared memory; the mask must be right; heavy use raises register pressure.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：跨 Block 的归约怎么做？</span><span class="en">Interview: how do you reduce across blocks?</span></summary><div>
+    <p class="zh">两种常见方式：① 每个 Block 归约出部分和，再 <code>atomicAdd</code> 到全局（简单，但浮点顺序不确定）；② 第一个 kernel 写出每个 Block 的部分和，第二个 kernel（或同一 kernel 的最后一个 Block）再归约（确定性好）。也可以用 cooperative groups 的 grid sync，或直接用 CUB 的 <code>DeviceReduce</code>。</p>
+    <p class="en">Two common ways: ① each block reduces to a partial sum and <code>atomicAdd</code>s it to global memory (simple, but float order is nondeterministic); ② the first kernel writes per-block partials and a second kernel (or the last block of the same kernel) reduces them (deterministic). Cooperative-groups grid sync or CUB's <code>DeviceReduce</code> also work.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">别让一百万人挤厂长的门：同排手递手（shuffle），班组长写上工作台（shared），车间只派一人去记账（atomic），log₂N 轮报完。</p>
+  <p class="en">Don't send a million people through the manager's door: pass hand to hand in the row (shuffle), row leaders write on the bench (shared), one person per workshop goes to the ledger (atomic) — done in log₂N rounds.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="warp-simt,shared-memory,coalescing,kernel-fusion,collectives"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li>Optimizing Parallel Reduction in CUDA — Mark Harris, NVIDIA, 2007</li><li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/">CUDA C++ Programming Guide</a> — NVIDIA (living document)</li><li><a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/">CUDA C++ Best Practices Guide</a> — NVIDIA (living document)</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const TEAL = '#0f8a8a', RED = '#d93a1f', GREY = '#9aa6b2', YEL = '#ffc400';
+  const L = id => document.getElementById(id);
+  // ---------- animation 1 ----------
+  const X = k => 72 + k * 50.4;
+  const init = [3, 1, 7, 0, 4, 1, 6, 3, 2, 5, 1, 4, 0, 2, 8, 3];
+  const wkG = L('wks'), cellG = L('cells'), arrG = L('arrs');
+  const wks = [], cells = [], vals = [];
+  for (let k = 0; k < 16; k++) {
+    wks.push(S('circle', { class: 'wk', cx: X(k), cy: 72, r: 15, fill: TEAL }, wkG));
+    S('text', { x: X(k), y: 77, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#fff', text: k }, wkG);
+    cells.push(S('rect', { class: 'cell', x: X(k) - 21, y: 144, width: 42, height: 44, rx: 5, fill: '#fff', stroke: '#22313f', 'stroke-width': 1.5 }, cellG));
+    vals.push(S('text', { x: X(k), y: 173, 'text-anchor': 'middle', 'font-size': 17, 'font-weight': 700, fill: '#1b2026', class: 'mono' }, cellG));
+  }
+  S('text', { x: 22, y: 76, 'font-size': 12, fill: 'currentColor', opacity: .8, text: 'tid' }, wkG);
+  const arrs = [];
+  for (let k = 0; k < 8; k++) arrs.push(S('path', { class: 'arr', d: '', fill: 'none', stroke: RED, 'stroke-width': 2, 'marker-end': 'url(#ra)' }, arrG));
+  // states
+  const rounds = [init.slice()];
+  for (let s = 8; s >= 1; s >>= 1) { const a = rounds[rounds.length - 1].slice(); for (let t = 0; t < s; t++) a[t] += a[t + s]; rounds.push(a); }
+  const inter = init.slice(); for (let t = 0; t < 16; t += 2) inter[t] += inter[t + 1];
+  const steps1 = [
+    { zh: '16 个工人各把自己的数放到工作台（Shared Memory）上：sdata[tid] = in[idx]，然后吹哨 __syncthreads()，确保全放好了。', en: 'Each of 16 workers puts a number on the bench (shared memory): sdata[tid] = in[idx], then a whistle, __syncthreads(), so everything is in place.' },
+    { zh: '第 1 轮 s = 8：后一半把数报给前一半，tid 0–7 做 sdata[tid] += sdata[tid + 8]。8 个人同时干，活跃的人连成一片。', en: 'Round 1, s = 8: the back half reports to the front half; tids 0–7 do sdata[tid] += sdata[tid + 8]. 8 people at once, all contiguous.' },
+    { zh: '第 2 轮 s = 4：tid 0–3 干活，后面的人歇着。每轮之间都要 __syncthreads()，保证上一轮写完。', en: 'Round 2, s = 4: tids 0–3 work, the rest rest. A __syncthreads() between rounds guarantees the last round is written.' },
+    { zh: '第 3 轮 s = 2：只剩 tid 0 和 1。', en: 'Round 3, s = 2: only tids 0 and 1 remain.' },
+    { zh: '第 4 轮 s = 1：tid 0 得到总和 50。16 个数只用 log₂16 = 4 轮、15 次加法。', en: 'Round 4, s = 1: tid 0 holds the total, 50. 16 numbers took log₂16 = 4 rounds and 15 additions.' },
+    { zh: '对比交错寻址 tid % 2 == 0：第 1 轮活跃的是 0,2,4…14，零散分布。在真实 32 人一排的 Warp 里，每排都一半干一半等——分支发散，所以比连续寻址慢。', en: 'Compare interleaved tid % 2 == 0: round 1 activates 0,2,4…14, scattered. In a real 32-lane warp every row is half working, half waiting — divergence, so it is slower than sequential addressing.' }
+  ];
+  const render1 = i => {
+    const zh = FA.lang() === 'zh';
+    L('smlab').textContent = zh ? '工作台 sdata[]' : 'bench sdata[]';
+    const s = i >= 1 && i <= 4 ? 16 >> i : 0;
+    const v = i === 5 ? inter : rounds[Math.min(i, 4)];
+    const live = i === 0 ? 16 : i === 5 ? -1 : s;
+    const act = t => i === 5 ? t % 2 === 0 : (i === 0 ? true : t < s);
+    L('code1').textContent = i === 0 ? 'sdata[tid] = in[idx]; __syncthreads();' : i === 5 ? 'if (tid % (2*s) == 0) sdata[tid] += sdata[tid + s];   // s = 1' : 'if (tid < ' + s + ') sdata[tid] += sdata[tid + ' + s + '];';
+    for (let k = 0; k < 16; k++) {
+      const a = act(k);
+      wks[k].setAttribute('fill', a ? TEAL : GREY); wks[k].setAttribute('opacity', a ? 1 : .4);
+      const keep = i === 5 ? k % 2 === 0 : k < (i === 0 ? 16 : s);
+      const fresh = i > 0 && a;
+      cells[k].setAttribute('fill', fresh ? '#fff3c4' : '#fff');
+      cells[k].setAttribute('stroke', fresh ? '#b08800' : '#22313f');
+      cells[k].setAttribute('opacity', keep ? 1 : .35);
+      vals[k].textContent = v[k];
+      vals[k].setAttribute('fill', i === 4 && k === 0 ? RED : '#1b2026');
+    }
+    arrs.forEach((p, t) => {
+      let from = -1, to = -1;
+      if (i >= 1 && i <= 4 && t < s) { from = t + s; to = t; }
+      if (i === 5) { from = 2 * t + 1; to = 2 * t; }
+      if (from < 0) { p.classList.add('hide'); return; }
+      const x1 = X(from), x2 = X(to), d = Math.min(130, 26 + Math.abs(x1 - x2) * .28);
+      p.setAttribute('d', `M${x1} 192 C ${x1} ${192 + d}, ${x2} ${192 + d}, ${x2 + 3} 194`);
+      p.classList.remove('hide');
+    });
+    const adds = [0, 8, 12, 14, 15][Math.min(i, 4)];
+    L('info1').textContent = i === 5 ? (zh ? '交错寻址：活跃线程零散 → 每个 Warp 都发散' : 'interleaved: scattered active threads → every warp diverges') : i === 4 ? (zh ? '总和 = 50，4 轮，15 次加法' : 'sum = 50 in 4 rounds, 15 additions') : i === 0 ? (zh ? '16 个数，准备归约' : '16 numbers, ready to reduce') : (zh ? '第 ' + i + ' 轮：' + s + ' 个线程干活，累计 ' + adds + ' 次加法' : 'round ' + i + ': ' + s + ' threads active, ' + adds + ' additions so far');
+    L('info2').textContent = zh ? '轮数 = log₂N，总加法 = N − 1' : 'rounds = log₂N, total additions = N − 1';
+  };
+  FA.player('#a1', { steps: steps1, render: render1, interval: 2800 });
+
+  // ---------- animation 2 ----------
+  const WC = ['#0f8a8a', '#1d5fd6', '#7a3fd1', '#c2410c'];
+  const sums = [96, 80, 112, 72];
+  const warpsG = L('warps'), lines2 = L('lines2'), wsumG = L('wsum');
+  const DX = d => 110 + d * 40, WY = w => 60 + w * 64;
+  const dots = [], badges = [], lns = [], wcells = [], wvals = [], wlab = [];
+  for (let w = 0; w < 4; w++) {
+    wlab.push(S('text', { x: 20, y: WY(w) + 5, 'font-size': 13, 'font-weight': 700, fill: WC[w], text: 'warp ' + w }, warpsG));
+    for (let d = 0; d < 8; d++) {
+      lns.push(S('line', { class: 'ln', x1: DX(d), y1: WY(w), x2: 790, y2: 175, stroke: RED, 'stroke-width': 1, 'stroke-opacity': .45 }, lines2));
+      const g = S('g', { class: 'dot' }, warpsG);
+      S('circle', { cx: 0, cy: 0, r: 12, fill: WC[w] }, g);
+      dots.push({ g, w, d });
+    }
+    const b = S('g', { class: 'badge' }, warpsG);
+    S('rect', { x: DX(0) - 24, y: WY(w) - 15, width: 48, height: 30, rx: 8, fill: YEL, stroke: WC[w], 'stroke-width': 2 }, b);
+    S('text', { x: DX(0), y: WY(w) + 6, 'text-anchor': 'middle', 'font-size': 15, 'font-weight': 700, fill: '#1b2026', class: 'mono', text: sums[w] }, b);
+    badges.push(b);
+    wcells.push(S('rect', { class: 'cell', x: 512 + w * 50, y: 134, width: 44, height: 40, rx: 5, fill: '#fff', stroke: '#22313f' }, wsumG));
+    wvals.push(S('text', { class: 'cell', x: 534 + w * 50, y: 160, 'text-anchor': 'middle', 'font-size': 14, 'font-weight': 700, fill: '#1b2026', class: 'mono' }, wsumG));
+    S('text', { x: 534 + w * 50, y: 192, 'text-anchor': 'middle', 'font-size': 11, fill: 'currentColor', opacity: .7, text: '[' + w + ']' }, wsumG);
+  }
+  const lead = [];
+  for (let w = 0; w < 4; w++) lead.push(S('line', { class: 'ln', x1: DX(0) + 24, y1: WY(w), x2: 534 + w * 50, y2: 134, stroke: WC[w], 'stroke-width': 2, 'stroke-dasharray': '5 4' }, lines2));
+  const toMgr = S('line', { class: 'ln', x1: 724, y1: 186, x2: 766, y2: 176, stroke: RED, 'stroke-width': 3, 'marker-end': 'url(#ra)' }, lines2);
+  const steps2 = [
+    { zh: '笨办法：Block 里每个线程都对同一个全局计数器 atomicAdd。这 4 个 Warp 就有 128 次原子操作，全部在厂长门口排队；全图 100 万个元素就排 100 万次。', en: 'The dumb way: every thread atomicAdds to one global counter. These 4 warps alone make 128 atomics, all queued at the manager\'s door; a million elements means a million in line.' },
+    { zh: 'Warp 内手递手：__shfl_down_sync 偏移 16、8、4、2、1，5 轮后每排的 lane 0（班组长）手里就是全排的和。全在寄存器里，不碰工作台。', en: 'Hand to hand within the warp: __shfl_down_sync with offsets 16, 8, 4, 2, 1. After 5 rounds lane 0 of each warp (the row leader) holds the row total, all in registers, no bench.' },
+    { zh: '每个班组长把小计写到工作台 warpSum[wid]（Shared Memory），然后 __syncthreads()。', en: 'Each row leader writes the subtotal to the bench, warpSum[wid] (shared memory), then __syncthreads().' },
+    { zh: '车间主任（warp 0）把 4 个小计读进寄存器，再 shuffle 一次：96 + 80 + 112 + 72 = 360，就是整个 Block 的和。', en: 'The foreman (warp 0) reads the 4 subtotals into registers and shuffles once more: 96 + 80 + 112 + 72 = 360, the whole block\'s sum.' },
+    { zh: '只派 thread 0 去厂长那里 atomicAdd(out, 360)：每个 Block 一次原子操作。1M 元素、256 线程/Block 时从 1,048,576 次降到 4096 次。', en: 'Only thread 0 goes to the manager: atomicAdd(out, 360), one atomic per block. For 1M elements at 256 threads per block, 1,048,576 atomics become 4096.' }
+  ];
+  const render2 = i => {
+    const zh = FA.lang() === 'zh';
+    L('benchlab').textContent = zh ? '工作台 warpSum[ ]' : 'bench warpSum[ ]';
+    L('mgr').textContent = zh ? '厂长：全局 out' : 'manager: out';
+    dots.forEach(o => {
+      const x = i >= 1 ? DX(0) : DX(o.d);
+      o.g.style.transform = `translate(${x}px,${WY(o.w)}px)`;
+      o.g.style.opacity = i >= 1 && o.d > 0 ? 0 : 1;
+    });
+    lns.forEach(l => l.classList.toggle('hide', i !== 0));
+    badges.forEach(b => b.classList.toggle('hide', i < 1));
+    lead.forEach(l => l.classList.toggle('hide', i !== 2));
+    wvals.forEach((t, w) => { t.textContent = i >= 2 ? sums[w] : ''; });
+    wcells.forEach(c => c.setAttribute('fill', i >= 2 ? (i === 3 ? '#fff3c4' : '#fff') : '#fff'));
+    L('bsum').textContent = i >= 3 ? (zh ? 'Block 和 = 360' : 'block sum = 360') : '';
+    toMgr.classList.toggle('hide', i !== 4);
+    L('gtot').textContent = i === 4 ? '360' : '';
+    L('atom').textContent = i === 0 ? (zh ? '128 次 atomicAdd 排队（每个线程一次）' : '128 atomicAdds queued (one per thread)') : i === 4 ? (zh ? '1 次 atomicAdd（每个 Block 一次）' : '1 atomicAdd (one per block)') : '';
+    L('code2').textContent = ['atomicAdd(out, v);   // every thread', 'v += __shfl_down_sync(0xffffffff, v, off);  // off = 16,8,4,2,1', 'if (lane == 0) warpSum[wid] = v; __syncthreads();', 'if (wid == 0) v = warpReduceSum(warpSum[lane]);', 'if (threadIdx.x == 0) atomicAdd(out, v);'][i];
+  };
+  FA.player('#a2', { steps: steps2, render: render2, interval: 3000 });
+}
+</script>
+</body>
+</html>

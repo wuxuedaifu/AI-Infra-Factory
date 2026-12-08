@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>瓶颈分解与 Amdahl 定律 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .seg,#a1 .segT{transform-origin:0 0;transition:transform .9s cubic-bezier(.4,.1,.2,1),opacity .5s}
+#a1 .stn{transition:stroke .4s,stroke-width .4s}
+#a1 .tag,#a1 .hl{transition:opacity .4s}
+#a1 .hide{opacity:0}
+#a2 .calc{display:flex;flex-wrap:wrap;gap:10px 28px;padding:12px 16px;border-top:1px solid var(--line);align-items:center}
+#a2 .calc label{display:flex;align-items:center;gap:10px;font-weight:600}
+#a2 .calc input[type=range]{width:220px;accent-color:#e5482d}
+#a2 .calc output{font:700 15px var(--mono);min-width:64px}
+</style>
+</head>
+<body data-topic="bottleneck">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">一条生产线做一批货要 100 分钟：仓库取料 30、叉车送进车间 8、<b>冲压 40</b>、货车外运 15、班长填单派活 7。厂长一看冲压最久，花大钱买了台快一倍的冲压机。结果：100 分钟变 80 分钟，只快了 <b>1.25 倍</b>。就算冲压机快到瞬间完成，也还剩 60 分钟，最多快 <b>1.67 倍</b>。这就是 <b>Amdahl 定律</b>：你只改了 40% 那一段，剩下 60% 一分钟都没少。</p>
+    <p class="zh">老师傅换了思路：冲压的时候，让仓库<b>提前备好下一批料</b>（预取），货车在冲压后半段<b>边冲边装车</b>（通信与计算重叠）。取料和外运不再排在冲压后面，而是藏在冲压的时间里。机器一台没买，一批货从 100 分钟降到 61 分钟。</p>
+    <p class="zh">可这时冲压又占了三分之二：<b>瓶颈搬家了</b>，现在再买快冲压机才真正划算。流水线稳定后，出货间隔由<b>最慢的那道工序</b>决定，其余工序跑得再快也只是在等它。</p>
+    <p class="en">One batch takes 100 minutes on the line: fetch material 30, forklift it in 8, <b>stamp 40</b>, truck it out 15, foreman paperwork 7. Stamping is the longest, so the boss buys a press twice as fast. Result: 100 becomes 80 minutes, just <b>1.25×</b>. Even an instant press leaves 60 minutes, at most <b>1.67×</b>. That's <b>Amdahl's law</b>: you only touched the 40% part; the other 60% didn't shrink by a minute.</p>
+    <p class="en">An old hand tries something else. While the press works, the warehouse <b>prepares the next batch</b> (prefetch), and trucks <b>load while the press finishes</b> (comm/compute overlap). Fetching and shipping no longer queue behind stamping; they hide inside its time. No new machines, and a batch drops from 100 to 61 minutes.</p>
+    <p class="en">But now stamping is two-thirds of the time: <b>the bottleneck has moved</b>, and only now is a faster press worth buying. Once the line runs steadily, output is paced by <b>the slowest station</b>; everyone else is just waiting for it.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">训练 / 推理系统</span><span class="en">Training / inference system</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">一批货的总工时</span><span class="en">Total time for one batch</span></td><td><span class="zh">Step 时间 / 请求 E2E 延迟</span><span class="en">Step time / request E2E latency</span></td><td><span class="zh">先拆成各段再谈优化</span><span class="en">Split it before optimizing</span></td></tr>
+      <tr><td><span class="zh">仓库取料、拆包</span><span class="en">Fetch and unpack material</span></td><td>T<sub>input</sub>: DataLoader<span class="zh">、解码、分词</span><span class="en">, decode, tokenize</span></td><td><span class="zh">GPU 周期性空等</span><span class="en">GPU idles periodically</span></td></tr>
+      <tr><td><span class="zh">叉车送进车间</span><span class="en">Forklift into the workshop</span></td><td>T<sub>transfer</sub>: H2D / PCIe</td><td>pinned memory<span class="zh"> + 独立 stream</span><span class="en"> + separate stream</span></td></tr>
+      <tr><td><span class="zh">冲压机干活</span><span class="en">The press working</span></td><td>T<sub>compute</sub>: GEMM / Attention</td><td><span class="zh">Roofline 判断计算还是访存</span><span class="en">Roofline says compute or memory</span></td></tr>
+      <tr><td><span class="zh">货车外运</span><span class="en">Trucks shipping out</span></td><td>T<sub>comm</sub>: All-Reduce / All-to-All</td><td><span class="zh">扩卡后最先冒头</span><span class="en">First to show up when scaling out</span></td></tr>
+      <tr><td><span class="zh">班长填单派活</span><span class="en">Foreman paperwork</span></td><td>T<sub>runtime</sub>: Python<span class="zh">、Kernel Launch、同步</span><span class="en">, kernel launch, syncs</span></td><td><span class="zh">大量小 Kernel 时显著</span><span class="en">Big with many tiny kernels</span></td></tr>
+      <tr><td><span class="zh">边冲压边备料 / 装车</span><span class="en">Prep and load while stamping</span></td><td><span class="zh">预取、通信计算重叠</span><span class="en">Prefetch, comm/compute overlap</span></td><td><span class="zh">把“相加”变成“取最大值”</span><span class="en">Turns a sum into a max</span></td></tr>
+      <tr><td><span class="zh">只换一台机器的收益上限</span><span class="en">Ceiling from upgrading one machine</span></td><td><span class="zh">Amdahl 定律</span><span class="en">Amdahl's law</span></td><td>1 / (1 − p)</td></tr>
+      <tr><td><span class="zh">最慢工序定节拍</span><span class="en">Slowest station sets the pace</span></td><td><span class="zh">流水线稳态间隔 ≈ max(T<sub>i</sub>)</span><span class="en">Pipeline interval ≈ max(T<sub>i</sub>)</span></td><td><span class="zh">优化完要找下一个最慢的</span><span class="en">After a fix, find the next slowest</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：一条线，五道工序</span><span class="en">Animation: one line, five stations</span></h2>
+  <p class="zh">上面是工序（框里是该工序自身耗时，红框 = 当前最大的那段），下面是一个 Step 的关键路径时间条（示意数字，单位 ms）。被隐藏的时间画在下方的虚线泳道里。</p>
+  <p class="en">Top: the stations (each shows its own time; red = the biggest share right now). Bottom: one step's critical path (illustrative numbers, in ms). Hidden time is drawn in the dashed lanes below it.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 430" role="img" aria-label="Bottleneck decomposition and Amdahl animation">
+      <g id="stns"></g>
+      <g id="bar"></g>
+      <text id="sum" x="450" y="408" text-anchor="middle" font-size="15" font-weight="700" fill="#d93a1f"></text>
+    </svg>
+  </div></div>
+  <h3><span class="zh">自己算：Amdahl 计算器</span><span class="en">Try it: Amdahl calculator</span></h3>
+  <p class="zh">拖动滑块：p 是被优化那段占原总时间的比例，s 是这段被加速的倍数。虚线是加速到无穷快也碰不到的天花板。</p>
+  <p class="en">Drag the sliders: p is the share of the original time you optimize, s is how many times faster that part gets. The dashed line is the ceiling you never reach, even at infinite speed.</p>
+  <div class="anim" id="a2"><div class="stage">
+    <svg viewBox="0 0 900 340" role="img" aria-label="Amdahl's law calculator">
+      <g id="ax"></g>
+      <path id="curve" fill="none" stroke="#e5482d" stroke-width="3"/>
+      <line id="asym" stroke="#22313f" stroke-width="2" stroke-dasharray="7 5"/>
+      <text id="asymT" font-size="13" font-weight="700" fill="currentColor"></text>
+      <circle id="mk" r="7" fill="#ffc400" stroke="#1b2026" stroke-width="2"/>
+      <text id="mkT" font-size="14" font-weight="700" fill="currentColor"></text>
+    </svg>
+  </div>
+    <div class="calc">
+      <label><span class="zh">占比 p</span><span class="en">Share p</span><input id="pIn" type="range" min="0" max="99" step="1" value="40"><output id="pOut"></output></label>
+      <label><span class="zh">加速 s</span><span class="en">Speedup s</span><input id="sIn" type="range" min="0" max="200" step="1" value="30"><output id="sOut"></output></label>
+    </div>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh">“慢”不是一个数字，而是一串时间段之和。性能工程第一步是把一次训练 Step 或一次请求拆开：</p>
+  <p class="en">"Slow" is not one number; it's a sum of time slices. Step one of performance engineering is to break a training step or a request apart:</p>
+  <div class="formula">T_e2e = T_input + T_transfer + T_compute + T_comm + T_runtime + T_idle + T_recovery</div>
+  <ul class="zh">
+    <li>T<sub>input</sub>：读取、解码、分词、增强、组批；T<sub>transfer</sub>：CPU↔GPU、GPU↔GPU 搬运；T<sub>compute</sub>：真正的前向、反向、采样；T<sub>comm</sub>：All-Reduce、All-Gather、Reduce-Scatter、All-to-All；T<sub>runtime</sub>：Python、Dispatcher、Kernel Launch、分配器、同步；T<sub>idle</sub>：气泡、负载不均、锁和排队；T<sub>recovery</sub>：失败重启、Checkpoint 回滚摊到有效工作上的成本。</li>
+    <li>这个加法只在<b>不重叠</b>时成立。能流水化时，稳态更接近最大值：</li>
+  </ul>
+  <ul class="en">
+    <li>T<sub>input</sub>: read, decode, tokenize, augment, batch. T<sub>transfer</sub>: CPU↔GPU and GPU↔GPU copies. T<sub>compute</sub>: real forward, backward, sampling. T<sub>comm</sub>: All-Reduce, All-Gather, Reduce-Scatter, All-to-All. T<sub>runtime</sub>: Python, dispatcher, kernel launch, allocator, syncs. T<sub>idle</sub>: bubbles, imbalance, locks, queues. T<sub>recovery</sub>: restarts and checkpoint rollbacks amortized over useful work.</li>
+    <li>The sum only holds when <b>nothing overlaps</b>. With pipelining, the steady state is closer to a max:</li>
+  </ul>
+  <div class="formula">T_steady ≈ max(T_input, T_transfer, T_compute, T_comm) + T_unhidden</div>
+  <p class="zh">预取、异步拷贝、通信重叠，本质都是把“相加的等待”变成“被其他工作隐藏的等待”。但重叠不免费：要没有数据依赖、用对 stream/event、没有 <code>.item()</code> 之类的隐式同步，而且拷贝和计算会抢同一份显存带宽。</p>
+  <p class="en">Prefetch, async copies and comm overlap all turn "waits that add up" into "waits hidden behind other work". Overlap isn't free: you need no data dependency, the right streams and events, no hidden syncs like <code>.item()</code>, and copies and compute still compete for memory bandwidth.</p>
+  <h3><span class="zh">Amdahl 定律</span><span class="en">Amdahl's law</span></h3>
+  <div class="formula">S_total = 1 / ( (1 − p) + p / s ) &nbsp;&nbsp;→&nbsp;&nbsp; s → ∞ : S_max = 1 / (1 − p)</div>
+  <ul class="zh">
+    <li>例：某 Kernel 占 10%，加速到无限快，端到端也只有 1 / 0.9 = <b>1.11×</b>。</li>
+    <li>一个占 10% 的阶段加速 10 倍：1 / (0.9 + 0.01) ≈ <b>1.10×</b>。</li>
+    <li>所以“优化最酷的 Kernel”不一定比“消除最大的等待”更值钱。先排序：按占比 p 从大到小。</li>
+    <li>Gustafson 视角补充：问题规模随资源一起变大时（更大 batch、更长序列），可并行部分占比也会变，所以要在<b>目标工作负载</b>上测 p。</li>
+  </ul>
+  <ul class="en">
+    <li>Example: a kernel that is 10% of the time, made infinitely fast, gives only 1 / 0.9 = <b>1.11×</b> end to end.</li>
+    <li>A 10% stage made 10× faster: 1 / (0.9 + 0.01) ≈ <b>1.10×</b>.</li>
+    <li>So optimizing the coolest kernel isn't always worth more than removing the biggest wait. Sort by share p, largest first.</li>
+    <li>Gustafson's view adds: when the problem grows with the hardware (bigger batch, longer sequences), the parallel share changes too, so measure p on the <b>target workload</b>.</li>
+  </ul>
+  <h3><span class="zh">六类常见瓶颈</span><span class="en">Six common bottleneck classes</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">类型</span><span class="en">Class</span></th><th><span class="zh">常见信号</span><span class="en">Typical signal</span></th><th><span class="zh">先验证什么</span><span class="en">Check first</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">计算</span><span class="en">Compute</span></td><td><span class="zh">大 GEMM / Attention 占关键路径；Profiler 里矩阵乘类 Kernel 占 GPU 时间大头，SM / Tensor Core 吞吐接近上限</span><span class="en">Big GEMM/attention on the critical path; matmul kernels dominate GPU time in the profiler and SM / Tensor Core throughput is near its limit</span></td><td><span class="zh">dtype、Tensor Core、形状、实际 FLOPs/s</span><span class="en">dtype, Tensor Cores, shapes, achieved FLOPs/s</span></td></tr>
+      <tr><td><span class="zh">显存容量</span><span class="en">Memory capacity</span></td><td><span class="zh">OOM、频繁分配、碎片、换入换出</span><span class="en">OOM, frequent allocs, fragmentation, swapping</span></td><td><span class="zh">峰值显存、激活 / KV / 优化器占用</span><span class="en">Peak memory; activations / KV / optimizer</span></td></tr>
+      <tr><td><span class="zh">带宽 / 访存</span><span class="en">Bandwidth</span></td><td><span class="zh">逐元素 / 归一化算子占比高；计算吞吐低，但 DRAM 吞吐接近峰值</span><span class="en">Element-wise / normalization ops dominate; compute throughput is low while DRAM throughput is near peak</span></td><td><span class="zh">算术强度、HBM 流量、合并访存、融合</span><span class="en">Arithmetic intensity, HBM traffic, coalescing, fusion</span></td></tr>
+      <tr><td>Runtime / Launch</td><td><span class="zh">大量很短的 Kernel，时间线有空洞</span><span class="en">Many tiny kernels, gaps on the timeline</span></td><td><span class="zh">Python 开销、Launch 数、同步、CUDA Graph</span><span class="en">Python overhead, launch count, syncs, CUDA Graph</span></td></tr>
+      <tr><td><span class="zh">输入 / 系统</span><span class="en">Input / system</span></td><td><span class="zh">GPU 利用率周期性掉到接近 0；时间线上每步开头都有空洞，CPU 或存储先满</span><span class="en">GPU utilization periodically drops near 0; a gap opens at the start of each step, CPU or storage saturates first</span></td><td>DataLoader<span class="zh">、pin_memory、NUMA、I/O、预取</span><span class="en">, pin_memory, NUMA, I/O, prefetch</span></td></tr>
+      <tr><td><span class="zh">通信 / 调度</span><span class="en">Comm / scheduling</span></td><td><span class="zh">时间线上 NCCL Kernel 露在关键路径上；扩卡效率下降、长尾 rank</span><span class="en">NCCL kernels exposed on the timeline's critical path; scaling efficiency drops, straggler ranks</span></td><td><span class="zh">Collective 时间、拓扑、Bucket、负载均衡</span><span class="en">Collective time, topology, buckets, load balance</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">扩展效率</span><span class="en">Scaling efficiency</span></h3>
+  <div class="formula">Scaling Efficiency = X_N / (N · X_1)</div>
+  <p class="zh">示意：单卡 3,000 tokens/s，16 卡测得 40,800 tokens/s：40,800 / (16 × 3,000) = 40,800 / 48,000 = <b>85%</b>。剩下 15% 消耗在通信、同步、负载不均和额外 Runtime 上。多加的卡也是新的工序，会带来新的瓶颈。</p>
+  <p class="en">Illustrative: one GPU does 3,000 tokens/s and sixteen measure 40,800: 40,800 / (16 × 3,000) = 40,800 / 48,000 = <b>85%</b>. The missing 15% goes to communication, syncs, imbalance and extra runtime. More GPUs add new stations, and with them new bottlenecks.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：用 Amdahl 解读两个场景</span><span class="en">Example: reading two scenarios with Amdahl</span></h2>
+  <p class="zh">以下两个例子都是<b>示意</b>，数字由页面上写明的假设推出。</p>
+  <p class="en">Both examples below are <b>illustrative</b>; every number follows from the assumptions stated here.</p>
+  <p class="zh"><b>① 数据等待。</b>假设同步 DataLoader 每批要 7 ms，GPU 计算每批 5 ms，两者串行：每步 12 ms，计算占比（Goodput）5 / 12 ≈ 42%。等待占比 p = 7 / 12 ≈ 0.58，Amdahl 说把等待全消掉的上限是 1 / (1 − 0.58) = 12 / 5 = <b>2.4×</b>。加后台预取后变成“取最大值”：假设线程与队列开销 0.5 ms，稳态 ≈ max(7, 5) + 0.5 = 7.5 ms，只有 12 / 7.5 = <b>1.6×</b>，Goodput 5 / 7.5 ≈ 67%。为什么没到 2.4×？生产者（7 ms）比计算（5 ms）还慢，<b>最慢工序定节拍</b>。再把 DataLoader worker 加倍，让每批准备降到 3.5 ms：稳态 ≈ max(3.5, 5) + 0.5 = 5.5 ms，<b>12 / 5.5 ≈ 2.18×</b>——这时计算成了最慢工序，下一步才轮到优化 Kernel。</p>
+  <p class="en"><b>① Data waits.</b> Assume a synchronous DataLoader needs 7 ms per batch and GPU compute 5 ms, run in series: 12 ms per step, compute share (goodput) 5 / 12 ≈ 42%. The waiting share is p = 7 / 12 ≈ 0.58, so Amdahl's ceiling for removing it entirely is 1 / (1 − 0.58) = 12 / 5 = <b>2.4×</b>. Background prefetch turns the sum into a max: assuming 0.5 ms of thread and queue overhead, the steady step ≈ max(7, 5) + 0.5 = 7.5 ms, only 12 / 7.5 = <b>1.6×</b>, goodput 5 / 7.5 ≈ 67%. Why not 2.4×? The producer (7 ms) is slower than compute (5 ms): <b>the slowest station sets the pace</b>. Double the DataLoader workers so a batch takes 3.5 ms: steady ≈ max(3.5, 5) + 0.5 = 5.5 ms, <b>12 / 5.5 ≈ 2.18×</b> — now compute is the slowest station, and only now is kernel work next.</p>
+  <pre><code>def amdahl(p, s):
+    return 1.0 / ((1 - p) + p / s)
+
+print(amdahl(7 / 12, float("inf")))  # 2.4x   ceiling for removing the 7 ms wait
+print(12 / (max(7, 5) + 0.5))        # 1.6x   prefetch: paced by the 7 ms producer
+print(12 / (max(3.5, 5) + 0.5))      # ~2.18x twice the workers: paced by compute
+print(amdahl(0.40, 2))               # 1.25x  2x faster press when compute is 40%</code></pre>
+  <p class="zh"><b>② 通信露在外面。</b>假设 16 卡数据并行，每步 1.0 s：计算 0.62 s、未被隐藏的 All-Reduce 0.30 s、其他 0.08 s，MFU 31%。通信是最大的可优化段，p = 0.30，上限 1 / 0.7 ≈ 1.43×。打开梯度分桶、让 All-Reduce 与反向重叠，假设藏住 2/3：露出部分 0.30 → 0.10 s，每步 1.0 → 0.80 s，<b>1.25×</b>。同样的有效工作量，MFU 与步长成反比：31% / 0.80 ≈ <b>38.8%</b>。没有动任何 Kernel，动的是占比最大的那道工序。</p>
+  <p class="en"><b>② Exposed communication.</b> Assume 16-GPU data parallelism at 1.0 s per step: compute 0.62 s, unhidden All-Reduce 0.30 s, other 0.08 s, MFU 31%. Communication is the biggest fixable slice, p = 0.30, ceiling 1 / 0.7 ≈ 1.43×. Turn on gradient bucketing so All-Reduce overlaps backward and assume two-thirds gets hidden: the exposed part goes 0.30 → 0.10 s, the step 1.0 → 0.80 s, <b>1.25×</b>. For the same useful work, MFU scales inversely with step time: 31% / 0.80 ≈ <b>38.8%</b>. No kernel was touched; the biggest station was.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>先优化最熟悉的 Kernel。</b>没有时间分解就动手，常常在优化只占 5% 的东西。</li>
+    <li><b>GPU 利用率低就加 batch。</b>可能掩盖 CPU Launch 问题，也可能 OOM、拉长 TTFT。先找空洞的原因。</li>
+    <li><b>以为调用了 async 就重叠了。</b>API 立即返回不代表硬件并行；要在时间线上看到两段真的叠在一起。</li>
+    <li><b>优化完不重新测。</b>瓶颈会搬家：消掉数据等待后，计算或通信可能变成新的最大头。</li>
+    <li><b>看到 GPU 利用率不高就怪卡不够强。</b>绝大多数情况是软件没把卡喂饱（数据、Launch、同步、通信），不是卡太慢。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Optimizing the kernel you know best first.</b> Without a time breakdown you often polish something that is 5% of the step.</li>
+    <li><b>Low GPU util, so raise the batch.</b> That can hide CPU launch issues, cause OOM or stretch TTFT. Find why the gaps exist first.</li>
+    <li><b>Assuming async means overlapped.</b> An API returning at once isn't hardware parallelism; the timeline must show the two really overlapping.</li>
+    <li><b>Not re-measuring after a fix.</b> Bottlenecks move: once data waits are gone, compute or comm may be the new biggest slice.</li>
+    <li><b>Blaming the GPU for low utilization.</b> Most of the time software isn't feeding the GPU (data, launches, syncs, comm); the GPU isn't too slow.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：Kernel 加速 2 倍，端到端只快 5%，怎么解释？</span><span class="en">Interview: a kernel got 2× faster but end to end only 5%. Why?</span></summary><div>
+    <p class="zh">用 Amdahl 定律：1.05 = 1 / ((1 − p) + p / 2) 解得 p ≈ 9.5%，这个 Kernel 本来就只占约一成。再检查两点：优化后瓶颈是否转移到数据、调度、通信或别的 Kernel；微基准里的调用形状和频率是否与真实工作负载一致。</p>
+    <p class="en">Apply Amdahl: 1.05 = 1 / ((1 − p) + p / 2) gives p ≈ 9.5%, so the kernel was only about a tenth of the time. Then check whether the bottleneck moved to data, scheduling, comm or another kernel, and whether the microbenchmark's shapes and call frequency match the real workload.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：为什么加 GPU 后吞吐不线性增长？</span><span class="en">Interview: why doesn't throughput grow linearly with GPUs?</span></summary><div>
+    <p class="zh">新增 GPU 同时带来通信、同步、负载不均、调度和网络拓扑开销；模型并行有 Pipeline Bubble，MoE 有 All-to-All 和专家负载倾斜。用扩展效率 X<sub>N</sub> / (N · X<sub>1</sub>) 衡量，而不是只比总吞吐。</p>
+    <p class="en">New GPUs bring communication, syncs, imbalance, scheduling and topology costs; model parallelism adds pipeline bubbles, MoE adds All-to-All and expert skew. Measure scaling efficiency X<sub>N</sub> / (N · X<sub>1</sub>), not just total throughput.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：流水线为什么提高吞吐却不一定降低首个请求的延迟？</span><span class="en">Interview: why does pipelining raise throughput but not always cut first-request latency?</span></summary><div>
+    <p class="zh">第一个请求仍要穿过全部工序；收益来自后续请求在不同工序上重叠，稳态间隔接近最慢工序而不是各工序之和。队列太深还会增加排队时间。</p>
+    <p class="en">The first request still passes every station. The gain comes from later requests overlapping on different stations, so the steady interval approaches the slowest stage instead of the sum. Queues that are too deep add waiting time.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">先拆工时再动手：只换一台机器，收益被它的占比封顶；把等待藏进最慢的工序里，再去追下一个最慢的。</p>
+  <p class="en">Break the time down before you touch anything: upgrading one machine is capped by its share; hide the waits behind the slowest station, then chase the next slowest.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="perf-loop,roofline,mfu,comm-overlap,dataloader,eager-overhead,optimization-method,nsight-systems"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li>Validity of the Single Processor Approach to Achieving Large Scale Computing Capabilities — G. M. Amdahl, AFIPS Spring Joint Computer Conference, 1967</li><li>Reevaluating Amdahl's Law — J. L. Gustafson, Communications of the ACM, 1988</li><li><a href="https://arxiv.org/abs/2006.15704">PyTorch Distributed: Experiences on Accelerating Data Parallel Training</a> — S. Li et al., 2020</li><li><a href="https://docs.nvidia.com/nsight-systems/">Nsight Systems Documentation</a> — NVIDIA</li><li><a href="https://docs.pytorch.org/docs/stable/">PyTorch Documentation</a> (DataLoader, CUDA streams, CUDA Graphs) — PyTorch</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const stns = document.getElementById('stns'), bar = document.getElementById('bar'), sum = document.getElementById('sum');
+  const names = [['仓库取料', 'Input'], ['叉车 H2D', 'H2D copy'], ['冲压 计算', 'Compute'], ['货车 通信', 'Comm'], ['派活 Runtime', 'Runtime']];
+  const cols = ['#9aa6b2', '#ffc400', '#1d5fd6', '#15803d', '#22313f'];
+  const txtC = ['#1b2026', '#1b2026', '#ffffff', '#ffffff', '#ffffff'];
+  const SX = k => 30 + k * 172;
+  // stations
+  const boxes = [], nameT = [], timeT = [], tags = [];
+  for (let k = 0; k < 5; k++) {
+    const x = SX(k);
+    const b = S('rect', { class: 'stn', x: x, y: 40, width: 150, height: 120, rx: 10, fill: cols[k], 'fill-opacity': .12, stroke: '#22313f', 'stroke-width': 2 }, stns);
+    boxes.push(b);
+    const g = S('g', {}, stns);
+    if (k === 0) { [[0, 0], [22, 0], [11, -18]].forEach(([dx, dy]) => S('rect', { x: x + 52 + dx, y: 74 + dy, width: 20, height: 18, rx: 2, fill: '#ffc400', stroke: '#1b2026' }, g)); }
+    if (k === 1) { S('rect', { x: x + 50, y: 66, width: 34, height: 22, rx: 3, fill: '#ffc400', stroke: '#1b2026' }, g); S('line', { x1: x + 88, y1: 56, x2: x + 88, y2: 90, stroke: '#1b2026', 'stroke-width': 3 }, g); S('line', { x1: x + 88, y1: 88, x2: x + 102, y2: 88, stroke: '#1b2026', 'stroke-width': 3 }, g); [x + 56, x + 80].forEach(cx => S('circle', { cx: cx, cy: 94, r: 5, fill: '#1b2026' }, g)); }
+    if (k === 2) { S('rect', { x: x + 50, y: 52, width: 50, height: 46, rx: 4, fill: '#1d5fd6' }, g); S('rect', { x: x + 62, y: 58, width: 26, height: 14, fill: '#ffffff' }, g); S('rect', { x: x + 56, y: 86, width: 38, height: 6, fill: '#ffffff' }, g); }
+    if (k === 3) { S('rect', { x: x + 44, y: 62, width: 42, height: 26, rx: 3, fill: '#15803d' }, g); S('rect', { x: x + 86, y: 70, width: 18, height: 18, rx: 3, fill: '#22313f' }, g); [x + 54, x + 94].forEach(cx => S('circle', { cx: cx, cy: 92, r: 6, fill: '#1b2026' }, g)); }
+    if (k === 4) { S('rect', { x: x + 56, y: 54, width: 36, height: 44, rx: 3, fill: '#ffffff', stroke: '#1b2026' }, g); [64, 74, 84].forEach(y => S('line', { x1: x + 62, y1: y, x2: x + 86, y2: y, stroke: '#1b2026', 'stroke-width': 2 }, g)); }
+    nameT.push(S('text', { x: x + 75, y: 122, 'text-anchor': 'middle', 'font-size': 14, 'font-weight': 700, fill: 'currentColor' }, stns));
+    timeT.push(S('text', { x: x + 75, y: 148, 'text-anchor': 'middle', 'font-size': 16, 'font-weight': 700, fill: 'currentColor' }, stns));
+    tags.push(S('text', { class: 'tag hide', x: x + 75, y: 30, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#d93a1f' }, stns));
+    if (k < 4) S('path', { d: `M${x + 152} 100 L${x + 170} 100`, stroke: '#22313f', 'stroke-width': 3, 'marker-end': '' }, stns);
+  }
+  // bar area
+  const X0 = 110, PX = 6.5;
+  const lblCP = S('text', { x: X0 - 8, y: 222, 'text-anchor': 'end', 'font-size': 12, 'font-weight': 700, fill: 'currentColor' }, bar);
+  const lblH = S('text', { x: X0 - 8, y: 288, 'text-anchor': 'end', 'font-size': 12, fill: 'currentColor' }, bar);
+  S('rect', { x: X0, y: 268, width: 650, height: 66, rx: 6, fill: 'none', stroke: '#9aa6b2', 'stroke-dasharray': '5 4' }, bar);
+  for (let t = 0; t <= 100; t += 20) {
+    S('line', { x1: X0 + t * PX, y1: 246, x2: X0 + t * PX, y2: 252, stroke: 'currentColor' }, bar);
+    S('text', { x: X0 + t * PX, y: 264, 'text-anchor': 'middle', 'font-size': 11, fill: 'currentColor', text: t + ' ms' }, bar);
+  }
+  const mkSeg = (k, y, h) => {
+    const r = S('rect', { class: 'seg', x: 0, y: 0, width: 1, height: h, fill: cols[k], stroke: '#ffffff', 'stroke-width': 0 }, bar);
+    const t = S('text', { class: 'segT', x: 0, y: 0, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: txtC[k] }, bar);
+    return { r, t, y, h };
+  };
+  const main = [0, 1, 2, 3, 4].map(k => mkSeg(k, 204, 40));
+  const hid = { 0: mkSeg(0, 274, 26), 3: mkSeg(3, 274, 26), 1: mkSeg(1, 304, 26) };
+  const place = (sg, x, w, label) => {
+    sg.r.style.transform = `translate(${x}px,${sg.y}px) scale(${Math.max(w, 0.001)},1)`;
+    sg.r.classList.toggle('hide', w < 0.5);
+    sg.t.style.transform = `translate(${x + w / 2}px,${sg.y + sg.h / 2 + 4}px)`;
+    sg.t.textContent = label;
+    sg.t.classList.toggle('hide', w < 22);
+  };
+  const totT = S('text', { x: 0, y: 229, 'font-size': 14, 'font-weight': 700, fill: 'currentColor' }, bar);
+  // per step: critical-path ms [input,h2d,compute,comm,runtime], station times, hidden {k: ms}, bottleneck index
+  const D = [
+    { m: [30, 8, 40, 15, 7], st: [30, 8, 40, 15, 7], h: {}, bn: 2 },
+    { m: [30, 8, 20, 15, 7], st: [30, 8, 20, 15, 7], h: {}, bn: 0 },
+    { m: [30, 8, 0, 15, 7], st: [30, 8, 0, 15, 7], h: {}, bn: 0 },
+    { m: [2, 8, 40, 15, 7], st: [30, 8, 40, 15, 7], h: { 0: 28 }, bn: 2 },
+    { m: [2, 8, 40, 4, 7], st: [30, 8, 40, 15, 7], h: { 0: 28, 3: 11 }, bn: 2 },
+    { m: [2, 8, 40, 4, 7], st: [30, 8, 40, 15, 7], h: { 0: 28, 3: 11 }, bn: 2 },
+    { m: [2, 1, 40, 4, 2], st: [30, 8, 40, 15, 2], h: { 0: 28, 3: 11, 1: 7 }, bn: 2 }
+  ];
+  const sums = [
+    { zh: '100 ms，1.00×：计算占 40%，最显眼', en: '100 ms, 1.00×: compute is 40%, the obvious target' },
+    { zh: 'p = 0.4, s = 2 → 1 / (0.6 + 0.2) = 1.25×', en: 'p = 0.4, s = 2 → 1 / (0.6 + 0.2) = 1.25×' },
+    { zh: 's → ∞ → 1 / 0.6 = 1.67×，这是天花板', en: 's → ∞ → 1 / 0.6 = 1.67×, the ceiling' },
+    { zh: '预取：取料藏进计算 → 72 ms，1.39×', en: 'Prefetch hides input behind compute → 72 ms, 1.39×' },
+    { zh: '通信与反向重叠 → 61 ms，1.64×（没买新机器）', en: 'Comm overlapped with backward → 61 ms, 1.64× (no new machine)' },
+    { zh: '计算占 40 / 61 ≈ 66%：现在 2× 冲压机值 1 / (0.34 + 0.33) ≈ 1.49×', en: 'Compute is 40 / 61 ≈ 66%: a 2× press is now worth 1 / (0.34 + 0.33) ≈ 1.49×' },
+    { zh: '稳态 ≈ max(工序) + 未隐藏 = 40 + 9 = 49 ms，2.04×', en: 'Steady ≈ max(stage) + unhidden = 40 + 9 = 49 ms, 2.04×' }
+  ];
+  const steps = [
+    { zh: '一个训练 Step 100 ms：取料 30、H2D 8、计算 40、通信 15、Runtime 7，全部串行相加。计算最大，厂长盯上了冲压机。', en: 'One training step is 100 ms: input 30, H2D 8, compute 40, comm 15, runtime 7, all added in series. Compute is the biggest, so the boss eyes the press.' },
+    { zh: '买一台快一倍的冲压机：计算 40 → 20 ms，总时长 100 → 80 ms，只快 1.25 倍。现在最大的一段变成了取料（30 ms）。', en: 'Buy a press twice as fast: compute 40 → 20 ms, total 100 → 80 ms, only 1.25×. Now the biggest slice is input (30 ms).' },
+    { zh: '就算冲压机快到 0 ms，也还剩 60 ms，最多 1.67 倍。这就是 Amdahl 的天花板 1 / (1 − p)。', en: 'Even a 0 ms press leaves 60 ms: at most 1.67×. That is Amdahl\'s ceiling, 1 / (1 − p).' },
+    { zh: '换思路，用回原来的冲压机：仓库在冲压时预取下一批（DataLoader workers + pin_memory），28 ms 取料藏进计算里，只剩 2 ms 露在关键路径上。', en: 'Different idea, original press: the warehouse prefetches the next batch during stamping (DataLoader workers + pin_memory). 28 ms of input hides behind compute; only 2 ms stays on the critical path.' },
+    { zh: '通信与反向重叠（梯度分桶，算完一桶就发一桶）：15 ms 通信里 11 ms 被藏住，只露 4 ms。一台机器没买，100 → 61 ms。', en: 'Overlap comm with backward (gradient buckets go out as soon as they\'re ready): 11 of the 15 ms are hidden, 4 ms exposed. No new machines, 100 → 61 ms.' },
+    { zh: '瓶颈搬家了：计算现在占约 66%。同样一台 2× 冲压机，现在能带来约 1.49 倍，而一开始只有 1.25 倍。优化顺序很重要。', en: 'The bottleneck moved: compute is now about 66%. The same 2× press would now give ≈1.49×, versus 1.25× at the start. Order matters.' },
+    { zh: '再把 H2D 放到独立 stream、用 CUDA Graph 削减 Launch：稳态间隔 ≈ 最慢工序（计算 40）+ 未隐藏部分 ≈ 49 ms。最慢的工序决定整条线的节拍。', en: 'Move H2D to its own stream and cut launches with CUDA Graph: the steady interval ≈ slowest stage (compute 40) + unhidden ≈ 49 ms. The slowest station sets the whole line\'s pace.' }
+  ];
+  const render = i => {
+    const zh = FA.lang() === 'zh', d = D[i];
+    lblCP.textContent = zh ? '关键路径' : 'Critical path';
+    lblH.textContent = zh ? '被隐藏' : 'Hidden';
+    let x = X0;
+    d.m.forEach((ms, k) => { place(main[k], x, ms * PX, ms ? String(ms) : ''); x += ms * PX; });
+    const tot = d.m.reduce((a, b) => a + b, 0);
+    totT.setAttribute('x', x + 8);
+    totT.textContent = tot + ' ms · ' + (100 / tot).toFixed(2) + '×';
+    // hidden lane: starts at the compute segment start
+    const cStart = X0 + (d.m[0] + d.m[1]) * PX;
+    const h0 = d.h[0] || 0, h3 = d.h[3] || 0, h1 = d.h[1] || 0;
+    place(hid[0], cStart, h0 * PX, h0 ? String(h0) : '');
+    place(hid[3], cStart + h0 * PX, h3 * PX, h3 ? String(h3) : '');
+    place(hid[1], cStart, h1 * PX, h1 ? String(h1) : '');
+    for (let k = 0; k < 5; k++) {
+      nameT[k].textContent = zh ? names[k][0] : names[k][1];
+      timeT[k].textContent = d.st[k] + ' ms';
+      const bn = k === d.bn;
+      boxes[k].setAttribute('stroke', bn ? '#d93a1f' : '#22313f');
+      boxes[k].setAttribute('stroke-width', bn ? 5 : 2);
+      tags[k].textContent = zh ? '最大占比' : 'biggest share';
+      tags[k].classList.toggle('hide', !bn);
+    }
+    sum.textContent = FA.L(sums[i]);
+  };
+  FA.player('#a1', { steps, render, interval: 3200 });
+}
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const ax = document.getElementById('ax'), curve = document.getElementById('curve');
+  const asym = document.getElementById('asym'), asymT = document.getElementById('asymT');
+  const mk = document.getElementById('mk'), mkT = document.getElementById('mkT');
+  const pIn = document.getElementById('pIn'), sIn = document.getElementById('sIn');
+  const pOut = document.getElementById('pOut'), sOut = document.getElementById('sOut');
+  const L = 80, R = 840, T = 30, B = 290;
+  const xs = s => L + (R - L) * Math.log10(s) / 2;
+  const amd = (p, s) => 1 / ((1 - p) + p / s);
+  const draw = () => {
+    const zh = FA.lang() === 'zh';
+    const p = +pIn.value / 100, s = Math.pow(10, +sIn.value / 100);
+    const top = Math.max(2, Math.min(1 / (1 - p), 100) * 1.12);
+    const ys = v => B - (B - T) * (v - 1) / (top - 1);
+    ax.innerHTML = '';
+    S('rect', { x: L, y: T, width: R - L, height: B - T, fill: 'none', stroke: 'currentColor', 'stroke-opacity': .5 }, ax);
+    [1, 2, 5, 10, 20, 50, 100].forEach(v => {
+      S('line', { x1: xs(v), y1: T, x2: xs(v), y2: B, stroke: '#9aa6b2', 'stroke-opacity': .3 }, ax);
+      S('text', { x: xs(v), y: B + 18, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: v + '×' }, ax);
+    });
+    for (let j = 0; j <= 4; j++) {
+      const v = 1 + (top - 1) * j / 4;
+      S('line', { x1: L, y1: ys(v), x2: R, y2: ys(v), stroke: '#9aa6b2', 'stroke-opacity': .3 }, ax);
+      S('text', { x: L - 8, y: ys(v) + 4, 'text-anchor': 'end', 'font-size': 12, fill: 'currentColor', text: v.toFixed(v < 10 ? 2 : 1) + '×' }, ax);
+    }
+    S('text', { x: (L + R) / 2, y: B + 40, 'text-anchor': 'middle', 'font-size': 13, fill: 'currentColor', text: zh ? '这一段被加速的倍数 s（对数）' : 'Speedup s of the optimized part (log)' }, ax);
+    S('text', { x: 18, y: (T + B) / 2, 'text-anchor': 'middle', 'font-size': 13, fill: 'currentColor', transform: `rotate(-90 18 ${(T + B) / 2})`, text: zh ? '端到端加速' : 'End-to-end speedup' }, ax);
+    let d = '';
+    for (let k = 0; k <= 120; k++) { const sv = Math.pow(10, k / 60); d += (k ? 'L' : 'M') + xs(sv).toFixed(1) + ' ' + ys(amd(p, sv)).toFixed(1); }
+    curve.setAttribute('d', d);
+    const lim = 1 / (1 - p), ya = ys(lim);
+    const showA = lim <= top;
+    asym.setAttribute('x1', L); asym.setAttribute('x2', R); asym.setAttribute('y1', ya); asym.setAttribute('y2', ya);
+    asym.style.opacity = showA ? 1 : 0;
+    asymT.setAttribute('x', L + 10); asymT.setAttribute('y', ya - 8);
+    asymT.textContent = (zh ? '天花板 1/(1−p) = ' : 'Ceiling 1/(1−p) = ') + lim.toFixed(2) + '×';
+    asymT.style.opacity = showA ? 1 : 0;
+    const v = amd(p, s), mx = xs(s), my = ys(v);
+    mk.setAttribute('cx', mx); mk.setAttribute('cy', my);
+    const right = mx > 640;
+    mkT.setAttribute('text-anchor', right ? 'end' : 'start');
+    mkT.setAttribute('x', right ? mx - 12 : mx + 12); mkT.setAttribute('y', my + 22);
+    mkT.textContent = 'S = ' + v.toFixed(2) + '×';
+    pOut.textContent = Math.round(p * 100) + '%';
+    sOut.textContent = s.toFixed(s < 10 ? 1 : 0) + '×';
+  };
+  pIn.addEventListener('input', draw); sIn.addEventListener('input', draw);
+  document.addEventListener('fa-lang', draw);
+  draw();
+}
+</script>
+</body>
+</html>

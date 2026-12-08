@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>推理系统架构：Prefill 与 Decode · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .mv{transform-origin:0 0;transition:transform .9s cubic-bezier(.4,.1,.2,1),opacity .5s}
+#a1 .lane,#a1 .note,#a1 .out{transition:fill .4s,opacity .4s}
+#a1 .bar{transition:height .6s,y .6s}
+#a1 .seg{transition:width .7s,opacity .4s}
+#a1 .hide{opacity:0}
+</style>
+</head>
+<body data-topic="inference-arch">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">接单交付中心收到一张订单：“请回答：GPU 是怎么工作的？”。接单员不会一个字一个字地读，而是把<b>整张订单</b>摊在冲压机上，所有工人<b>同时</b>处理每个字，顺手把每个字的要点记进<b>订单笔记本</b>（KV Cache）。这一步叫 <b>Prefill</b>：活多、能并行，冲压机（Tensor Core）满负荷，瓶颈是<b>算力</b>。</p>
+    <p class="zh">读完订单，第一件成品立刻出货，客户等到它的时间就是 <b>TTFT</b>。之后进入 <b>Decode</b>：成品只能<b>一件一件</b>出，因为第 n 件要看第 n−1 件长什么样。尴尬的是，每出一件，叉车都得把<b>整套模具</b>（全部模型权重，7B 模型约 14 GB）从远处大仓库（HBM）拉过来一遍，而冲压机只冲了一下就闲着。瓶颈从算力变成了<b>传送带速度</b>（显存带宽）。两件成品之间的间隔就是 <b>TPOT</b>。</p>
+    <p class="zh">厂长的对策：既然叉车每趟都要拉整套模具，那就让<b>多张订单搭同一趟车</b>（批处理），一趟模具同时出 32 件货。这就是推理系统里调度器、Batching、KV 管理存在的根本原因。</p>
+    <p class="en">The fulfillment center gets an order: "Explain how a GPU works." The clerk doesn't read it word by word. The <b>whole order</b> goes onto the press, every worker handles one word <b>at the same time</b>, and the key points of each word go into the <b>order notebook</b> (the KV cache). That is <b>prefill</b>: lots of parallel work, the press (Tensor Cores) runs flat out, and the limit is <b>compute</b>.</p>
+    <p class="en">Once the order is read, the first product ships. How long the customer waited for it is the <b>TTFT</b>. Then comes <b>decode</b>: products come out <b>one at a time</b>, because product n depends on product n−1. The painful part: for every single product the forklift must haul the <b>entire set of molds</b> (all model weights, about 14 GB for a 7B model) from the far warehouse (HBM), and the press works for a moment and then waits. The limit is now <b>conveyor speed</b> (memory bandwidth). The gap between two products is the <b>TPOT</b>.</p>
+    <p class="en">The manager's fix: if the forklift hauls all the molds every trip anyway, let <b>many orders share each trip</b> (batching), so one trip makes 32 products. That is the root reason inference servers have schedulers, batching and KV managers.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">推理系统</span><span class="en">Inference system</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">接单交付中心</span><span class="en">Order fulfillment center</span></td><td><span class="zh">LLM 在线推理服务</span><span class="en">Online LLM serving</span></td><td><span class="zh">有状态的 Token 工厂，订单长短、到达时间都不同</span><span class="en">A stateful token factory; orders differ in length and arrival time</span></td></tr>
+      <tr><td><span class="zh">一次读懂整张订单</span><span class="en">Read the whole order at once</span></td><td>Prefill</td><td><span class="zh">所有 prompt token 并行，偏计算受限，决定 TTFT</span><span class="en">All prompt tokens in parallel; mostly compute-bound; sets TTFT</span></td></tr>
+      <tr><td><span class="zh">一件一件出货</span><span class="en">Ship one product at a time</span></td><td>Decode</td><td><span class="zh">每步 1 个 token，偏带宽受限，决定 TPOT</span><span class="en">One token per step; mostly bandwidth-bound; sets TPOT</span></td></tr>
+      <tr><td><span class="zh">订单笔记本</span><span class="en">Order notebook</span></td><td>KV Cache</td><td><span class="zh">存历史 K/V，随在途 token 数线性增长</span><span class="en">Stores past K/V; grows linearly with in-flight tokens</span></td></tr>
+      <tr><td><span class="zh">叉车每趟拉整套模具</span><span class="en">Forklift hauls all molds each trip</span></td><td><span class="zh">每个 decode step 读一遍全部权重</span><span class="en">Every decode step reads all weights</span></td><td><span class="zh">batch=1 时算术强度约 1 FLOP/Byte</span><span class="en">At batch 1, about 1 FLOP per byte</span></td></tr>
+      <tr><td><span class="zh">多张订单搭同一趟车</span><span class="en">Many orders share one trip</span></td><td>Batching</td><td><span class="zh">摊薄权重读取，提高 Tokens/s</span><span class="en">Spreads the weight read; raises tokens/s</span></td></tr>
+      <tr><td><span class="zh">厂长排班</span><span class="en">Manager's shift plan</span></td><td>Scheduler</td><td><span class="zh">管“时间”：本轮谁跑、Prefill 多少 token</span><span class="en">Owns time: who runs this step, how many prefill tokens</span></td></tr>
+      <tr><td><span class="zh">仓库管理员</span><span class="en">Warehouse keeper</span></td><td>KV Manager</td><td><span class="zh">管“空间”：KV Block 分配、回收、驱逐</span><span class="en">Owns space: allocate, free, evict KV blocks</span></td></tr>
+      <tr><td><span class="zh">前台 / 门卫</span><span class="en">Front desk / gate</span></td><td>Gateway · Tokenizer · Admission</td><td><span class="zh">鉴权、切词、按 token 和显存准入</span><span class="en">Auth, tokenizing, admission by tokens and memory</span></td></tr>
+      <tr><td><span class="zh">客户等首件 / 两件间隔</span><span class="en">Wait for first item / gap between items</span></td><td>TTFT / TPOT (ITL)</td><td><span class="zh">两个最重要的用户体感指标</span><span class="en">The two latency numbers users feel</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：一张订单的一生</span><span class="en">Animation: the life of one order</span></h2>
+  <p class="zh">6 个 token 的 prompt，生成 4 个 token。看右侧两根表：算力（FLOPs）和显存带宽（HBM）谁先满；底部是时间线。</p>
+  <p class="en">A 6-token prompt that generates 4 tokens. Watch the two gauges on the right, compute (FLOPs) and memory bandwidth (HBM), and the timeline at the bottom.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 450" role="img" aria-label="Prefill and decode animation">
+      <g id="ia-static"></g>
+      <g id="ia-dyn"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh">LLM 推理不是调用一次 <code>model.generate()</code>：在线服务要同时处理长短不同、到达时间不同的请求，还要在有限显存里放下权重和每个会话的 KV Cache，并且<b>每个 decode 迭代</b>重新决定哪些请求一起跑。可以把推理系统看成一个<b>操作系统</b>——请求是进程，每个 decode step 是时间片，KV Cache 是进程常驻内存，Scheduler 决定本轮运行谁，Prefix Cache 是可共享的只读页。</p>
+  <p class="en">LLM inference is not one call to <code>model.generate()</code>. An online service handles requests of different lengths arriving at different times, fits weights plus every session's KV cache into limited memory, and re-decides <b>every decode iteration</b> which requests run together. It behaves like an <b>operating system</b>: requests are processes, each decode step is a time slice, the KV cache is resident memory, the scheduler picks who runs, and the prefix cache is shared read-only pages.</p>
+
+  <h3><span class="zh">一次请求的完整路径</span><span class="en">The full path of one request</span></h3>
+  <pre><code>Client ─HTTP/gRPC─▶ Gateway / API Server   (auth, quota, rate limit)
+       ▶ Tokenizer / Input Processor        (text → token IDs, chat template)
+       ▶ Admission Controller + Queue       (budget: seqs, tokens, KV, deadline)
+       ▶ Scheduler / Batcher                (pick prefill / decode work this step)
+       ▶ KV Cache Manager                   (allocate / free / evict blocks)
+       ▶ Model Executor                     (weights, attention, MLP, collectives)
+       ▶ Sampler → Detokenizer → Stream     (token IDs → text deltas, stop rules)
+side path: metrics / trace / logs / billing / health</code></pre>
+  <p class="zh">一句话分工：<b>API Server 管协议，Scheduler 管时间，KV Manager 管空间，Model Executor 管计算</b>。把它们塞进一个同步 Python 循环，网络、日志、内存分配和 GPU 执行就会互相阻塞。</p>
+  <p class="en">One-line split of duties: <b>the API server owns protocol, the scheduler owns time, the KV manager owns space, the model executor owns compute</b>. Cram them into one synchronous Python loop and network, logging, allocation and GPU work all block each other.</p>
+
+  <h3><span class="zh">Prefill 与 Decode：同一个模型，两种负载</span><span class="en">Prefill vs decode: one model, two workloads</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th></th><th>Prefill</th><th>Decode</th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">每步处理</span><span class="en">Work per step</span></td><td><span class="zh">整段 prompt（数百到数千 token）</span><span class="en">The whole prompt (hundreds to thousands of tokens)</span></td><td><span class="zh">每个活动序列 1 个新 token</span><span class="en">1 new token per active sequence</span></td></tr>
+      <tr><td><span class="zh">矩阵形状</span><span class="en">Matrix shape</span></td><td><span class="zh">大 GEMM，Query 长度 = prompt 长度</span><span class="en">Big GEMMs; query length = prompt length</span></td><td><span class="zh">“瘦”矩阵（GEMV），Query 长度 = 1</span><span class="en">"Thin" matrices (GEMV); query length = 1</span></td></tr>
+      <tr><td><span class="zh">常见瓶颈</span><span class="en">Usual bottleneck</span></td><td><span class="zh">算力（Tensor Core）</span><span class="en">Compute (Tensor Cores)</span></td><td><span class="zh">权重与 KV 的 HBM 带宽、kernel launch、调度、TP All-Reduce</span><span class="en">HBM bandwidth for weights and KV, kernel launches, scheduling, TP all-reduce</span></td></tr>
+      <tr><td><span class="zh">关键指标</span><span class="en">Key metrics</span></td><td>TTFT, Prompt tokens/s</td><td>TPOT, ITL, Generation tokens/s</td></tr>
+      <tr><td><span class="zh">对 KV 的动作</span><span class="en">What it does to KV</span></td><td><span class="zh">批量写入整段 prompt 的 K/V</span><span class="en">Writes K/V for the whole prompt</span></td><td><span class="zh">读全部历史 KV，追加 1 行</span><span class="en">Reads all past KV, appends one row</span></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">注意：“Prefill 一定计算受限”<b>不是定律</b>。小 batch、短 prompt、低效 kernel、CPU Tokenize 或频繁 launch 都会改变瓶颈。</p>
+  <p class="en">Note that "prefill is always compute-bound" is <b>not a law</b>. Small batches, short prompts, weak kernels, CPU tokenizing or frequent launches can all shift the bottleneck.</p>
+
+  <h3><span class="zh">延迟模型</span><span class="en">Latency model</span></h3>
+  <div class="formula">TTFT = T_gateway + T_tokenize + T_queue + T_schedule + T_prefill + T_sample + T_stream</div>
+  <div class="formula">E2E ≈ TTFT + (N_out − 1) × TPOT,&nbsp;&nbsp; TPOT_i = (E2E_i − TTFT_i) / (N_out,i − 1)</div>
+  <div class="formula">Goodput = (# requests meeting correctness + TTFT SLO + TPOT SLO) / T</div>
+  <ul class="zh">
+    <li>只优化 T_prefill 不一定改善 TTFT：过载时 <b>T_queue</b> 往往远大于 GPU 执行时间。</li>
+    <li>平均 TPOT 会掩盖卡顿，聊天服务要同时报 <b>ITL 的 P50/P95/P99</b>。单用户看到的速度约 1/TPOT：TPOT = 50 ms 即约 20 tok/s。</li>
+    <li>Prompt token 和 Generation token 成本不同，不要只报一个总 Tokens/s；超时、取消后仍生成的 token 不能算进吞吐。</li>
+    <li>长 Prefill 与 Decode 混在一个队列会让正在流式输出的请求出现 ITL 尖峰：常用 Token Budget、<b>Chunked Prefill</b>、分优先级或 <b>PD 分离</b>来控制。</li>
+  </ul>
+  <ul class="en">
+    <li>Optimizing T_prefill alone may not fix TTFT: under load <b>T_queue</b> often dwarfs GPU time.</li>
+    <li>Mean TPOT hides stalls; chat services should report <b>ITL P50/P95/P99</b>. A user sees about 1/TPOT: TPOT = 50 ms means about 20 tok/s.</li>
+    <li>Prompt tokens and generated tokens cost differently, so don't report a single tokens/s; tokens generated after a timeout or cancel don't count.</li>
+    <li>Long prefills in the same queue as decodes cause ITL spikes for streaming users. Control it with token budgets, <b>chunked prefill</b>, priorities, or <b>P/D disaggregation</b>.</li>
+  </ul>
+
+  <h3><span class="zh">显存预算</span><span class="en">Memory budget</span></h3>
+  <div class="formula">M_total = M_weights + M_KV + M_activation + M_workspace + M_graph + M_comm + M_fragment + M_reserve</div>
+  <p class="zh">权重是固定的；<b>KV Cache 随在途 token 数增长，是在线并发的主要动态容量</b>。Workspace、CUDA Graph Pool、NCCL Buffer 和碎片解释了为什么“纸面可用显存”不能全部分给 KV。“模型能加载”只证明权重放得下，一并发就 OOM 是常见事故。</p>
+  <p class="en">Weights are fixed; <b>the KV cache grows with in-flight tokens and is the main dynamic capacity for concurrency</b>. Workspace, the CUDA graph pool, NCCL buffers and fragmentation explain why "free memory on paper" can't all go to KV. "The model loads" only proves the weights fit; OOM under concurrency is a classic incident.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：7B 模型在 A100 上的两种速度</span><span class="en">Example: a 7B model's two speeds on an A100</span></h2>
+  <p class="zh">假设 7B 模型、FP16 权重约 <b>14 GB</b>，A100 80GB：HBM 带宽约 <b>2.0 TB/s</b>，BF16 稠密算力约 <b>312 TFLOPS</b>（理论峰值）。前向每个 token 约需 2 × 参数量 = <b>14 GFLOP</b>。</p>
+  <p class="en">Assume a 7B model with FP16 weights of about <b>14 GB</b> on an A100 80GB: about <b>2.0 TB/s</b> HBM bandwidth and about <b>312 TFLOPS</b> dense BF16 (theoretical peak). A forward pass costs about 2 × params = <b>14 GFLOP</b> per token.</p>
+  <pre><code># Decode, batch = 1: every step must read all weights once
+t_step  &gt;= 14 GB / 2.0 TB/s          = 7 ms     -&gt; at most ~140 tok/s per stream
+FLOPs   =  14 GFLOP per step
+AI      =  14 GFLOP / 14 GB          = 1 FLOP/byte
+ridge   =  312 TFLOPS / 2.0 TB/s     = ~156 FLOP/byte   (A100)
+# -&gt; decode at batch 1 is ~150x below the ridge: badly memory-bound
+
+# Prefill, 1024-token prompt, batch = 1
+FLOPs   =  14 GFLOP x 1024           = ~14.3 TFLOP
+t_ideal =  14.3 TFLOP / 312 TFLOPS   = ~46 ms     (at 100% of peak)
+AI      ~= 1024 FLOP/byte            -&gt; compute-bound</code></pre>
+  <p class="zh">结论：decode 一步的下限由<b>搬运权重</b>决定（约 7 ms），和算力几乎无关；把 batch 提到 32，32 个请求共享这 14 GB 的读取，单步时间增加不多，吞吐却接近 32 倍（直到 KV 读取和算力成为新瓶颈）。这些都是理想下限，实测会更慢（kernel 效率、KV 读取、launch 开销）。</p>
+  <p class="en">Takeaway: the floor of one decode step is set by <b>moving the weights</b> (about 7 ms), almost regardless of compute. Raise the batch to 32 and 32 requests share that 14 GB read: the step barely gets slower while throughput goes up nearly 32× (until KV reads and compute become the new limit). These are ideal floors; real runs are slower (kernel efficiency, KV reads, launch overhead).</p>
+  <p class="zh">端到端：若 TTFT = 0.3 s、TPOT = 30 ms、输出 256 token，则 E2E ≈ 0.3 + 255 × 0.03 ≈ <b>7.95 s</b>。用户 0.3 秒就看到第一个字，所以流式输出的体感远好于 8 秒。</p>
+  <p class="en">End to end: with TTFT = 0.3 s, TPOT = 30 ms and 256 output tokens, E2E ≈ 0.3 + 255 × 0.03 ≈ <b>7.95 s</b>. The user sees the first word after 0.3 s, so streaming feels far better than 8 seconds.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>“Decode 只输入一个 token，所以计算很少、很快。”</b>Query 虽短，每层仍要读全部权重和历史 KV，长上下文、小 batch 时内存流量主导 TPOT。</li>
+    <li><b>“GPU 利用率接近 100%，系统一定健康。”</b>GPU 可能在算超时请求、Padding、重算或被取消的“幽灵请求”。看 SLO Goodput。</li>
+    <li><b>“Batch 越大吞吐一定越高。”</b>过大会增加 KV 压力、让 TPOT 超标；按满足 SLO 的 Goodput 选 batch。</li>
+    <li><b>“双卡应该比单卡快一倍。”</b>开 TP 每层多一次通信；开两个副本单请求延迟不会减半。模型单卡放得下时，先测双副本。</li>
+    <li><b>用字符数做显存准入。</b>准入必须按 token 数和 KV Block 计算。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>"Decode feeds one token, so it's cheap and fast."</b> The query is short, but every layer still reads all weights and past KV; with long context and small batches, memory traffic dominates TPOT.</li>
+    <li><b>"GPU util near 100% means a healthy service."</b> The GPU may be busy with timed-out requests, padding, recompute or cancelled "ghost requests". Look at SLO goodput.</li>
+    <li><b>"A bigger batch always means more throughput."</b> Too big raises KV pressure and breaks TPOT; choose the batch by goodput under the SLO.</li>
+    <li><b>"Two GPUs should be twice as fast."</b> TP adds a collective per layer; two replicas don't halve single-request latency. If the model fits on one GPU, test two replicas first.</li>
+    <li><b>Admitting requests by character count.</b> Admission must count tokens and KV blocks.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：Prefill 和 Decode 的主要差异是什么？</span><span class="en">Interview: what is the main difference between prefill and decode?</span></summary><div>
+    <p class="zh">Prefill 对整段 prompt 并行计算并建立 KV，矩阵大，常接近计算受限，决定 TTFT；Decode 每步只生成少量 token，却反复读取权重和历史 KV，算术强度低，对显存带宽、launch、调度和通信更敏感，决定 TPOT。两者混跑会互相干扰，这是 Chunked Prefill 与 PD 分离的出发点。</p>
+    <p class="en">Prefill computes the whole prompt in parallel and builds the KV; the matrices are big and it is often near compute-bound; it sets TTFT. Decode makes a few tokens per step yet re-reads weights and past KV, so its arithmetic intensity is low and it is sensitive to bandwidth, launches, scheduling and communication; it sets TPOT. Mixing them causes interference, which motivates chunked prefill and P/D disaggregation.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：TTFT 由哪些部分组成？TTFT 高但 GPU 不忙说明什么？</span><span class="en">Interview: what makes up TTFT? What does high TTFT with an idle GPU mean?</span></summary><div>
+    <p class="zh">接入、Tokenize、排队、调度、Prefill、首轮 Sampling 和网络返回，GPU Prefill 只是其中一项。TTFT 高而 GPU 不忙，优先查队列、Tokenizer、CPU 时间线和组批等待：瓶颈在 GPU 之外。</p>
+    <p class="en">Gateway, tokenizing, queueing, scheduling, prefill, the first sampling step and network return; GPU prefill is just one term. High TTFT with an idle GPU points at the queue, tokenizer, CPU timeline or batching wait: the bottleneck is outside the GPU.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：为什么高 GPU 利用率不等于高 Goodput？</span><span class="en">Interview: why doesn't high GPU utilization mean high goodput?</span></summary><div>
+    <p class="zh">GPU 可能在执行超时、已取消、Padding 或质量不合格的工作。Goodput 只统计同时满足正确性、TTFT 和 TPOT SLO 的请求，过载时吞吐可能很高但 P99 全部失败。</p>
+    <p class="en">The GPU may be running timed-out, cancelled, padded or low-quality work. Goodput counts only requests that meet correctness, TTFT and TPOT SLOs; under overload throughput can look high while P99 fails everywhere.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">Prefill 是一口气读完整张订单（拼算力，定 TTFT）；Decode 是叉车每出一件货就拉一趟全套模具（拼带宽，定 TPOT）——所以要让很多订单搭同一趟车。</p>
+  <p class="en">Prefill reads the whole order in one go (compute, sets TTFT); decode hauls every mold for each single product (bandwidth, sets TPOT) — so let many orders share each trip.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="continuous-batching,kv-cache,pd-disaggregation,roofline,metrics,flash-attention"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/2309.06180">Efficient Memory Management for Large Language Model Serving with PagedAttention</a> — Kwon et al., SOSP 2023</li><li><a href="https://www.usenix.org/conference/osdi22/presentation/yu">Orca: A Distributed Serving System for Transformer-Based Generative Models</a> — Yu et al., OSDI 2022</li><li><a href="https://arxiv.org/abs/2211.05102">Efficiently Scaling Transformer Inference</a> — Pope et al., 2022</li><li><a href="https://arxiv.org/abs/2401.09670">DistServe: Disaggregating Prefill and Decoding for Goodput-optimized LLM Serving</a> — Zhong et al., OSDI 2024</li><li><a href="https://docs.vllm.ai/">vLLM documentation</a> — vLLM project</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const st = document.getElementById('ia-static'), dy = document.getElementById('ia-dyn');
+  const L = [];
+  const tx = (x, y, zh, en, a, p) => { const e = S('text', Object.assign({ x, y, 'font-size': 13, fill: 'currentColor' }, a || {}), p || st); L.push([e, zh, en]); return e; };
+  const relabel = () => L.forEach(([e, z, n]) => { e.textContent = FA.lang() === 'en' ? n : z; });
+  const C = '#0e7490';
+  // order desk
+  S('rect', { x: 14, y: 22, width: 210, height: 150, rx: 10, fill: 'none', stroke: 'currentColor', 'stroke-dasharray': '6 5', opacity: .5 }, st);
+  tx(24, 42, '接单台（Prompt）', 'Order desk (prompt)', { 'font-weight': 700 });
+  const prompt = ['How', 'does', 'a', 'GPU', 'work', '?'];
+  const pt = prompt.map((w, k) => {
+    const g = S('g', { class: 'mv' }, dy);
+    S('rect', { x: 0, y: 0, width: 58, height: 26, rx: 4, fill: '#fff8d6', stroke: '#1b2026' }, g);
+    S('text', { x: 29, y: 18, 'text-anchor': 'middle', 'font-size': 13, fill: '#1b2026', text: w }, g);
+    return g;
+  });
+  const deskPos = k => [28 + (k % 3) * 64, 62 + Math.floor(k / 3) * 36];
+  // press / GPU workshop
+  S('rect', { x: 250, y: 22, width: 310, height: 190, rx: 12, fill: C, opacity: .07, stroke: C }, st);
+  tx(262, 42, 'GPU 车间：冲压机（Tensor Core）', 'GPU workshop: press (Tensor Cores)', { 'font-weight': 700 });
+  const lanes = [];
+  for (let k = 0; k < 6; k++) {
+    const x = 280 + k * 46;
+    S('rect', { x: x - 18, y: 150, width: 36, height: 44, rx: 4, fill: '#22313f', opacity: .85 }, st);
+    lanes.push(S('circle', { class: 'lane', cx: x, cy: 130, r: 13, fill: '#ffffff', stroke: C, 'stroke-width': 2 }, st));
+  }
+  const inPos = k => [260 + k * 46, 70];
+  // gauges
+  const gx = [585, 620];
+  const bars = gx.map((x, k) => {
+    S('rect', { x, y: 40, width: 24, height: 150, rx: 3, fill: 'none', stroke: 'currentColor', opacity: .5 }, st);
+    S('text', { x: x + 12, y: 208, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: 'currentColor', text: k ? 'HBM' : 'FLOPs' }, st);
+    return S('rect', { class: 'bar', x: x + 2, y: 188, width: 20, height: 0, fill: k ? '#d93a1f' : '#1d5fd6' }, st);
+  });
+  // output conveyor
+  S('rect', { x: 662, y: 130, width: 226, height: 16, rx: 8, fill: '#9aa6b2', opacity: .6 }, st);
+  for (let k = 0; k < 8; k++) S('circle', { cx: 674 + k * 29, cy: 138, r: 4, fill: '#22313f' }, st);
+  tx(664, 42, '出货传送带（输出 token）', 'Output conveyor (tokens)', { 'font-weight': 700 });
+  const outs = ['It', 'runs', 'many', 'threads'].map((w, k) => {
+    const g = S('g', { class: 'out' }, dy);
+    S('rect', { x: 664 + k * 56, y: 92, width: 52, height: 30, rx: 4, fill: C, opacity: .9 }, g);
+    S('text', { x: 690 + k * 56, y: 112, 'text-anchor': 'middle', 'font-size': 12, fill: '#fff', text: w }, g);
+    return g;
+  });
+  const batchTxt = S('text', { x: 664, y: 178, 'font-size': 13, 'font-weight': 700, fill: '#15803d' }, st);
+  // warehouse: weights + KV notebook
+  S('rect', { x: 14, y: 236, width: 560, height: 92, rx: 10, fill: '#22313f', opacity: .08 }, st);
+  tx(24, 256, '远处大仓库 HBM', 'Far warehouse (HBM)', { 'font-weight': 700 });
+  S('rect', { x: 24, y: 266, width: 230, height: 50, rx: 6, fill: '#7a3fd1', opacity: .25, stroke: '#7a3fd1' }, st);
+  tx(36, 296, '模具：权重 14 GB', 'Molds: 14 GB', { 'font-size': 13 });
+  tx(278, 280, '订单笔记本（KV Cache）', 'Order notebook (KV cache)', { 'font-size': 13 });
+  const notes = [];
+  for (let k = 0; k < 10; k++) notes.push(S('rect', { class: 'note', x: 278 + k * 28, y: 290, width: 24, height: 26, rx: 3, fill: '#ffc400', stroke: '#1b2026', 'stroke-width': .6 }, st));
+  // forklift with molds
+  const fork = S('g', { class: 'mv' }, dy);
+  S('rect', { x: 0, y: 0, width: 70, height: 30, rx: 4, fill: '#7a3fd1', opacity: .85 }, fork);
+  S('text', { x: 35, y: 20, 'text-anchor': 'middle', 'font-size': 12, fill: '#fff', text: 'W 14GB' }, fork);
+  S('rect', { x: 8, y: 30, width: 54, height: 10, rx: 3, fill: '#ffc400' }, fork);
+  S('circle', { cx: 16, cy: 44, r: 6, fill: '#22313f' }, fork); S('circle', { cx: 54, cy: 44, r: 6, fill: '#22313f' }, fork);
+  const haul = S('path', { d: 'M236 262 C 300 200, 360 150, 436 92', fill: 'none', stroke: '#7a3fd1', 'stroke-width': 2.5, 'stroke-dasharray': '7 5' }, dy);
+  const haulT = tx(318, 228, '每步都拉一遍', 'every step', { 'font-size': 12, 'font-weight': 700, fill: '#7a3fd1' }, dy);
+  // timeline
+  const T0 = 40, TY = 372;
+  S('line', { x1: T0, y1: TY + 34, x2: 880, y2: TY + 34, stroke: 'currentColor', opacity: .4 }, st);
+  tx(T0, TY - 12, '时间线', 'Timeline', { 'font-weight': 700 });
+  const seg = (x, w, fill) => S('rect', { class: 'seg', x, y: TY, width: w, height: 28, rx: 3, fill }, dy);
+  const sQ = seg(T0, 60, '#9aa6b2'), sP = seg(T0 + 60, 200, '#1d5fd6');
+  const sD = [0, 1, 2].map(k => seg(T0 + 262 + k * 72, 68, C));
+  const sB = seg(T0 + 478, 76, '#15803d');
+  const lQ = tx(T0 + 6, TY + 19, '排队', 'queue', { 'font-size': 12, fill: '#fff' }, dy);
+  const lP = tx(T0 + 70, TY + 19, 'Prefill（并行算 6 个 token）', 'Prefill (6 tokens in parallel)', { 'font-size': 12, fill: '#fff' }, dy);
+  const lD = sD.map((s, k) => S('text', { x: T0 + 296 + k * 72, y: TY + 19, 'text-anchor': 'middle', 'font-size': 12, fill: '#fff', text: 'decode' }, dy));
+  const lB = tx(T0 + 484, TY + 19, '×4 一趟', '×4 / trip', { 'font-size': 12, fill: '#fff' }, dy);
+  const brT = S('path', { d: `M${T0} ${TY + 44} v8 H${T0 + 260} v-8`, fill: 'none', stroke: '#d93a1f', 'stroke-width': 2 }, dy);
+  const lT = S('text', { x: T0 + 130, y: TY + 68, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#d93a1f', text: 'TTFT' }, dy);
+  const brP = S('path', { d: `M${T0 + 334} ${TY + 44} v8 H${T0 + 404} v-8`, fill: 'none', stroke: '#d93a1f', 'stroke-width': 2 }, dy);
+  const lPt = S('text', { x: T0 + 369, y: TY + 68, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#d93a1f', text: 'TPOT' }, dy);
+
+  const steps = [
+    { zh: '订单到达接单台：prompt 被切成 6 个 token，先在队列里等待调度（排队时间也算进 TTFT）。', en: 'An order arrives: the prompt is split into 6 tokens and waits in the queue (queue time counts toward TTFT).' },
+    { zh: 'Prefill：6 个 token 一起上冲压机，6 个工人同时开工。大矩阵乘法让算力表冲高，带宽表反而不满——计算受限。', en: 'Prefill: all 6 tokens go onto the press and 6 workers start at once. Big matrix multiplies push the compute gauge high while bandwidth is not full: compute-bound.' },
+    { zh: 'Prefill 顺手把每个 token 的 K/V 记进订单笔记本（6 页）。第一个 token “It” 出货，此刻就是 TTFT。', en: 'Prefill also writes each token\'s K/V into the notebook (6 pages). The first token "It" ships: that moment is the TTFT.' },
+    { zh: 'Decode 第 1 步：只为 1 个新 token 干活，但叉车得把整套模具（14 GB 权重）从 HBM 拉一遍。带宽表满，算力表几乎空——带宽受限。', en: 'Decode step 1: work for just 1 new token, yet the forklift hauls all molds (14 GB of weights) from HBM. Bandwidth is full, compute is nearly idle: memory-bound.' },
+    { zh: 'Decode 第 2 步：又是一整趟模具，再加上读整本笔记（历史 KV）。笔记本追加 1 页。两件成品的间隔就是 TPOT。', en: 'Decode step 2: another full trip of molds, plus reading the whole notebook (past KV). The notebook gains a page. The gap between two products is the TPOT.' },
+    { zh: 'Decode 第 3 步：节奏相同，一步一个 token。上下文越长，每步要读的笔记越多，TPOT 慢慢变大。', en: 'Decode step 3: same rhythm, one token per step. The longer the context, the more notebook to read each step, so TPOT creeps up.' },
+    { zh: '批处理：4 张订单搭同一趟叉车，一次读权重出 4 件货。单步时间几乎不变，吞吐约 ×4。这就是 Continuous Batching 的动机。', en: 'Batching: 4 orders share one forklift trip, so one weight read makes 4 products. The step time barely changes and throughput is about ×4. This is the motive for continuous batching.' },
+    { zh: '总结：TTFT = 排队 + Prefill（+ 首次采样与网络）；TPOT = 每个 decode step 的时间。Prefill 拼算力，Decode 拼带宽。', en: 'Summary: TTFT = queue + prefill (+ first sample and network); TPOT = the time of one decode step. Prefill is about compute, decode is about bandwidth.' }
+  ];
+  const place = (g, [x, y], s) => { g.style.transform = `translate(${x}px,${y}px) scale(${s || 1})`; };
+  const gauge = (b, v) => { const h = 146 * v; b.setAttribute('height', h); b.setAttribute('y', 188 - h); };
+  const render = i => {
+    relabel();
+    pt.forEach((g, k) => { place(g, i === 0 ? deskPos(k) : inPos(k), i === 0 ? 1 : .7); g.classList.toggle('hide', i >= 2); });
+    lanes.forEach((c, k) => c.setAttribute('fill', i === 1 ? '#ffc400' : (i >= 3 && i <= 5 && k === 0) || (i === 6 && k < 4) ? '#ffc400' : '#ffffff'));
+    gauge(bars[0], [0, .92, .1, .05, .05, .05, .22, 0][i]); gauge(bars[1], [0, .3, .05, 1, 1, 1, 1, 0][i]);
+    const nOut = [0, 0, 1, 2, 3, 4, 4, 4][i];
+    outs.forEach((o, k) => o.classList.toggle('hide', k >= nOut));
+    const nNote = [0, 0, 6, 7, 8, 9, 9, 9][i];
+    notes.forEach((n, k) => { n.classList.toggle('hide', k >= nNote); n.setAttribute('fill', k === nNote - 1 && i >= 3 && i <= 5 ? '#d93a1f' : '#ffc400'); });
+    place(fork, (i >= 3 && i <= 6) ? [440, 52] : [176, 266], (i >= 3 && i <= 6) ? 1 : .75);
+    [haul, haulT].forEach(e => e.classList.toggle('hide', i < 3 || i > 6));
+    batchTxt.textContent = i === 6 ? (FA.lang() === 'en' ? '4 orders × 1 trip = 4 tokens' : '4 张订单 × 1 趟 = 4 件货') : '';
+    sQ.classList.toggle('hide', false); lQ.classList.toggle('hide', false);
+    sP.classList.toggle('hide', i < 1); lP.classList.toggle('hide', i < 1);
+    sD.forEach((s, k) => { s.classList.toggle('hide', i < 3 + k); lD[k].classList.toggle('hide', i < 3 + k); });
+    sB.classList.toggle('hide', i < 6); lB.classList.toggle('hide', i < 6);
+    [brT, lT].forEach(e => e.classList.toggle('hide', i < 2));
+    [brP, lPt].forEach(e => e.classList.toggle('hide', i < 4));
+  };
+  FA.player('#a1', { steps, render, interval: 3200 });
+}
+</script>
+</body>
+</html>

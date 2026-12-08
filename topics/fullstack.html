@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AI 系统全栈架构 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .env{transform-origin:0 0;transition:transform .9s cubic-bezier(.4,.1,.2,1)}
+#a1 .floor{transition:fill .5s,fill-opacity .5s,stroke .5s}
+#a1 .col{transition:fill-opacity .5s,stroke .5s}
+#a1 .tick,#a1 .clink,#a1 .chip{transition:opacity .5s,fill .5s}
+#a1 .hide{opacity:0}
+</style>
+</head>
+<body data-topic="fullstack">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">集团花大价钱买了一台进口冲压机（GPU），每 4 ms 就能冲完一批零件。可三个月后，日产量几乎没涨。厂长拿着秒表从<b>接单前台</b>一路走到<b>车间机床</b>，才发现：前台排队、计划科凑批、车间主任逐张签字、工艺科改工艺、工装库挑模具、派工员下单……每一层都要花时间，而上游每 <b>10 ms</b> 才送来一批料。机器再快，也只能干等。</p>
+    <p class="zh">他把整座集团画成一张<b>楼层图</b>：上面是总部和事业部（应用、模型），中间是车间主任、工艺工程师和工装库（框架、编译器、算子库），下面是派工台、厂房物业（Runtime、驱动、操作系统），最底层才是机床和道路（GPU、HBM、PCIe、NVLink、网卡）。旁边还有两条“竖线”：<b>集团资产科</b>决定机器摆在哪栋楼（控制平面），<b>监控室</b>给每张工单贴同一个追踪号（可观测平面）。</p>
+    <p class="zh">从此，任何“慢”都先问：卡在哪一层？证据是什么？优化某一层，会不会被上下游吞掉？</p>
+    <p class="en">Group HQ buys an expensive imported press (the GPU) that finishes a batch every 4 ms. Three months later, daily output has barely moved. The plant manager walks with a stopwatch from the <b>order desk</b> down to the <b>machine floor</b> and finds that every floor costs time: queuing at the desk, the planning office building batches, the foreman signing each sheet, process engineers re-planning, the tool room picking dies, the dispatcher sending orders. Material arrives only every <b>10 ms</b>. A faster machine just waits longer.</p>
+    <p class="en">So he draws the whole group as a <b>floor plan</b>. Top floors: HQ and product divisions (apps, models). Middle floors: foreman, process engineers, tool library (framework, compiler, kernel libraries). Lower floors: dispatch desk and facilities (runtime, driver, OS). Ground floor: machines and roads (GPU, HBM, PCIe, NVLink, NICs). Two vertical lines run beside it: the <b>asset office</b> decides which building each machine sits in (control plane), and the <b>monitoring room</b> stamps one tracking number on every order (observability plane).</p>
+    <p class="en">From then on every “it's slow” starts with: which floor, what evidence, and will the gain be eaten by the floors above or below?</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">AI 系统层</span><span class="en">AI system layer</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">接单前台</span><span class="en">Order desk</span></td><td>API Gateway · <span class="zh">队列</span><span class="en">queue</span> · SLA</td><td><span class="zh">准入与回压，否则排队爆炸、P99 抖动</span><span class="en">Admission and back-pressure, or queues explode and P99 jitters</span></td></tr>
+      <tr><td><span class="zh">生产计划科</span><span class="en">Planning office</span></td><td>Scheduler · Continuous Batching · TP/PP/DP/EP</td><td><span class="zh">凑批、切分、重叠；气泡与负载不均在这里产生</span><span class="en">Batching, splitting, overlap; bubbles and imbalance start here</span></td></tr>
+      <tr><td><span class="zh">车间主任</span><span class="en">Shop foreman</span></td><td>PyTorch / JAX</td><td><span class="zh">逐个算子签字（eager），隐式同步</span><span class="en">Signs each op one by one (eager); hidden syncs</span></td></tr>
+      <tr><td><span class="zh">工艺工程师</span><span class="en">Process engineer</span></td><td>torch.compile · Triton · XLA</td><td><span class="zh">把多道小工序合并成一道（融合）</span><span class="en">Merges small steps into one (fusion)</span></td></tr>
+      <tr><td><span class="zh">标准工装库</span><span class="en">Tooling library</span></td><td>cuBLAS · cuDNN · NCCL · FlashAttention</td><td><span class="zh">按形状/精度挑最合适的模具</span><span class="en">Picks the best die for shape and dtype</span></td></tr>
+      <tr><td><span class="zh">派工台</span><span class="en">Dispatch desk</span></td><td>CUDA Runtime · Driver · stream · event</td><td><span class="zh">下单即走（异步）；launch gap</span><span class="en">Drop the order and leave (async); launch gaps</span></td></tr>
+      <tr><td><span class="zh">厂房物业</span><span class="en">Facilities</span></td><td>Linux · cgroup · NUMA · <span class="zh">容器</span><span class="en">container</span></td><td><span class="zh">水电、隔间：CPU 限额、跨 NUMA 搬运</span><span class="en">Power and cubicles: CPU quotas, cross-NUMA traffic</span></td></tr>
+      <tr><td><span class="zh">集团资产科</span><span class="en">Asset office</span></td><td>Kubernetes · device plugin · GPU Operator</td><td><span class="zh">控制平面：分配厂房，但不保证“相邻”</span><span class="en">Control plane: assigns buildings, doesn't promise they're adjacent</span></td></tr>
+      <tr><td><span class="zh">机床与道路</span><span class="en">Machines &amp; roads</span></td><td>CPU · PCIe · GPU · HBM · NVLink · NIC</td><td><span class="zh">真正计算和搬运字节的地方</span><span class="en">Where bytes are actually computed and moved</span></td></tr>
+      <tr><td><span class="zh">监控室 + 统一追踪号</span><span class="en">Monitoring room + one tracking number</span></td><td>metrics · trace · profile · <span class="zh">日志</span><span class="en">logs</span></td><td><span class="zh">可观测平面：把各层时间对齐到一条线</span><span class="en">Observability plane: aligns every floor on one timeline</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：一张工单穿过整栋楼</span><span class="en">Animation: one order through the whole building</span></h2>
+  <p class="zh">一次推理请求（内含一个 <code>torch.matmul</code>）从顶层走到机床。右侧两列：控制平面、可观测平面。每一步都写出这一层“可能出什么事”。</p>
+  <p class="en">One inference request (containing a <code>torch.matmul</code>) walks from the top floor down to the machines. Right: control plane and observability plane. Each step says what can go wrong on that floor.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 500" role="img" aria-label="AI system full-stack animation">
+      <g id="floors"></g>
+      <g id="cols"></g>
+      <g id="env" class="env">
+        <rect x="0" y="0" width="128" height="30" rx="4" fill="#fff8d6" stroke="#1b2026"/>
+        <path d="M0 0L64 14L128 0" fill="none" stroke="#1b2026" stroke-opacity=".35"/>
+        <text id="envT" x="64" y="22" text-anchor="middle" font-size="12" font-weight="700" fill="#1b2026"></text>
+      </g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh">AI 系统不是“模型 + GPU”，而是一条从入口流量、数据、调度、框架、编译器、算子库、CUDA Runtime、驱动、操作系统，一直延伸到 CPU、内存、PCIe、GPU、网络与存储的执行链。<b>任何一层都可能让最贵的加速器等待。</b>性能工程的第一原则：优化对象是请求或训练 step 的<b>关键路径</b>，以及稳态下<b>最慢的流水线阶段</b>，而不是一段孤立代码。</p>
+  <p class="en">An AI system is not “model + GPU”. It is a chain from ingress traffic, data, scheduling, framework, compiler, kernel libraries, CUDA runtime, driver and OS down to CPU, memory, PCIe, GPU, network and storage. <b>Any layer can make the most expensive accelerator wait.</b> First principle: optimize the <b>critical path</b> of a request or training step and the <b>slowest pipeline stage</b> in steady state, not an isolated piece of code.</p>
+
+  <h3><span class="zh">分层与职责</span><span class="en">Layers and duties</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">层</span><span class="en">Layer</span></th><th><span class="zh">典型组件</span><span class="en">Typical parts</span></th><th><span class="zh">性能职责</span><span class="en">Performance duty</span></th><th><span class="zh">常见问题</span><span class="en">Typical problems</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">产品与入口</span><span class="en">Product &amp; ingress</span></td><td>API Gateway, queue, rate limit</td><td><span class="zh">接收、排队、优先级、回压</span><span class="en">Accept, queue, prioritize, back-pressure</span></td><td><span class="zh">排队爆炸、重试风暴、P99 抖动</span><span class="en">Queue blow-up, retry storms, P99 jitter</span></td></tr>
+      <tr><td><span class="zh">应用与模型</span><span class="en">App &amp; model</span></td><td>training loop, LLM server</td><td><span class="zh">定义工作负载与正确性</span><span class="en">Define workload and correctness</span></td><td><span class="zh">序列过长、batch 不合适、动态形状</span><span class="en">Long sequences, bad batch, dynamic shapes</span></td></tr>
+      <tr><td><span class="zh">调度与并行</span><span class="en">Scheduling &amp; parallelism</span></td><td>Continuous Batching, TP/PP/DP/EP</td><td><span class="zh">合批、放置、切分、重叠</span><span class="en">Batch, place, split, overlap</span></td><td><span class="zh">气泡、负载不均、队头阻塞</span><span class="en">Bubbles, imbalance, head-of-line blocking</span></td></tr>
+      <tr><td><span class="zh">框架</span><span class="en">Framework</span></td><td>PyTorch, JAX</td><td><span class="zh">张量语义、自动微分、分布式接口</span><span class="en">Tensor semantics, autograd, distributed APIs</span></td><td><span class="zh">eager 开销、隐式同步、对象分配</span><span class="en">Eager overhead, implicit sync, allocations</span></td></tr>
+      <tr><td><span class="zh">编译器与 DSL</span><span class="en">Compiler &amp; DSL</span></td><td>torch.compile, XLA, Triton</td><td><span class="zh">图捕获、融合、代码生成</span><span class="en">Graph capture, fusion, codegen</span></td><td><span class="zh">graph break、重编译、错误特化</span><span class="en">Graph breaks, recompiles, bad specialization</span></td></tr>
+      <tr><td><span class="zh">加速库</span><span class="en">Libraries</span></td><td>cuBLAS, cuDNN, NCCL, FlashAttention</td><td><span class="zh">高性能算子与集合通信</span><span class="en">Fast kernels and collectives</span></td><td><span class="zh">算法选择不佳、形状不友好</span><span class="en">Poor algorithm choice, unfriendly shapes</span></td></tr>
+      <tr><td>Runtime <span class="zh">与驱动</span><span class="en">&amp; driver</span></td><td>CUDA Runtime/Driver, streams, events</td><td><span class="zh">内存、任务提交、同步</span><span class="en">Memory, submission, sync</span></td><td><span class="zh">launch gap、同步、上下文抖动</span><span class="en">Launch gaps, syncs, context churn</span></td></tr>
+      <tr><td><span class="zh">OS 与容器</span><span class="en">OS &amp; container</span></td><td>Linux, cgroup, NUMA, containerd</td><td><span class="zh">CPU/内存/I/O 隔离与设备暴露</span><span class="en">CPU/memory/I/O isolation, device exposure</span></td><td><span class="zh">CPU 限流、page fault、拓扑错配</span><span class="en">CPU throttling, page faults, topology mismatch</span></td></tr>
+      <tr><td><span class="zh">集群控制</span><span class="en">Cluster control</span></td><td>Kubernetes, device plugin, GPU Operator</td><td><span class="zh">资源发现、调度、生命周期</span><span class="en">Discovery, scheduling, lifecycle</span></td><td><span class="zh">驱动漂移、标签缺失、错误放置</span><span class="en">Driver drift, missing labels, wrong placement</span></td></tr>
+      <tr><td><span class="zh">硬件与网络</span><span class="en">Hardware &amp; network</span></td><td>CPU/DRAM/PCIe/GPU/HBM/NVLink/NIC/<span class="zh">存储</span><span class="en">storage</span></td><td><span class="zh">真正执行计算、移动字节</span><span class="en">Compute and move bytes</span></td><td><span class="zh">带宽、延迟、容量、热/功耗限制</span><span class="en">Bandwidth, latency, capacity, thermal/power limits</span></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">这不是严格的调用栈：NCCL 会穿过 CUDA、驱动、PCIe/NVLink 或网卡；一个 <code>torch.matmul</code> 可能被编译器融合，也可能直接落到 cuBLAS；容器并不虚拟出一块 GPU，而是共享宿主机驱动。分层的价值在于<b>划清证据范围</b>。</p>
+  <p class="en">It is not a strict call stack: NCCL crosses CUDA, the driver, PCIe/NVLink or the NIC; a <code>torch.matmul</code> may be fused by a compiler or go straight to cuBLAS; a container does not virtualize a GPU, it shares the host driver. Layers are useful because they <b>scope the evidence</b>.</p>
+
+  <h3><span class="zh">三个正交平面</span><span class="en">Three orthogonal planes</span></h3>
+  <ul class="zh">
+    <li><b>数据平面</b>：张量、token、梯度、KV Cache、检查点真正移动和计算的路径，决定稳态吞吐和单请求关键路径。</li>
+    <li><b>控制平面</b>：资源声明、调度、模型版本、健康检查、扩缩容、故障恢复。不在每个 token 的热路径上，却决定能否稳定拿到资源、维持 Goodput。</li>
+    <li><b>可观测平面</b>：metrics、trace、profile、日志与实验元数据，必须能把入口请求、CPU 线程、CUDA stream、collective 和具体 worker 关联起来。</li>
+    <li>原则：<b>控制平面下发策略，数据平面本地快速执行</b>，用有界队列回压。别让每个小请求都去问一次远程决策。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Data plane</b>: where tensors, tokens, gradients, KV cache and checkpoints actually move and compute. It sets steady-state throughput and the per-request critical path.</li>
+    <li><b>Control plane</b>: resource requests, scheduling, model versions, health checks, scaling, recovery. Not on every token's hot path, but decides whether you reliably get resources and keep goodput.</li>
+    <li><b>Observability plane</b>: metrics, traces, profiles, logs and experiment metadata. It must link the ingress request, CPU thread, CUDA stream, collective and worker.</li>
+    <li>Rule: <b>the control plane hands down policy; the data plane executes locally and fast</b>, with bounded queues for back-pressure. Don't make every small request wait on a remote decision.</li>
+  </ul>
+
+  <h3><span class="zh">两条典型旅程</span><span class="en">Two typical journeys</span></h3>
+  <div class="formula">train step: storage → DataLoader → pinned memory → H2D → forward → loss → backward → grad bucket → NCCL → optimizer → checkpoint</div>
+  <div class="formula">LLM request: client → gateway/quota → admission + queue → tokenizer + scheduler (continuous batching) → prefill → decode × N → detokenize/stream</div>
+  <p class="zh">好的训练系统会把箭头流水化：预取下一个 batch、pinned memory + 独立 stream 异步 H2D、梯度 bucket 一就绪就通信、checkpoint 后台写。但<b>“异步 API”不等于真正重叠</b>，还需要：没有未满足的数据依赖；硬件有可并行的执行资源；stream、event 与缓冲区生命周期正确；没有 <code>.item()</code>、日志、分配器引入的隐式同步；上下游速率匹配。</p>
+  <p class="en">A good training system pipelines the arrows: prefetch the next batch, async H2D with pinned memory on a separate stream, start communicating a gradient bucket as soon as it's ready, write checkpoints in the background. But <b>an async API is not real overlap</b>. You also need: no unmet data dependency; free hardware to run in parallel; correct streams, events and buffer lifetimes; no hidden sync from <code>.item()</code>, logging or the allocator; and matched upstream/downstream rates.</p>
+
+  <h3><span class="zh">关键性能模型</span><span class="en">Key performance models</span></h3>
+  <div class="formula">T_e2e = T_queue + T_pre + T_transfer + T_compute + T_comm + T_post &nbsp;&nbsp; S_e2e = 1 / ((1−p) + p/s)</div>
+  <div class="formula">pipeline: T_interval ≈ max_i(T_i), &nbsp; Throughput ≈ 1 / max_i(T_i)</div>
+  <div class="formula">overlap: T ≈ max(T_copy, T_compute) + T_unhidden &nbsp;&nbsp; move: T = α + S / BW_eff</div>
+  <div class="formula">ring all-reduce: T ≈ 2(P−1)·α + 2·(P−1)/P · M / BW_eff</div>
+  <p class="zh">流水线提高稳态吞吐，但首个请求仍要穿过全部阶段；队列太深还会增加排队时间。小消息受 α 支配，大消息受带宽与拓扑支配。Ring 公式只用来建立直觉，NCCL 会根据拓扑、算法和协议选择路径，必须实测。</p>
+  <p class="en">Pipelining raises steady-state throughput, but the first request still crosses every stage, and deep queues add waiting time. Small messages are dominated by α, large ones by bandwidth and topology. The ring formula builds intuition only; NCCL picks paths by topology, algorithm and protocol, so measure.</p>
+
+  <h3><span class="zh">从现象到层：第一批证据</span><span class="en">From symptom to layer: first evidence</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">现象</span><span class="en">Symptom</span></th><th><span class="zh">首选候选层</span><span class="en">Likely layer</span></th><th><span class="zh">第一批证据 / 工具</span><span class="en">First evidence / tools</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">GPU 周期性空闲</span><span class="en">GPU idles periodically</span></td><td>DataLoader, CPU launch, sync</td><td>Nsight Systems, PyTorch Profiler, <span class="zh">队列深度</span><span class="en">queue depth</span></td></tr>
+      <tr><td><span class="zh">Kernel 很忙但吞吐低</span><span class="en">Kernels busy, throughput low</span></td><td><span class="zh">算子、内存、形状</span><span class="en">Ops, memory, shapes</span></td><td>Nsight Compute, Roofline, <span class="zh">显存带宽</span><span class="en">HBM bandwidth</span></td></tr>
+      <tr><td><span class="zh">加 GPU 后缩放差</span><span class="en">Poor scaling with more GPUs</span></td><td><span class="zh">并行策略、collective、拓扑</span><span class="en">Parallelism, collectives, topology</span></td><td>NCCL logs, <span class="zh">通信/计算时间线</span><span class="en">comm/compute timeline</span>, <code>nvidia-smi topo -m</code></td></tr>
+      <tr><td><span class="zh">P50 好、P99 差</span><span class="en">Good P50, bad P99</span></td><td><span class="zh">排队、调度、抖动、重试</span><span class="en">Queueing, scheduling, jitter, retries</span></td><td><span class="zh">请求 trace、队列时间、batch 组成、GC</span><span class="en">Request traces, queue time, batch mix, GC</span></td></tr>
+      <tr><td><span class="zh">H2D 时间高</span><span class="en">High H2D time</span></td><td><span class="zh">pageable 内存、NUMA、碎片传输</span><span class="en">Pageable memory, NUMA, tiny transfers</span></td><td><span class="zh">pinned/pageable 对照、消息大小</span><span class="en">Pinned vs pageable A/B, message sizes</span></td></tr>
+      <tr><td><span class="zh">容器慢、宿主机快</span><span class="en">Slow in container, fast on host</span></td><td>cgroup, CPU/shm</td><td>CPU quota, cpuset, <code>/dev/shm</code></td></tr>
+      <tr><td><span class="zh">首次请求慢</span><span class="en">First request slow</span></td><td><span class="zh">初始化、JIT/编译、缓存</span><span class="en">Init, JIT/compile, caches</span></td><td><span class="zh">冷/热分组、编译日志</span><span class="en">Cold vs warm split, compile logs</span></td></tr>
+    </tbody>
+  </table></div>
+
+  <h3><span class="zh">容器、Kubernetes 与拓扑</span><span class="en">Containers, Kubernetes, topology</span></h3>
+  <ul class="zh">
+    <li>GPU 容器共享宿主机内核和 NVIDIA 驱动；<b>宿主机驱动必须支持容器内的 CUDA 用户态版本</b>。容器里有 <code>nvcc</code> 不代表运行路径正确。</li>
+    <li><code>nvidia.com/gpu: 4</code> 只表达<b>数量</b>，不表达型号、显存、NVLink/NVSwitch、NUMA 或网卡亲和。需要节点标签、亲和性、拓扑感知调度。</li>
+    <li>数据加载线程在 NUMA 0、GPU 在 NUMA 1，H2D 就要跨 socket。先看 <code>lscpu</code>、<code>numactl --hardware</code>、<code>nvidia-smi topo -m</code>。</li>
+    <li>能力检测优于型号硬编码：RTX 3090/A100 = Ampere，<b>RTX 4090 = Ada Lovelace（不是 Blackwell）</b>，H100/H200 = Hopper，RTX 5090/B200 = Blackwell，但 5090 与 B200 能力也不同。</li>
+  </ul>
+  <ul class="en">
+    <li>GPU containers share the host kernel and NVIDIA driver; <b>the host driver must support the container's CUDA user-space version</b>. Seeing <code>nvcc</code> inside proves nothing about the runtime path.</li>
+    <li><code>nvidia.com/gpu: 4</code> states a <b>count</b>, not model, memory, NVLink/NVSwitch, NUMA or NIC affinity. Use node labels, affinity and topology-aware scheduling.</li>
+    <li>If loader threads sit on NUMA 0 and the GPU on NUMA 1, H2D crosses sockets. Check <code>lscpu</code>, <code>numactl --hardware</code>, <code>nvidia-smi topo -m</code>.</li>
+    <li>Detect capabilities, don't hard-code model names: RTX 3090/A100 = Ampere, <b>RTX 4090 = Ada Lovelace (not Blackwell)</b>, H100/H200 = Hopper, RTX 5090/B200 = Blackwell, yet 5090 and B200 differ too.</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：用数字定位楼层</span><span class="en">Example: locating the floor with numbers</span></h2>
+  <p class="zh"><b>① 机器快，送料慢（示意）。</b>假设 GPU 每批计算 4 ms，上游（读取 + 预处理）每 10 ms 才送来一批。流水线稳态间隔 ≈ max(10, 4) = 10 ms，吞吐 100 批/s。换一张算力翻倍的 GPU：max(10, 2) = 10 ms，<b>吞吐不变</b>。把上游扩到 3 个并行 worker（约每 3.3 ms 一批）才有用：max(3.3, 4) = 4 ms，吞吐 250 批/s（2.5×），此时瓶颈又回到 GPU。</p>
+  <p class="en"><b>① Fast machine, slow feed (illustrative).</b> Assume the GPU computes a batch in 4 ms, but upstream (read + preprocess) delivers one every 10 ms. Steady interval ≈ max(10, 4) = 10 ms, 100 batches/s. Buy a GPU twice as fast: max(10, 2) = 10 ms, <b>no change</b>. Three parallel upstream workers (one batch about every 3.3 ms) do help: max(3.3, 4) = 4 ms, 250 batches/s (2.5×), and the GPU is the bottleneck again.</p>
+  <p class="zh"><b>② 串行 vs 重叠（示意）。</b>拷贝 3 ms + 计算 5 ms，串行 8 ms；拷贝与计算重叠后 ≈ max(3, 5) + 未隐藏部分 ≈ 5–5.5 ms，约 1.45–1.6× 吞吐。前提是 pinned memory、独立 stream、无隐式同步。</p>
+  <p class="en"><b>② Serial vs overlapped (illustrative).</b> Copy 3 ms + compute 5 ms = 8 ms serial; overlapped ≈ max(3, 5) + unhidden ≈ 5–5.5 ms, about 1.45–1.6× throughput, provided you use pinned memory, a separate stream and no hidden syncs.</p>
+  <p class="zh"><b>③ 小包 vs 大包（粗略量级）。</b>用 T = α + S/BW 估算 PCIe 传输，假设 α ≈ 10 µs、单向有效带宽约 25 GB/s（PCIe Gen4 x16 理论约 32 GB/s 单向）：1000 次 × 4 KB ≈ 1000 × (10 + 0.16) µs ≈ <b>10 ms</b>；合并成一次 4 MB ≈ 10 + 168 µs ≈ <b>0.18 ms</b>。字节一样多，快约 55 倍，全花在固定开销 α 上。</p>
+  <p class="en"><b>③ Many small vs one large (rough order of magnitude).</b> With T = α + S/BW for PCIe, assume α ≈ 10 µs and about 25 GB/s effective per direction (PCIe Gen4 x16 is about 32 GB/s per direction in theory): 1000 × 4 KB ≈ 1000 × (10 + 0.16) µs ≈ <b>10 ms</b>; one 4 MB copy ≈ 10 + 168 µs ≈ <b>0.18 ms</b>. Same bytes, about 55× faster; the difference is all fixed cost α.</p>
+  <p class="zh"><b>④ Amdahl。</b>某阶段占 25%，加速 4 倍：1 / (0.75 + 0.0625) ≈ 1.23×；就算加速无穷倍，上限也只有 1 / 0.75 ≈ 1.33×。</p>
+  <p class="en"><b>④ Amdahl.</b> A stage that is 25% of time, made 4× faster: 1 / (0.75 + 0.0625) ≈ 1.23×; even infinitely fast, the cap is 1 / 0.75 ≈ 1.33×.</p>
+  <pre><code># Kubernetes asks for a COUNT of GPUs, not a topology
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gpu-smoke-test
+spec:
+  restartPolicy: Never
+  containers:
+    - name: test
+      image: nvcr.io/nvidia/cuda:12.8.1-base-ubuntu22.04   # example tag only
+      command: ["nvidia-smi"]
+      resources:
+        limits:
+          nvidia.com/gpu: 1          # "one GPU" - not which arch, memory or link
+
+# first read-only topology checks on the node
+lscpu
+numactl --hardware
+nvidia-smi topo -m                   # NVLink / PCIe / NUMA affinity matrix</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>GPU 利用率低就立刻加 batch。</b>先找空洞原因；加 batch 可能掩盖 CPU launch 问题，还可能 OOM、拉高 TTFT。</li>
+    <li><b>只看“模型推理耗时”。</b>若排队占端到端 60%、模型计算占 40%，模型提速 25% 只让端到端快 10%。</li>
+    <li><b>以为 <code>pin_memory</code> / <code>async_op=True</code> 就等于重叠。</b>要用 CUDA Event 和时间线确认真实并发。</li>
+    <li><b>申请了 4 张卡就以为通信快。</b>4 张卡可能散在不同 PCIe 根、甚至不同节点。</li>
+    <li><b>容器内慢就怪 GPU。</b>先查 CPU quota、cpuset、<code>/dev/shm</code>、NUMA 放置和驱动库路径。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Low GPU utilization → just raise the batch.</b> Find the gaps first; a bigger batch can hide CPU launch issues, cause OOM or raise TTFT.</li>
+    <li><b>Looking only at “model time”.</b> If queueing is 60% of end-to-end latency and model compute 40%, a 25% faster model cuts end-to-end time by only 10%.</li>
+    <li><b>Assuming <code>pin_memory</code> / <code>async_op=True</code> means overlap.</b> Confirm real concurrency with CUDA events and a timeline.</li>
+    <li><b>“We got 4 GPUs, so comms are fast.”</b> They may sit on different PCIe roots or even different nodes.</li>
+    <li><b>Slow in a container → blame the GPU.</b> Check CPU quota, cpuset, <code>/dev/shm</code>, NUMA placement and driver library paths first.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：为什么 GPU 利用率低不能直接说明算力不足？</span><span class="en">Interview: why doesn't low GPU utilization mean “not enough compute”?</span></summary><div>
+    <p class="zh">利用率是采样现象，不是瓶颈归因。DataLoader、CPU launch、同步、H2D、collective、队列和小 Kernel 都会造成 GPU 空洞。先用端到端时间线把空洞和上下游事件对齐，再下结论。</p>
+    <p class="en">Utilization is a sampled observation, not a root cause. DataLoader, CPU launches, syncs, H2D copies, collectives, queues and tiny kernels all leave GPU gaps. Align the gaps with upstream and downstream events on one timeline first.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：框架、CUDA Runtime 和驱动分别做什么？</span><span class="en">Interview: what do the framework, CUDA runtime and driver each do?</span></summary><div>
+    <p class="zh">框架提供张量、自动微分和分布式语义；编译器/算子库生成或选择具体实现；CUDA Runtime 提供 stream、event、内存与 launch 接口；驱动负责上下文、模块和向硬件提交任务。</p>
+    <p class="en">The framework gives tensors, autograd and distributed semantics; compilers and libraries generate or pick the concrete kernel; the CUDA runtime offers streams, events, memory and launch APIs; the driver manages contexts and modules and submits work to the hardware.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：Kernel 加速 2 倍，端到端只快 5%，怎么解释？</span><span class="en">Interview: a kernel got 2× faster but end-to-end only 5%. Why?</span></summary><div>
+    <p class="zh">先用 Amdahl 检查该 Kernel 的端到端占比（2× 只带来 5% 说明它约占 10%）；再看瓶颈是否转移到数据、调度、通信或别的 Kernel；最后确认微基准的形状和调用频率是否和真实负载一致。</p>
+    <p class="en">Check its end-to-end share with Amdahl (2× giving 5% means it was about 10% of time). Then see whether the bottleneck moved to data, scheduling, comms or another kernel, and whether the micro-benchmark's shapes and call frequency match the real workload.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">GPU 只是楼底最贵的那台机床：工单要从前台一路走下十层楼，哪一层排队，整座工厂就等哪一层。</p>
+  <p class="en">The GPU is just the priciest machine on the ground floor: every order walks down ten floors, and the whole factory waits on whichever floor queues.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="perf-loop,bottleneck,cluster-env,torch-compile,eager-overhead,nccl,inference-arch,observability"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul>
+      <li><a href="https://docs.pytorch.org/docs/stable/">PyTorch documentation</a> — PyTorch Foundation</li>
+      <li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/">CUDA C++ Programming Guide</a> — NVIDIA</li>
+      <li><a href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/">NCCL User Guide</a> — NVIDIA</li>
+      <li><a href="https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/device-plugins/">Kubernetes Device Plugins</a> — Kubernetes documentation</li>
+      <li><a href="https://docs.nvidia.com/nsight-systems/">Nsight Systems documentation</a> — NVIDIA</li>
+    </ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const red = '#e5482d';
+  const FL = [
+    ['Gateway · Queue · SLA', '接单前台', 'Order desk'],
+    ['LLM server · training loop', '产品事业部', 'Product division'],
+    ['Scheduler · batching · TP/PP/DP/EP', '生产计划科', 'Planning office'],
+    ['PyTorch · JAX (eager)', '车间主任', 'Shop foreman'],
+    ['torch.compile · Triton · XLA', '工艺工程师', 'Process engineer'],
+    ['cuBLAS · cuDNN · NCCL · FlashAttn', '标准工装库', 'Tooling library'],
+    ['CUDA Runtime · Driver · stream', '派工台', 'Dispatch desk'],
+    ['Linux · cgroup · NUMA · container', '厂房物业', 'Facilities'],
+    ['Kubernetes · device plugin · GPU Operator', '集团资产科', 'Asset office'],
+    ['CPU · PCIe · GPU · HBM · NVLink · NIC', '机床与道路', 'Machines & roads']
+  ];
+  const fy = i => 14 + i * 44;
+  const floors = document.getElementById('floors'), cols = document.getElementById('cols');
+  const env = document.getElementById('env'), envT = document.getElementById('envT');
+  const fr = [], fname = [];
+  FL.forEach(([tech], i) => {
+    fr.push(S('rect', { class: 'floor', x: 160, y: fy(i), width: 530, height: 38, rx: 6, fill: '#9aa6b2', 'fill-opacity': .1, stroke: '#9aa6b2' }, floors));
+    S('text', { x: 172, y: fy(i) + 24, 'font-size': 13, fill: 'currentColor', text: tech }, floors);
+    fname.push(S('text', { x: 150, y: fy(i) + 24, 'text-anchor': 'end', 'font-size': 13, 'font-weight': 700, fill: 'currentColor' }, floors));
+  });
+  // side columns
+  const cCtl = S('rect', { class: 'col', x: 702, y: 14, width: 88, height: 482, rx: 8, fill: '#1d5fd6', 'fill-opacity': .05, stroke: '#9aa6b2', 'stroke-dasharray': '5 4' }, cols);
+  const cObs = S('rect', { class: 'col', x: 802, y: 14, width: 88, height: 482, rx: 8, fill: '#15803d', 'fill-opacity': .05, stroke: '#9aa6b2', 'stroke-dasharray': '5 4' }, cols);
+  const tCtl = [S('text', { x: 746, y: 470, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#1d5fd6' }, cols), S('text', { x: 746, y: 488, 'text-anchor': 'middle', 'font-size': 12, fill: '#1d5fd6' }, cols)];
+  const tObs = [S('text', { x: 846, y: 470, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#15803d' }, cols), S('text', { x: 846, y: 488, 'text-anchor': 'middle', 'font-size': 12, fill: '#15803d' }, cols)];
+  // control links (to scheduler, k8s, hardware floors)
+  const clinks = [2, 8, 9].map(i => S('path', { class: 'clink', d: `M702 ${fy(i) + 19}H690`, stroke: '#1d5fd6', 'stroke-width': 4 }, cols));
+  const cdots = [2, 8, 9].map(i => S('circle', { class: 'clink', cx: 746, cy: fy(i) + 19, r: 7, fill: '#1d5fd6' }, cols));
+  // trace ticks in the observability column, one per floor
+  const ticks = FL.map((_, i) => S('rect', { class: 'tick', x: 826, y: fy(i) + 13, width: 40, height: 12, rx: 3, fill: '#9aa6b2' }, cols));
+  // fused-op chips (shown on compiler floor)
+  const chips = [0, 1, 2].map(k => S('rect', { class: 'chip', x: 470 + k * 26, y: fy(4) + 10, width: 20, height: 18, rx: 3, fill: '#ffc400', stroke: '#1b2026' }, floors));
+
+  // which floor the envelope sits on per step, and its label
+  const at = [0, 2, 3, 4, 5, 6, 9, 9];
+  const lab = ['request #42', 'batch of 16', 'mm → add → gelu', '1 fused kernel', 'GEMM algo pick', 'launch on stream', 'SM · TC · HBM', 'trace id #42'];
+  const visited = [[0], [0, 1, 2], [0, 1, 2, 3], [0, 1, 2, 3, 4], [0, 1, 2, 3, 4, 5], [0, 1, 2, 3, 4, 5, 6], [0, 1, 2, 3, 4, 5, 6, 7, 9], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]];
+
+  const steps = [
+    { zh: '接单前台（Gateway）收下一个请求，先做准入控制再排队。风险：只看 QPS 不看 token 长度，队列会突然失稳，P99 爆炸。', en: 'The order desk (gateway) accepts a request, runs admission control and queues it. Risk: admitting by QPS while ignoring token lengths makes the queue suddenly unstable and P99 explodes.' },
+    { zh: '经过产品事业部（LLM Server），生产计划科（Scheduler）用 continuous batching 把它和 15 个请求凑成一批，并决定 TP/PP/DP/EP 放置。风险：气泡、负载不均、长请求队头阻塞。', en: 'Via the product division (LLM server), the planning office (scheduler) batches it with 15 others using continuous batching and decides TP/PP/DP/EP placement. Risk: bubbles, imbalance, long requests blocking the head of the queue.' },
+    { zh: '车间主任（PyTorch eager）逐个算子签字：mm、add、gelu 各走一遍 Python 和 dispatcher。风险：Python 开销发不满 GPU，.item()、打印日志引入隐式同步。', en: 'The shop foreman (PyTorch eager) signs each op one by one: mm, add and gelu each pass through Python and the dispatcher. Risk: Python overhead can\'t keep the GPU fed; .item() or logging adds hidden syncs.' },
+    { zh: '工艺工程师（torch.compile / Triton）把三道小工序合并成一个融合 Kernel，中间结果不再落回 HBM。风险：graph break、动态形状导致反复重编译。', en: 'The process engineer (torch.compile / Triton) merges the three small steps into one fused kernel, so intermediates never go back to HBM. Risk: graph breaks and dynamic shapes cause repeated recompiles.' },
+    { zh: '标准工装库（cuBLAS）根据形状、dtype、布局和硬件挑一个 GEMM 算法（模具）。风险：形状不友好（不是 8/16 的倍数）就挑不到 Tensor Core 快路径。', en: 'The tooling library (cuBLAS) picks a GEMM algorithm (a die) from shape, dtype, layout and hardware. Risk: unfriendly shapes (not multiples of 8/16) miss the fast Tensor Core path.' },
+    { zh: '派工台（CUDA Runtime）把 Kernel 放进 stream 后立刻返回，CPU 老板转身去发下一张工单（异步）。风险：launch gap、默认 stream 串行、不必要的同步。', en: 'The dispatch desk (CUDA runtime) puts the kernel on a stream and returns at once; the CPU boss walks off to issue the next order (async). Risk: launch gaps, default-stream serialization, needless syncs.' },
+    { zh: '穿过厂房物业（Linux/cgroup/NUMA），驱动把任务交给 GPU：SM 和 Tensor Core 计算，HBM、NVLink 搬运字节。风险：CPU 被 cgroup 限流、数据跨 NUMA、带宽或功耗墙。', en: 'Through facilities (Linux/cgroup/NUMA) the driver submits work to the GPU: SMs and Tensor Cores compute, HBM and NVLink move bytes. Risk: cgroup CPU throttling, cross-NUMA traffic, bandwidth or power limits.' },
+    { zh: '两条竖线亮起：控制平面（K8s 资产科）当初决定了 Pod 放在哪台机器、哪些卡，nvidia.com/gpu: N 只说数量不说拓扑；可观测平面用同一个 trace id 把十层楼的时间对到一条时间线上。', en: 'The two vertical lines light up. The control plane (K8s asset office) decided which node and GPUs the pod got; nvidia.com/gpu: N gives a count, not a topology. The observability plane uses one trace id to line up all ten floors on a single timeline.' }
+  ];
+  const render = i => {
+    const zh = FA.lang() !== 'en';
+    FL.forEach((f, k) => { fname[k].textContent = zh ? f[1] : f[2]; });
+    tCtl[0].textContent = zh ? '控制平面' : 'Control'; tCtl[1].textContent = zh ? 'K8s · 放置' : 'plane';
+    tObs[0].textContent = zh ? '可观测平面' : 'Observability'; tObs[0].setAttribute('font-size', zh ? 13 : 11); tObs[1].textContent = zh ? 'trace · profile' : 'plane';
+    const v = visited[i];
+    fr.forEach((r, k) => {
+      const cur = k === at[i] || (i === 7 && k === 8);
+      r.setAttribute('fill', cur ? red : (v.includes(k) ? '#ffc400' : '#9aa6b2'));
+      r.setAttribute('fill-opacity', cur ? .22 : (v.includes(k) ? .14 : .08));
+      r.setAttribute('stroke', cur ? red : '#9aa6b2');
+    });
+    ticks.forEach((t, k) => t.setAttribute('fill', v.includes(k) ? (i === 7 ? '#15803d' : '#9aa6b2') : 'none'));
+    const lit = i === 7;
+    cCtl.setAttribute('fill-opacity', lit ? .16 : .05); cCtl.setAttribute('stroke', lit ? '#1d5fd6' : '#9aa6b2');
+    cObs.setAttribute('fill-opacity', lit ? .16 : .05); cObs.setAttribute('stroke', lit ? '#15803d' : '#9aa6b2');
+    clinks.concat(cdots).forEach(e => e.classList.toggle('hide', !lit));
+    chips.forEach((c, k) => {
+      c.classList.toggle('hide', i < 2 || i > 3);
+      c.setAttribute('fill', i === 3 ? red : '#ffc400');
+      c.style.transform = i === 3 ? `translateX(${(1 - k) * 26}px)` : 'none';
+    });
+    env.style.transform = `translate(552px,${fy(at[i]) + 4}px)`;
+    envT.textContent = lab[i];
+  };
+  chips.forEach(c => { c.style.transition = 'transform .8s, opacity .5s, fill .5s'; });
+  FA.player('#a1', { steps, render, interval: 3200 });
+}
+</script>
+</body>
+</html>

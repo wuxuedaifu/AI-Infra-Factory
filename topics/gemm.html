@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GEMM 矩阵乘优化之路 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .mv{transform-origin:0 0;transition:transform .9s cubic-bezier(.4,.1,.2,1),opacity .5s}
+#a1 .wk circle{transition:fill .5s}
+#a1 .tl{transition:fill .5s,stroke .4s,opacity .4s}
+#a1 .fade{transition:opacity .5s}
+#a1 .hide{opacity:0}
+#a2 .bar{transform-box:fill-box;transform-origin:50% 100%;transition:transform .8s cubic-bezier(.4,.1,.2,1),opacity .4s}
+#a2 .mv{transition:transform .8s cubic-bezier(.4,.1,.2,1)}
+#a2 .fade{transition:opacity .5s}
+#a2 .hide{opacity:0}
+</style>
+</head>
+<body data-topic="gemm">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">模具车间接到一张大单：拼出一面 1024×1024 的砖墙 C，每块砖要用 A 的一整行和 B 的一整列“对着乘再加”。最笨的做法是<b>每个工人自己跑大仓库</b>：拿一个 A、拿一个 B、乘一下、再跑回去拿下一对……一块砖跑 1024 趟。同一块 A 料被上千个工人各搬一次，叉车道堵死，机器却在发呆。</p>
+    <p class="zh">班长想了个办法：<b>全班组一起去仓库，一次把一整托盘 A 料和 B 料运到车间工作台（Shared Memory）</b>，16 个人围着工作台反复取用，用完再换下一托盘。同一份料被用 16 次，跑仓库的次数立刻少了 16 倍。后来又升级：每人<b>手里（寄存器）</b>一次攥 8 个 A 和 8 个 B，连工作台都少跑；搬运改成<b>一次搬 4 件</b>（float4）；<b>一边加工这托盘、一边让叉车送下一托盘</b>（双缓冲）；最后把手工活交给<b>冲压机（Tensor Core）</b>，一下压出 16×16 的一整块。</p>
+    <p class="en">The shop gets a big order: build a 1024×1024 brick wall C. Each brick needs a whole row of A and a whole column of B, multiplied pairwise and summed. The dumbest way: <b>every worker walks to the central warehouse alone</b>, grabs one A and one B, multiplies, walks back for the next pair… 1024 trips per brick. The same A part is carried by a thousand different workers, the forklift lanes jam, and the machines sit idle.</p>
+    <p class="en">The crew lead has a better idea: <b>the whole crew fetches one pallet of A and one pallet of B to the workbench (shared memory)</b>, and 16 people reuse it before swapping in the next pallet. Each part is now used 16 times, so warehouse trips drop 16×. Then come more upgrades: each worker holds 8 A values and 8 B values <b>in their hands (registers)</b>, so even the bench is visited less; parts are carried <b>4 at a time</b> (float4); <b>the forklift brings the next pallet while the crew works on this one</b> (double buffering); and finally the hand work goes to a <b>stamping press (Tensor Core)</b> that presses a whole 16×16 block in one hit.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>GPU / CUDA</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">砖墙上的一块砖</span><span class="en">One brick of the wall</span></td><td><code>C[i][j] = Σ_k A[i][k]·B[k][j]</code></td><td><span class="zh">总共 2·M·N·K 次加工动作</span><span class="en">2·M·N·K operations in total</span></td></tr>
+      <tr><td><span class="zh">每人自己跑仓库</span><span class="en">Each worker walks to the warehouse</span></td><td><span class="zh">Naive kernel，全部读 Global Memory</span><span class="en">Naive kernel, every read from global memory</span></td><td><span class="zh">没有显式复用，只有 cuBLAS 的约 1%（见动画 2）</span><span class="en">No explicit reuse; about 1% of cuBLAS (see animation 2)</span></td></tr>
+      <tr><td><span class="zh">整托盘运到工作台</span><span class="en">Whole pallet to the workbench</span></td><td>Shared Memory tiling <code>As[16][16]</code></td><td><span class="zh">HBM 读取次数 ÷ TILE</span><span class="en">HBM reads divided by TILE</span></td></tr>
+      <tr><td><span class="zh">“都放好了再开工”的哨声</span><span class="en">The “all loaded, start” whistle</span></td><td><code>__syncthreads()</code> ×2</td><td><span class="zh">一次防读到旧料，一次防覆盖别人正在用的料</span><span class="en">One stops reading stale data, one stops overwriting data still in use</span></td></tr>
+      <tr><td><span class="zh">工作台抽屉错位摆放</span><span class="en">Staggered workbench drawers</span></td><td>Padding <code>[TILE][TILE+1]</code></td><td><span class="zh">消除 Bank 冲突</span><span class="en">Removes bank conflicts</span></td></tr>
+      <tr><td><span class="zh">手里攥一把料</span><span class="en">A handful of parts in hand</span></td><td><span class="zh">寄存器分块（每线程 TM×TN 个输出）</span><span class="en">Register blocking (TM×TN outputs per thread)</span></td><td><span class="zh">每次取料做更多乘加</span><span class="en">More multiply-adds per load</span></td></tr>
+      <tr><td><span class="zh">一次搬 4 件</span><span class="en">Carry 4 at a time</span></td><td><code>float4</code> <span class="zh">向量化访存</span><span class="en">vectorized load</span></td><td><span class="zh">指令数 ÷4，要求 16B 对齐</span><span class="en">4× fewer instructions; needs 16-byte alignment</span></td></tr>
+      <tr><td><span class="zh">两张工作台轮换</span><span class="en">Two benches in rotation</span></td><td><span class="zh">双缓冲 / </span><span class="en">Double buffering / </span><code>cp.async</code></td><td><span class="zh">搬运和计算重叠</span><span class="en">Overlaps loading with compute</span></td></tr>
+      <tr><td><span class="zh">冲压机</span><span class="en">Stamping press</span></td><td>Tensor Core <code>wmma / mma / wgmma</code></td><td><span class="zh">一条指令算一个小矩阵块</span><span class="en">One instruction computes a small matrix tile</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 1：一个班组怎样算出 C 的一块</span><span class="en">Animation 1: how one crew builds one tile of C</span></h2>
+  <p class="zh">简化：矩阵画成 4×4 个分块，一个分块 = TILE×TILE；班组画成 4×4 个工人（真实是 16×16 = 256 个线程）。左边是大仓库 HBM，右边是车间 SM。</p>
+  <p class="en">Simplified: each matrix is drawn as 4×4 tiles, one tile = TILE×TILE; the crew is drawn as 4×4 workers (really 16×16 = 256 threads). Left: the HBM warehouse. Right: the SM workshop.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 440" role="img" aria-label="Tiled GEMM animation">
+      <defs>
+        <marker id="g1ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#d93a1f"/></marker>
+      </defs>
+      <rect x="20" y="20" width="400" height="400" rx="12" fill="#22313f" opacity=".07"/>
+      <text x="34" y="44" font-size="14" font-weight="700" fill="currentColor">HBM / global memory</text>
+      <rect x="440" y="20" width="440" height="400" rx="12" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="6 5" opacity=".5"/>
+      <text x="454" y="44" font-size="14" font-weight="700" fill="currentColor">SM</text>
+      <rect x="455" y="55" width="410" height="140" rx="8" fill="#7a3fd1" opacity=".09"/>
+      <text id="g1wb" x="490" y="44" font-size="13" fill="currentColor"></text>
+      <g id="g1mat"></g>
+      <g id="g1buf"></g>
+      <g id="g1crew"></g>
+      <g id="g1press" class="fade hide">
+        <rect x="660" y="250" width="190" height="120" rx="10" fill="#22313f"/>
+        <rect x="660" y="250" width="190" height="22" rx="6" fill="#ffc400"/>
+        <rect x="715" y="288" width="80" height="46" rx="4" fill="#7a3fd1"/>
+        <text x="755" y="316" text-anchor="middle" font-size="13" fill="#ffffff">16×16×16</text>
+        <text x="755" y="360" text-anchor="middle" font-size="13" fill="#ffc400">Tensor Core mma</text>
+      </g>
+      <g id="g1fly"></g>
+      <path id="g1arA" class="fade" d="M120 290 C 200 290, 250 300, 318 300" stroke="#d93a1f" stroke-width="2.5" fill="none" marker-end="url(#g1ah)"/>
+      <path id="g1arB" class="fade" d="M330 70 C 330 130, 330 220, 330 288" stroke="#d93a1f" stroke-width="2.5" fill="none" marker-end="url(#g1ah)"/>
+      <path id="g1arW" class="fade" d="M560 380 C 500 430, 400 410, 352 320" stroke="#15803d" stroke-width="3" fill="none" marker-end="url(#g1ah)"/>
+      <text id="g1c1" x="34" y="78" font-size="13" fill="currentColor"></text>
+      <text id="g1c2" x="34" y="100" font-size="13" fill="currentColor"></text>
+      <text id="g1c3" x="34" y="122" font-size="13" font-weight="700" fill="#d93a1f"></text>
+      <text id="g1c4" x="34" y="144" font-size="13" fill="currentColor"></text>
+      <text id="g1i1" x="660" y="240" font-size="13" font-weight="700" fill="#7a3fd1"></text>
+      <text id="g1i2" x="660" y="262" font-size="13" fill="currentColor"></text>
+      <text id="g1i3" x="660" y="284" font-size="13" fill="currentColor"></text>
+      <text id="g1i4" x="660" y="306" font-size="13" fill="currentColor"></text>
+      <text id="g1i5" x="660" y="328" font-size="13" fill="currentColor"></text>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 2：性能楼梯（FP32 SGEMM，占 cuBLAS 的百分比）</span><span class="en">Animation 2: the performance staircase (FP32 SGEMM, % of cuBLAS)</span></h2>
+  <p class="zh">数字取自 Simon Boehm 公开的优化日志《How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance》（2022 年，RTX A6000，4092×4092 FP32），这里只展示相对 cuBLAS 的百分比（原文的 autotuning 一级省略）。不同 GPU 和尺寸下数值会变，台阶的形状是通用的。</p>
+  <p class="en">Numbers are from Simon Boehm's public worklog “How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance” (2022, RTX A6000, 4092×4092 FP32), shown here only as a percentage of cuBLAS (the worklog's separate autotuning step is omitted). The values change with GPU and size; the shape of the staircase is what generalizes.</p>
+  <div class="anim" id="a2"><div class="stage">
+    <svg viewBox="0 0 900 400" role="img" aria-label="GEMM performance staircase">
+      <g id="g2axis"></g>
+      <g id="g2bars"></g>
+      <g id="g2climb" class="mv"><circle cx="0" cy="-14" r="11" fill="#ffc400" stroke="#22313f" stroke-width="2"/><rect x="-8" y="-4" width="16" height="4" rx="2" fill="#22313f"/></g>
+      <g id="g2gap" class="fade hide">
+        <text id="g2gapT1" x="90" y="40" font-size="13" font-weight="700" fill="#d93a1f"></text>
+        <text id="g2gapT2" x="90" y="60" font-size="13" fill="currentColor"></text>
+      </g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>GEMM</b>（General Matrix Multiply）计算 C = α·A·B + β·C，A 为 M×K，B 为 K×N。它是大模型的“心脏”：QKV/输出投影、FFN、QKᵀ、P·V 都是 GEMM，Transformer 训练的绝大部分 FLOPs 都花在矩阵乘上（d_ff = 4d 时，FFN 约占线性层 FLOPs 的 2/3）。优化 GEMM 的本质只有一句话：<b>让每次从慢内存搬来的数据，被尽量多的乘加用掉</b>（提高算术强度），再让搬运和计算重叠。</p>
+  <p class="en"><b>GEMM</b> (General Matrix Multiply) computes C = α·A·B + β·C with A of size M×K and B of size K×N. It is the heart of an LLM: the QKV/output projections, the FFN, QKᵀ and P·V are all GEMMs, and most of a Transformer's training FLOPs are spent in matmuls (with d_ff = 4d, the FFN is about 2/3 of the linear-layer FLOPs). Optimizing GEMM comes down to one sentence: <b>make every value fetched from slow memory feed as many multiply-adds as possible</b> (raise arithmetic intensity), then overlap the fetching with the compute.</p>
+  <div class="formula">FLOPs = 2·M·N·K　　GFLOPS = 2·M·N·K / (t × 10⁹)</div>
+
+  <h3><span class="zh">优化楼梯，一级一级</span><span class="en">The staircase, step by step</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">版本</span><span class="en">Version</span></th><th><span class="zh">做了什么</span><span class="en">What changes</span></th><th><span class="zh">解决的瓶颈</span><span class="en">Bottleneck removed</span></th></tr></thead>
+    <tbody>
+      <tr><td>V0 Naive</td><td><span class="zh">一个线程算一个 C 元素，K 次循环每次读 A、B 各一次</span><span class="en">One thread per C element; each of K iterations reads A and B from global</span></td><td><span class="zh">—（总访问 2·M·N·K，1024³ 约 21.5 亿次）</span><span class="en">— (2·M·N·K accesses, about 2.15 billion for 1024³)</span></td></tr>
+      <tr><td>V1 Shared Memory Tiling</td><td><span class="zh">Block 协作把 A、B 的 TILE×TILE 块搬进 Shared Memory，沿 K 循环</span><span class="en">The block cooperatively loads TILE×TILE tiles of A and B into shared memory, looping over K</span></td><td><span class="zh">Global 访问降为 2·M·N·K / TILE</span><span class="en">Global traffic drops to 2·M·N·K / TILE</span></td></tr>
+      <tr><td>V2 Coalescing</td><td><span class="zh">让 threadIdx.x 对应连续地址（列主序时要换映射）</span><span class="en">Map threadIdx.x to consecutive addresses (swap mapping for column-major)</span></td><td><span class="zh">非合并访存</span><span class="en">Uncoalesced access</span></td></tr>
+      <tr><td>V3 Padding</td><td><code>As[TILE][TILE+1]</code></td><td><span class="zh">按列访问时 32 路 Bank 冲突</span><span class="en">32-way bank conflicts on column access</span></td></tr>
+      <tr><td><span class="zh">寄存器分块</span><span class="en">Register blocking</span></td><td><span class="zh">每线程算 TM×TN（如 8×8）个输出，A 片段和 B 片段放寄存器做外积</span><span class="en">Each thread computes TM×TN (e.g. 8×8) outputs as an outer product of A and B fragments held in registers</span></td><td><span class="zh">Shared Memory 带宽（分块版的新瓶颈）</span><span class="en">Shared-memory bandwidth (the tiled version's new limit)</span></td></tr>
+      <tr><td><span class="zh">向量化</span><span class="en">Vectorization</span></td><td><code>float4</code> <span class="zh">一次读 16 字节</span><span class="en">reads 16 bytes at a time</span></td><td><span class="zh">访存指令数</span><span class="en">Memory instruction count</span></td></tr>
+      <tr><td><span class="zh">双缓冲 / 多级流水</span><span class="en">Double buffering / multi-stage</span></td><td><span class="zh">两份 Shared 缓冲，算当前块时 <code>cp.async</code> 预取下一块</span><span class="en">Two shared buffers; <code>cp.async</code> prefetches the next tile while computing this one</span></td><td><span class="zh">访存延迟</span><span class="en">Memory latency</span></td></tr>
+      <tr><td>Tensor Core</td><td><code>wmma</code>（Volta+）、<code>mma.sync</code>、Hopper <code>wgmma</code>+TMA</td><td><span class="zh">CUDA Core 的算力上限</span><span class="en">The CUDA-core compute ceiling</span></td></tr>
+    </tbody>
+  </table></div>
+
+  <h3><span class="zh">为什么分块有效：算术强度</span><span class="en">Why tiling works: arithmetic intensity</span></h3>
+  <p class="zh">一个 TILE×TILE 的 Block，每轮从 HBM 读 2·TILE² 个数，做 TILE³ 次乘加。所以每读一个数可做 TILE/2 次乘加：TILE=16 时是 8 次，而 Naive 只有 0.5 次。寄存器分块把同样的道理再用一次：每线程每个 k 从 Shared 读 TM + TN 个数，做 TM×TN 次乘加。</p>
+  <p class="en">A TILE×TILE block reads 2·TILE² values from HBM per round and does TILE³ multiply-adds, so each value fetched feeds TILE/2 multiply-adds: 8 for TILE = 16, versus 0.5 for naive. Register blocking applies the same idea one level down: per k, a thread reads TM + TN values from shared memory and does TM×TN multiply-adds.</p>
+  <div class="formula">HBM 复用 / reuse: TILE³ / (2·TILE²) = TILE/2　　Register: (TM·TN) / (TM+TN)</div>
+
+  <h3><span class="zh">关键事实</span><span class="en">Key facts</span></h3>
+  <ul class="zh">
+    <li>两次 <code>__syncthreads()</code> 都不能省：第一次保证整块装完再算，第二次保证大家算完再装下一块。</li>
+    <li>Bank 编号 = (地址/4) % 32。<code>As[32][32]</code> 按列访问时 32 个线程全撞 bank 0；padding 成 33 列后步长模 32 为 1，完全错开，只多花 TILE+1 个 float/行。</li>
+    <li>分块之后用 Nsight Compute 看，典型的变化方向是：DRAM 吞吐占比下降，Shared Memory 吞吐和 MIO 相关 stall 上升 —— 瓶颈从仓库搬到了工作台，于是需要寄存器分块。</li>
+    <li>Tile 选择：太小复用不足，太大受 Shared Memory 和寄存器限制、Occupancy 下降。教学版常用 16×16 或 32×32；高性能 kernel 的 Block Tile 通常是 64–256 量级，再配合寄存器分块，具体靠 autotune 实测。</li>
+    <li>生产中优先 cuBLAS / cuBLASLt；需要融合 Bias/激活等后处理时用 CUTLASS 的 Epilogue（CUTLASS 3.x：CuTe + CollectiveMainloop + CollectiveEpilogue，Hopper 上用 WGMMA 与 Warp 特化）。</li>
+  </ul>
+  <ul class="en">
+    <li>Neither <code>__syncthreads()</code> can go: the first makes sure the tile is fully loaded before use, the second makes sure everyone is done before it is overwritten.</li>
+    <li>Bank id = (address/4) % 32. Reading a column of <code>As[32][32]</code> sends all 32 threads to bank 0; padding to 33 columns makes the stride 1 mod 32, so the accesses spread out at the cost of one extra float per row.</li>
+    <li>Profile the tiled kernel in Nsight Compute and the typical shift is: DRAM throughput share goes down, shared-memory throughput and MIO-related stalls go up. The bottleneck has moved from the warehouse to the workbench, which is why register blocking comes next.</li>
+    <li>Choosing the tile: too small gives little reuse; too large hits shared-memory and register limits and lowers occupancy. Teaching kernels use 16×16 or 32×32; fast kernels use block tiles on the order of 64–256 plus register blocking, picked by autotuning.</li>
+    <li>In production use cuBLAS / cuBLASLt first; when you need fused bias/activation, use a CUTLASS epilogue (CUTLASS 3.x: CuTe + CollectiveMainloop + CollectiveEpilogue, with WGMMA and warp specialization on Hopper).</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：分块 kernel 与一笔账</span><span class="en">Example: the tiled kernel and the math</span></h2>
+  <pre><code>#define TILE 16
+__global__ void matmulTiled(const float* A, const float* B, float* C, int M, int N, int K) {
+    __shared__ float As[TILE][TILE + 1];          // +1 padding against bank conflicts
+    __shared__ float Bs[TILE][TILE + 1];
+    int tx = threadIdx.x, ty = threadIdx.y;
+    int row = blockIdx.y * TILE + ty, col = blockIdx.x * TILE + tx;
+    float acc = 0.f;                              // accumulator lives in a register
+    for (int t = 0; t &lt; (K + TILE - 1) / TILE; ++t) {
+        int k0 = t * TILE;
+        As[ty][tx] = (row &lt; M &amp;&amp; k0 + tx &lt; K) ? A[row * K + k0 + tx] : 0.f;   // coalesced
+        Bs[ty][tx] = (k0 + ty &lt; K &amp;&amp; col &lt; N) ? B[(k0 + ty) * N + col] : 0.f;
+        __syncthreads();                          // whole pallet is on the bench
+        #pragma unroll
+        for (int k = 0; k &lt; TILE; ++k) acc += As[ty][k] * Bs[k][tx];
+        __syncthreads();                          // everyone done before overwrite
+    }
+    if (row &lt; M &amp;&amp; col &lt; N) C[row * N + col] = acc;
+}</code></pre>
+  <p class="zh"><b>算一算（M = N = K = 1024，FP32）：</b>工作量 2·1024³ ≈ <b>2.15 GFLOP</b>。Naive 读 Global 2·1024³ ≈ 21.5 亿次（8.6 GB 的请求量，大部分靠 L1/L2 缓存兜住才没更慢）；TILE = 16 后降到 1.34 亿次，少 16 倍。</p>
+  <p class="en"><b>Do the math (M = N = K = 1024, FP32):</b> the work is 2·1024³ ≈ <b>2.15 GFLOP</b>. Naive issues 2·1024³ ≈ 2.15 billion global reads (8.6 GB of requests; L1/L2 caches absorb much of it, or it would be even slower). With TILE = 16 that drops to 134 million, 16× fewer.</p>
+  <p class="zh"><b>示意：按 A100 40GB 规格估一下下限</b>（HBM 1.555 TB/s，FP32 CUDA Core 峰值 19.5 TFLOPS；只看量级，忽略缓存和延迟）。只算不搬：2.15 GFLOP ÷ 19.5 TFLOPS ≈ <b>0.11 ms</b>。若 Naive 的 8.6 GB 请求全部打到 HBM：8.6 GB ÷ 1.555 TB/s ≈ <b>5.5 ms</b>，比算力下限慢 50 倍，是 L1/L2 缓存在兜底。TILE = 16：0.54 GB → ≈ 0.35 ms，仍高于 0.11 ms，访存受限。Block Tile 128×128：读次数 = 2·M·N·K / 128 ≈ 1680 万，约 67 MB → ≈ 0.043 ms，低于 0.11 ms —— 这时才真正变成算力受限，接下来的瓶颈是工作台和寄存器。</p>
+  <p class="en"><b>Illustrative: lower bounds from A100 40GB specs</b> (HBM 1.555 TB/s, FP32 CUDA-core peak 19.5 TFLOPS; orders of magnitude only, ignoring caches and latency). Compute only: 2.15 GFLOP ÷ 19.5 TFLOPS ≈ <b>0.11 ms</b>. If naive's 8.6 GB of requests all hit HBM: 8.6 GB ÷ 1.555 TB/s ≈ <b>5.5 ms</b>, 50× slower than the compute bound; the L1/L2 caches are what keep it from being that bad. TILE = 16: 0.54 GB → ≈ 0.35 ms, still above 0.11 ms, so memory-bound. A 128×128 block tile: reads = 2·M·N·K / 128 ≈ 16.8 million, about 67 MB → ≈ 0.043 ms, below 0.11 ms. Only now is the kernel truly compute-bound, and the next bottlenecks are the workbench and registers.</p>
+  <p class="zh"><b>寄存器分块的账：</b>每线程算 8×8 = 64 个输出。每个 k，从工作台读 8 个 A + 8 个 B = 16 次 Shared 读，做 64 次 FMA，即 4 FMA/读；而上面的 1×1 版本每个 k 读 2 次只做 1 次 FMA（0.5 FMA/读）—— Shared Memory 压力降 8 倍。代价：每线程 64 个累加器 + 16 个操作数，寄存器占用暴涨，要盯 Occupancy 和 spill。</p>
+  <p class="en"><b>Register blocking math:</b> each thread computes 8×8 = 64 outputs. Per k it reads 8 A + 8 B = 16 shared values and does 64 FMAs, i.e. 4 FMAs per read; the 1×1 version above reads 2 values for 1 FMA (0.5 per read). Shared-memory pressure drops 8×. The price: 64 accumulators plus 16 operands per thread, so register use jumps; watch occupancy and spills.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>漏掉第二个 <code>__syncthreads()</code>。</b>快的线程开始装下一块，把慢线程还在用的数据覆盖掉，结果随机出错。</li>
+    <li><b>以为 Bank 冲突会算错。</b>不会，只是串行化变慢；判断公式 bank = (addr/4) % 32，同一地址是广播不冲突。</li>
+    <li><b>TILE 越大越好。</b>Shared Memory 和寄存器会把 Occupancy 压垮；要实测。</li>
+    <li><b>拿手写 FP32 kernel 和 cuBLAS 直接比。</b>cuBLAS 默认可能走 TF32/FP16 Tensor Core，精度和硬件单元都不同，要对齐精度再比。</li>
+    <li><b>float4 不管对齐。</b>地址必须 16 字节对齐、维度是 4 的倍数，否则要处理尾部或回退标量。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Dropping the second <code>__syncthreads()</code>.</b> Fast threads start loading the next tile and overwrite data slow threads still need; results go randomly wrong.</li>
+    <li><b>Thinking bank conflicts give wrong answers.</b> They don't; they serialize and slow down. Rule: bank = (addr/4) % 32, and the same address is a broadcast, not a conflict.</li>
+    <li><b>Bigger TILE is always better.</b> Shared memory and registers can crush occupancy; measure.</li>
+    <li><b>Comparing a hand-written FP32 kernel straight to cuBLAS.</b> cuBLAS may use TF32/FP16 Tensor Cores by default; match the precision before comparing.</li>
+    <li><b>Using float4 without checking alignment.</b> Addresses must be 16-byte aligned and dimensions a multiple of 4, or you need a tail path / scalar fallback.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：为什么 Shared Memory 分块能提升 GEMM 性能？</span><span class="en">Interview: why does shared-memory tiling speed up GEMM?</span></summary><div>
+    <p class="zh">数据从 Global 加载到 Shared Memory 后，被 Block 内 TILE 个线程重复使用：每个数从 Global 读 1 次、用 TILE 次，Global 访问量降为 1/TILE，访存受限的 kernel 因此成倍变快。之后瓶颈转到 Shared Memory 带宽，需要寄存器分块继续提高复用。</p>
+    <p class="en">Once a tile is in shared memory, TILE threads in the block reuse each value: one global read, TILE uses, so global traffic drops to 1/TILE and a memory-bound kernel gets several times faster. The bottleneck then shifts to shared-memory bandwidth, and register blocking raises reuse again.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：怎么判断你的 GEMM 达到了峰值的多少？</span><span class="en">Interview: how do you tell what fraction of peak your GEMM reaches?</span></summary><div>
+    <p class="zh">用 CUDA Event 计时，算 2·M·N·K / t 得到实测 FLOPS，除以该精度、该硬件单元的峰值（A100 FP32 19.5 TFLOPS，TF32 Tensor Core 156 TFLOPS，FP16 312 TFLOPS）。再用 Nsight Compute 看 sm__throughput、dram__throughput、shared 吞吐判断是算力、HBM 还是 Shared Memory 受限。也可以直接和同精度的 cuBLAS 比百分比。</p>
+    <p class="en">Time it with CUDA events, compute 2·M·N·K / t, and divide by the peak for that precision and unit (A100: FP32 19.5 TFLOPS, TF32 Tensor Core 156, FP16 312). Then use Nsight Compute's sm__throughput, dram__throughput and shared throughput to see whether compute, HBM or shared memory is the limit. You can also report it as a percentage of cuBLAS at the same precision.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：如果 B 是列主序存储，加载要怎么改？</span><span class="en">Interview: what changes if B is stored column-major?</span></summary><div>
+    <p class="zh">合并访存要求同一 Warp 中相邻线程访问相邻地址。列主序时 B 的连续地址沿 K 方向，因此要让 threadIdx.x 对应 K（行）索引去加载 B，再写入 Shared Memory（必要时转置存放），保持 Global 读是合并的。</p>
+    <p class="en">Coalescing needs neighbouring threads in a warp to read neighbouring addresses. In column-major B, consecutive addresses run along K, so map threadIdx.x to the K (row) index when loading B, then store it into shared memory (transposed if needed) so the global reads stay coalesced.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">GEMM 之路就是少跑仓库：整托盘搬到工作台（Shared）、一把攥在手里（寄存器）、边算边送下一托（双缓冲），最后交给冲压机（Tensor Core）。</p>
+  <p class="en">The road to a fast GEMM is fewer warehouse trips: pallets to the workbench (shared memory), handfuls in hand (registers), the next pallet arriving while you work (double buffering), and finally the stamping press (Tensor Cores).</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="shared-memory,coalescing,tensor-core,roofline,kernel-fusion,triton"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://siboehm.com/articles/22/CUDA-MMM">How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance: a Worklog</a> — Simon Boehm, 2022</li><li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/">CUDA C++ Programming Guide</a> (shared memory, WMMA) — NVIDIA</li><li><a href="https://github.com/NVIDIA/cutlass">CUTLASS: CUDA Templates for Linear Algebra Subroutines</a> — NVIDIA</li><li>NVIDIA A100 Tensor Core GPU Architecture (whitepaper) — NVIDIA, 2020</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const zh = () => FA.lang() !== 'en';
+  const $ = id => document.getElementById(id);
+  const PUR = '#7a3fd1', BLUE = '#1d5fd6', RED = '#d93a1f', YEL = '#ffc400', GRN = '#15803d';
+  const mat = $('g1mat'), buf = $('g1buf'), crew = $('g1crew'), fly = $('g1fly');
+  // matrices: 4x4 tiles of 40px
+  const M = { A: [40, 230, BLUE], B: [230, 60, GRN], C: [230, 230, PUR] };
+  const tiles = { A: [], B: [], C: [] };
+  Object.entries(M).forEach(([n, [x0, y0, c]]) => {
+    S('text', { x: x0, y: y0 - 7, 'font-size': 13, 'font-weight': 700, fill: c, text: n + (n === 'A' ? ' (M×K)' : n === 'B' ? ' (K×N)' : ' (M×N)') }, mat);
+    for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) {
+      tiles[n].push(S('rect', { class: 'tl', x: x0 + j * 40, y: y0 + i * 40, width: 38, height: 38, rx: 3, fill: c, 'fill-opacity': n === 'C' ? .06 : .22, stroke: '#9aa6b2' }, mat));
+    }
+  });
+  const T = (n, i, j) => tiles[n][i * 4 + j];
+  // workbench buffers
+  const bufPos = [[470, 90], [565, 90], [680, 90], [775, 90]];
+  const bufLbl = ['As', 'Bs', 'As', 'Bs'];
+  const buf1 = S('g', { class: 'fade' }, buf);
+  bufPos.forEach(([x, y], k) => {
+    const g = k < 2 ? buf : buf1;
+    S('rect', { x, y, width: 80, height: 80, rx: 4, fill: 'none', stroke: '#9aa6b2', 'stroke-dasharray': '4 3' }, g);
+    S('text', { x: x + 40, y: y + 98, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: bufLbl[k] + (k < 2 ? ' · buf 0' : ' · buf 1') }, g);
+  });
+  // flying pallets (40x40 copies, scaled 2x on the bench)
+  const mk = c => { const r = S('rect', { class: 'mv', x: 0, y: 0, width: 40, height: 40, rx: 3, fill: c, 'fill-opacity': .55, stroke: c }, fly); return r; };
+  const fA = mk(BLUE), fB = mk(GRN), fA2 = mk(BLUE), fB2 = mk(GRN);
+  const put = (el, x, y, s, show) => { el.style.transform = `translate(${x}px,${y}px) scale(${s})`; el.classList.toggle('hide', !show); };
+  // crew 4x4 workers
+  const W = [];
+  for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) {
+    const g = S('g', { class: 'mv wk' }, crew);
+    const c = S('circle', { cx: 0, cy: 0, r: 14, fill: '#ffffff', stroke: PUR, 'stroke-width': 2 }, g);
+    const lab = S('text', { class: 'fade', x: 0, y: 2.5, 'text-anchor': 'middle', 'font-size': 7, 'font-weight': 700, fill: '#ffffff', text: '8×8' }, g);
+    W.push({ g, c, i, j, lab });
+  }
+  const home = (w) => [490 + w.j * 40, 245 + w.i * 40];
+  const lines = (pre, arr) => arr.forEach((t, k) => { $(pre + (k + 1)).textContent = t || ''; });
+  const L = (a, b) => zh() ? a : b;
+
+  const steps = [
+    { zh: 'Naive：每个工人（线程）算 C 的一个元素，要自己跑 K 趟大仓库，取 A 的一整行和 B 的一整列。全部访问 2·M·N·K ≈ 21.5 亿次，同一份料被反复搬，几乎零复用。', en: 'Naive: each worker (thread) computes one element of C and walks to the warehouse K times for a full row of A and column of B. 2·M·N·K ≈ 2.15 billion reads; the same data is carried again and again, with almost no reuse.' },
+    { zh: '分块：一个班组（Block）认领 C 的一个 TILE×TILE 分块（黄框）。它只需要 A 的第 1 行分块条和 B 的第 2 列分块条。', en: 'Tiling: one crew (block) owns one TILE×TILE tile of C (yellow). It needs only tile-row 1 of A and tile-column 2 of B.' },
+    { zh: '第 0 轮：全班组合力把 A(1,0) 和 B(0,2) 两托盘运到工作台（Shared Memory），每人只搬一件，地址连续（合并访存）。然后吹哨 __syncthreads()。', en: 'Round 0: the crew carries pallets A(1,0) and B(0,2) to the workbench (shared memory); each worker carries one item, at consecutive addresses (coalesced). Then the whistle: __syncthreads().' },
+    { zh: '在工作台上算：每个工人用 As 的一行和 Bs 的一列做 TILE 次乘加，结果累加在自己手里（寄存器）。工作台上每个数被 TILE 个工人复用。', en: 'Compute on the bench: each worker does TILE multiply-adds with one row of As and one column of Bs, accumulating in their hands (a register). Every value on the bench is reused by TILE workers.' },
+    { zh: '第二次 __syncthreads() 后换下一托盘：A(1,1)、B(1,2)。工作台被覆盖，累加器继续增长（2/4）。', en: 'After the second __syncthreads() the next pallets arrive: A(1,1) and B(1,2). The bench is overwritten and the accumulators keep growing (2/4).' },
+    { zh: '沿 K 走完 4 轮，C 分块算完，一次写回仓库。HBM 读取降为 2·M·N·K / TILE ≈ 1.34 亿次（TILE=16，少 16 倍）。', en: 'After 4 rounds along K the C tile is done and written back once. HBM reads drop to 2·M·N·K / TILE ≈ 134 million (TILE = 16, 16× fewer).' },
+    { zh: '寄存器分块：现在瓶颈在工作台（Shared Memory 带宽）。让每个工人负责 C 的一小块（如 8×8），手里攥 8 个 A + 8 个 B 做外积：16 次读换 64 次 FMA。', en: 'Register blocking: now the bench is the bottleneck (shared-memory bandwidth). Each worker owns a small block of C (e.g. 8×8) and holds 8 A + 8 B values for an outer product: 16 reads buy 64 FMAs.' },
+    { zh: '双缓冲 + float4：开两张工作台。班组在 buf 0 上算的同时，叉车用 cp.async 把下一托盘（每次搬 4 个 float）送进 buf 1，下一轮两者交换。搬运延迟被藏在计算后面。', en: 'Double buffering + float4: two benches. While the crew computes on buf 0, the forklift (cp.async) fills buf 1 with the next pallet, 4 floats per trip; then they swap. Load latency is hidden behind compute.' },
+    { zh: 'Tensor Core：把手工乘加交给冲压机。一次 wmma 操作（如 FP16 的 m16n16k16）让一个 Warp 协作算完一个 16×16×16 的小矩阵乘。A100 规格：FP32 CUDA Core 19.5 TFLOPS，TF32 Tensor Core 156 TFLOPS（稠密），差 8 倍。', en: 'Tensor Cores: hand the multiply-adds to the stamping press. One wmma operation (e.g. FP16 m16n16k16) lets a warp cooperatively compute a 16×16×16 matrix product. A100 spec sheet: FP32 CUDA cores 19.5 TFLOPS vs TF32 Tensor Cores 156 TFLOPS (dense), 8× apart.' }
+  ];
+
+  const render = i => {
+    $('g1wb').textContent = L('Shared Memory = 车间工作台', 'Shared memory = workbench');
+    // tile highlights
+    Object.values(tiles).flat().forEach(r => { r.setAttribute('stroke', '#9aa6b2'); r.setAttribute('stroke-width', 1); });
+    tiles.C.forEach(r => r.setAttribute('fill-opacity', .06));
+    if (i >= 1) { const c = T('C', 1, 2); c.setAttribute('stroke', YEL); c.setAttribute('stroke-width', 4); }
+    const kt = i <= 1 ? -1 : i === 2 || i === 3 ? 0 : i === 4 ? 1 : 3;
+    if (kt >= 0 && i <= 5) { [T('A', 1, kt), T('B', kt, 2)].forEach(r => { r.setAttribute('stroke', RED); r.setAttribute('stroke-width', 3); }); }
+    if (i >= 7) { [T('A', 1, 2), T('B', 2, 2)].forEach(r => { r.setAttribute('stroke', RED); r.setAttribute('stroke-width', 3); }); }
+    if (i >= 5) T('C', 1, 2).setAttribute('fill-opacity', .7);
+    // naive arrows / write arrow
+    $('g1arA').classList.toggle('hide', i !== 0);
+    $('g1arB').classList.toggle('hide', i !== 0);
+    $('g1arW').classList.toggle('hide', i !== 5);
+    // pallets: jump to the source tile without transition, then glide to the bench
+    const srcA = k => [40 + k * 40, 270], srcB = k => [310, 60 + k * 40];
+    const glide = (el, from, to) => {
+      el.style.transition = 'none'; put(el, from[0], from[1], 1, true); el.getBoundingClientRect();
+      el.style.transition = ''; requestAnimationFrame(() => put(el, to[0], to[1], 2, true));
+    };
+    if (i <= 1) { put(fA, ...srcA(0), 1, false); put(fB, ...srcB(0), 1, false); }
+    else if (i === 2) { glide(fA, srcA(0), [470, 90]); glide(fB, srcB(0), [565, 90]); }
+    else if (i === 4) { glide(fA, srcA(1), [470, 90]); glide(fB, srcB(1), [565, 90]); }
+    else { put(fA, 470, 90, 2, true); put(fB, 565, 90, 2, true); }
+    if (i === 7) { glide(fA2, srcA(2), [680, 90]); glide(fB2, srcB(2), [775, 90]); }
+    else { put(fA2, ...srcA(2), 1, false); put(fB2, ...srcB(2), 1, false); }
+    buf1.classList.toggle('hide', i !== 7);
+    // crew
+    const fillLevel = [0, 0, 0, .25, .5, 1, 1, 1, 1][i];
+    W.forEach(w => {
+      const big = (w.i % 2 === 0 && w.j % 2 === 0);
+      if (i === 6 || i === 7) {
+        put(w.g, 510 + (w.j / 2) * 80, 265 + (w.i / 2) * 80, 2.2, big);
+      } else {
+        const [x, y] = home(w); put(w.g, x, y, 1, i !== 8);
+      }
+      w.lab.classList.toggle('hide', !(i === 6 || i === 7));
+      w.c.setAttribute('fill', fillLevel ? PUR : '#ffffff');
+      w.c.setAttribute('fill-opacity', fillLevel ? .2 + .8 * fillLevel : 1);
+    });
+    $('g1press').classList.toggle('hide', i !== 8);
+    // left counters
+    const c = [
+      ['M = N = K = 1024', L('每线程跑 K 趟仓库', 'K trips per thread'), L('Global 读 ≈ 21.5 亿次', 'global reads ≈ 2.15 B'), L('0.5 FMA / 次读', '0.5 FMA per read')],
+      [L('Block = 16×16 线程', 'block = 16×16 threads'), L('= 1 个班组', '= 1 crew'), '', ''],
+      ['k-tile 0 / 4', L('每人搬 1 个 A + 1 个 B', 'each loads 1 A + 1 B'), '__syncthreads()', ''],
+      ['k-tile 0 / 4', L('每个数复用 16 次', 'each value used 16×'), '', ''],
+      ['k-tile 1 / 4', L('同步 → 覆盖 → 同步', 'sync → overwrite → sync'), '', ''],
+      [L('4 轮完成，写回 C', '4 rounds, write C once'), L('Global 读 ÷ TILE', 'global reads ÷ TILE'), L('≈ 1.34 亿次', '≈ 134 M reads'), L('8 FMA / 次读', '8 FMAs per read')],
+      [L('每线程 8×8 个输出', '8×8 outputs / thread'), L('16 次读 → 64 FMA', '16 reads → 64 FMAs'), L('工作台压力 ÷ 8', 'bench pressure ÷ 8'), ''],
+      [L('算 buf 0，装 buf 1', 'compute buf 0, fill buf 1'), L('float4：一次 16 字节', 'float4: 16 B per load'), '', ''],
+      [L('A100 规格（稠密）', 'A100 spec (dense)'), 'FP32: 19.5 TFLOPS', 'TF32 TC: 156 TFLOPS', 'FP16 TC: 312 TFLOPS']
+    ][i];
+    lines('g1c', c);
+    const info = [
+      [L('每个工人自己跑仓库', 'Every worker walks alone'), L('A 的每个元素被读 N 次', 'each A element read N times'), L('B 的每个元素被读 M 次', 'each B element read M times'), '', ''],
+      [L('班组认领 C(1,2)', 'Crew takes C(1,2)'), L('需要 A 第 1 行分块', 'needs tile-row 1 of A'), L('和 B 第 2 列分块', 'and tile-column 2 of B'), '', ''],
+      [L('托盘上工作台', 'Pallets to the bench'), 'As ← A(1,0)', 'Bs ← B(0,2)', '', ''],
+      [L('在工作台上乘加', 'Multiply-add on the bench'), 'acc += As[ty][k] * Bs[k][tx]', L('累加器在寄存器', 'accumulator in a register'), '', ''],
+      [L('换下一托盘', 'Next pallets'), 'As ← A(1,1)', 'Bs ← B(1,2)', '', ''],
+      [L('写回一次', 'Write back once'), 'C(1,2) ← acc', '', '', ''],
+      [L('工人手里一把料', 'A handful per worker'), 'a[0..7], b[0..7]', 'c[8][8] += a ⊗ b', L('寄存器↑ → 小心 spill', 'more registers → watch spills'), ''],
+      [L('两张工作台轮换', 'Two benches in rotation'), L('cp.async 预取下一块', 'cp.async prefetches next tile'), L('计算与搬运重叠', 'compute overlaps loading'), '', ''],
+      ['', '', '', '', '']
+    ][i];
+    lines('g1i', info);
+  };
+  FA.player('#a1', { steps, render, interval: 3600 });
+}
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const zh = () => FA.lang() !== 'en';
+  const $ = id => document.getElementById(id);
+  const ax = $('g2axis'), bars = $('g2bars');
+  const base = 340, hMax = 250;               // 100% of cuBLAS = 250 px
+  [25, 50, 75, 100].forEach(v => {
+    const y = base - v / 100 * hMax;
+    S('line', { x1: 70, x2: 880, y1: y, y2: y, stroke: '#9aa6b2', 'stroke-dasharray': '3 4', opacity: .6 }, ax);
+    S('text', { x: 62, y: y + 4, 'text-anchor': 'end', 'font-size': 12, fill: 'currentColor', text: v + '%' }, ax);
+  });
+  S('line', { x1: 70, x2: 880, y1: base, y2: base, stroke: 'currentColor', 'stroke-width': 1.5 }, ax);
+  // Simon Boehm, "How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance" (% of cuBLAS)
+  const data = [
+    ['Naive', 1.3, '#9aa6b2'], ['Coalesced', 8.5, '#1d5fd6'], ['SMEM tile', 12.8, '#1d5fd6'],
+    ['1D reg tile', 36.5, '#7a3fd1'], ['2D reg tile', 68.7, '#7a3fd1'], ['float4', 78.4, '#7a3fd1'],
+    ['Warp tile', 93.7, '#7a3fd1'], ['cuBLAS', 100, '#15803d']
+  ];
+  const bw = 78, gap = 23, x0 = 85;
+  const B = data.map(([n, v, c], idx) => {
+    const x = x0 + idx * (bw + gap), h = Math.max(3, v / 100 * hMax);
+    const r = S('rect', { class: 'bar', x, y: base - h, width: bw, height: h, rx: 4, fill: c, opacity: .85 }, bars);
+    const t1 = S('text', { class: 'fade', x: x + bw / 2, y: base - h - 30, 'text-anchor': 'middle', 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: v + '%' }, bars);
+    S('text', { x: x + bw / 2, y: base + 20, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: n }, bars);
+    return { r, t1, x, h };
+  });
+  const climb = $('g2climb');
+  const steps = [
+    { zh: '起点：Naive，每个线程直接读 Global Memory，只有 cuBLAS 的约 1.3%。', en: 'Start: naive, every thread reads global memory directly; about 1.3% of cuBLAS.' },
+    { zh: '合并访存：让同一 Warp 的线程读相邻地址，约 8.5%。只是换了线程到数据的映射，就快了 6 倍多。', en: 'Coalescing: threads in a warp read adjacent addresses; about 8.5%. Just remapping threads to data gives over 6×.' },
+    { zh: 'Shared Memory 分块：约 12.8%。台阶不高 —— 瓶颈马上从仓库转到了工作台。', en: 'Shared-memory tiling: about 12.8%. A small step, because the bottleneck moves straight from the warehouse to the workbench.' },
+    { zh: '1D 寄存器分块：每线程算一列多个输出，约 36.5%。从这里开始“手里攥一把料”。', en: '1D register blocking: each thread computes several outputs in a column; about 36.5%. Now workers hold a handful of parts.' },
+    { zh: '2D 寄存器分块（每线程 8×8 外积）：约 68.7%。全楼梯最大的一级台阶。', en: '2D register blocking (an 8×8 outer product per thread): about 68.7%. The biggest step on the staircase.' },
+    { zh: 'float4 向量化访存：约 78.4%。', en: 'float4 vectorized loads: about 78.4%.' },
+    { zh: 'Warp 级分块（在 Block 和线程之间再按 Warp 切一层）：约 93.7%，接近 cuBLAS。', en: 'Warp tiling (one more tiling level per warp, between block and thread): about 93.7%, close to cuBLAS.' },
+    { zh: 'cuBLAS = 100%（同为 FP32 CUDA Core）。再往上就要换机器：Tensor Core。A100 规格上 TF32 稠密 156 TFLOPS，是 FP32 CUDA Core 19.5 TFLOPS 的 8 倍。', en: 'cuBLAS = 100% (also FP32 on CUDA cores). Going higher means a different machine: Tensor Cores. On the A100 spec sheet, dense TF32 is 156 TFLOPS, 8× the 19.5 TFLOPS of FP32 CUDA cores.' }
+  ];
+  const render = i => {
+    B.forEach((b, idx) => {
+      const on = idx <= i;
+      b.r.style.transform = on ? 'scaleY(1)' : 'scaleY(0)';
+      b.t1.classList.toggle('hide', !on);
+    });
+    const cur = B[i];
+    climb.style.transform = `translate(${cur.x + bw / 2}px,${base - cur.h}px)`;
+    $('g2gap').classList.toggle('hide', i !== 7);
+    $('g2gapT1').textContent = zh() ? '下一级：Tensor Core（换成冲压机）' : 'Next level: Tensor Cores (the stamping press)';
+    $('g2gapT2').textContent = zh() ? 'A100：FP32 19.5 → TF32 156 TFLOPS（稠密，规格值）' : 'A100: FP32 19.5 → TF32 156 TFLOPS (dense, spec sheet)';
+  };
+  FA.player('#a2', { steps, render, interval: 3000 });
+}
+</script>
+</body>
+</html>

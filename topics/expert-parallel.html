@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>专家并行 EP 与 MoE · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .cp{transform-origin:0 0;transition:transform 1.1s cubic-bezier(.4,.1,.2,1),opacity .5s,fill .5s}
+#a1 .cp circle{transition:fill .5s,stroke .5s}
+#a1 .fade{transition:opacity .5s}
+#a1 .hide{opacity:0}
+#a1 .ld{transform-box:fill-box;transform-origin:0 50%;transition:transform .8s cubic-bezier(.4,.1,.2,1),fill .5s}
+#a1 .flow{stroke-dasharray:7 6;animation:epflow 1s linear infinite}
+@keyframes epflow{to{stroke-dashoffset:-13}}
+@media (prefers-reduced-motion:reduce){#a1 .flow{animation:none}}
+</style>
+</head>
+<body data-topic="expert-parallel">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">原来每件货都要走完同一条大加工线（Dense FFN），线越大，每件货花的工时就越多。MoE 改成<b>专科工位</b>：一层里开 8 个专家工位（8 个 FFN），门口站一个<b>调度员</b>（Router），看一眼货就决定送去哪 <b>2 个</b>最合适的工位（Top-2）。工位总数可以很多（参数多），每件货只占用 2 个工位的工时（计算少）。</p>
+    <p class="zh">8 个工位一个分厂放不下，就分散到 4 个分厂，每厂 2 个（<b>专家并行 EP</b>）。于是每层都有两趟“全员互发”的物流（<b>All-to-All</b>）：先把每件货的副本发往专家所在的分厂（dispatch），加工完再全部发回原厂按权重合并（combine）。</p>
+    <p class="zh">最大的麻烦是<b>扎堆</b>：调度员偏爱某个工位，那里排长队，所在分厂成了全场最慢的一环，其余分厂干等（straggler）。对策有三：给每个工位设<b>容量上限</b>（超出就丢弃或绕道）、给调度员加一条“分配均匀有奖”的考核（<b>辅助负载均衡损失</b>）、以及运行中动态挪货挪工位。</p>
+    <p class="en">Before, every item went through the same big processing line (a dense FFN), and the bigger the line, the more labour per item. MoE switches to <b>specialist stations</b>: each layer has 8 expert stations (8 FFNs) and a <b>dispatcher</b> (router) at the door who glances at each item and sends it to the <b>2</b> best stations (top-2). There can be many stations (many parameters) while each item only uses the labour of 2 (little compute).</p>
+    <p class="en">8 stations don't fit in one plant, so they are spread over 4 plants, 2 each (<b>expert parallelism, EP</b>). Every layer now needs two rounds of "everyone ships to everyone" logistics (<b>All-to-All</b>): send each item's copies to the plants that host its experts (dispatch), then ship the results back home and blend them by weight (combine).</p>
+    <p class="en">The biggest headache is <b>crowding</b>. If the dispatcher favours one station, a long queue forms there, its plant becomes the slowest link and all other plants wait (a straggler). Three remedies: a <b>capacity limit</b> per station (overflow is dropped or rerouted), a "spread evenly" bonus in the dispatcher's review (the <b>auxiliary load-balancing loss</b>), and moving items or stations dynamically at run time.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">技术概念</span><span class="en">Tech term</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">一条大加工线</span><span class="en">One big processing line</span></td><td><span class="zh">Dense FFN</span><span class="en">Dense FFN</span></td><td><span class="zh">参数量和计算量线性绑定</span><span class="en">Params and compute tied linearly</span></td></tr>
+      <tr><td><span class="zh">专科工位</span><span class="en">Specialist station</span></td><td><span class="zh">专家 Expert（一个独立 FFN）</span><span class="en">Expert (an independent FFN)</span></td><td><span class="zh">数量从几十到几千（DeepSeek-V3：256）</span><span class="en">Tens to thousands (DeepSeek-V3: 256)</span></td></tr>
+      <tr><td><span class="zh">门口调度员</span><span class="en">Dispatcher at the door</span></td><td><span class="zh">Router / 门控网络，softmax(x·W_r)</span><span class="en">Router / gating network, softmax(x·W_r)</span></td><td><span class="zh">可训练，决定每个 token 去哪</span><span class="en">Trainable; decides where each token goes</span></td></tr>
+      <tr><td><span class="zh">只送最合适的 2 个工位</span><span class="en">Only the best 2 stations</span></td><td><span class="zh">Top-K 路由（K = 1 或 2）</span><span class="en">Top-K routing (K = 1 or 2)</span></td><td><span class="zh">稀疏激活：参数与计算解耦</span><span class="en">Sparse activation: params decoupled from compute</span></td></tr>
+      <tr><td><span class="zh">工位分散到各分厂</span><span class="en">Stations spread across plants</span></td><td><span class="zh">专家并行 EP（ep_size）</span><span class="en">Expert parallelism (ep_size)</span></td><td><span class="zh">每卡只存 E/EP 个专家</span><span class="en">Each GPU stores E/EP experts</span></td></tr>
+      <tr><td><span class="zh">全员互发货 / 发回合并</span><span class="en">Everyone ships to everyone / ship back</span></td><td><span class="zh">All-to-All dispatch / combine</span><span class="en">All-to-All dispatch / combine</span></td><td><span class="zh">EP 通信的主要来源</span><span class="en">The main EP communication cost</span></td></tr>
+      <tr><td><span class="zh">工位扎堆排长队</span><span class="en">A crowded station</span></td><td><span class="zh">负载不均、路由坍塌</span><span class="en">Load imbalance, routing collapse</span></td><td><span class="zh">最忙的卡决定整步时间</span><span class="en">The busiest GPU sets the step time</span></td></tr>
+      <tr><td><span class="zh">工位容量上限</span><span class="en">Station capacity limit</span></td><td><span class="zh">Expert capacity（capacity factor）</span><span class="en">Expert capacity (capacity factor)</span></td><td><span class="zh">溢出 token 被丢弃 / 溢出</span><span class="en">Overflow tokens are dropped / spilled</span></td></tr>
+      <tr><td><span class="zh">“分配均匀有奖”</span><span class="en">"Spread evenly" bonus</span></td><td><span class="zh">辅助负载均衡损失 LBL</span><span class="en">Auxiliary load-balancing loss (LBL)</span></td><td>α · N_E · Σ f_i · P_i</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：一层 MoE 里的 16 件货</span><span class="en">Animation: 16 items through one MoE layer</span></h2>
+  <p class="zh">8 个专家分布在 4 张 GPU（EP = 4），每卡 4 个 token，Top-2 路由，共 32 份副本。小圆点颜色 = 它来自哪张卡。</p>
+  <p class="en">8 experts on 4 GPUs (EP = 4), 4 tokens per GPU, top-2 routing, 32 copies in total. A dot's colour shows which GPU it came from.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 460" role="img" aria-label="Expert parallel MoE routing animation">
+      <defs>
+        <marker id="epah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="#15803d"/></marker>
+      </defs>
+      <g id="gpus"></g>
+      <g id="a2a" class="fade"></g>
+      <g id="cps"></g>
+      <g id="loads"></g>
+      <text id="st" x="450" y="448" text-anchor="middle" font-size="15" font-weight="700" fill="#d93a1f"></text>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>MoE（Mixture of Experts）</b>把 Transformer 中的 FFN 换成 N_E 个并行的专家 FFN，再加一个 Router。对 token 表征 x，Router 计算 logits = x·W_r，softmax 得到各专家概率，选概率最高的 K 个专家，输出为它们的加权和。每个 token 只用了 K/N_E 的专家参数：N_E = 2048、K = 2 时不到 0.1%。Switch Transformer 论文把参数量推到约 1.6 万亿，而每个 token 只经过 1 个专家，单 token 计算量远小于同参数量的 Dense 模型。很多模型只在部分层（如隔层）放 MoE。</p>
+  <p class="en"><b>MoE (Mixture of Experts)</b> replaces a Transformer's FFN with N_E parallel expert FFNs plus a router. For a token representation x the router computes logits = x·W_r, a softmax gives per-expert probabilities, the top K experts are chosen, and the output is their weighted sum. Each token uses only K/N_E of the expert parameters: under 0.1% with N_E = 2048 and K = 2. The Switch Transformer paper pushed parameters to about 1.6 trillion while each token visits only one expert, so per-token compute is far below a dense model of the same size. Many models put MoE only in some layers (e.g. every other one).</p>
+  <div class="formula">y = Σ_{i ∈ TopK(p)} p_i · E_i(x), &nbsp; p = softmax(x · W_r)</div>
+  <h3><span class="zh">为什么需要第四个维度 EP</span><span class="en">Why a fourth dimension, EP</span></h3>
+  <p class="zh">DP 要求每卡一份完整模型，万亿参数的专家集合复制不起；而且每个专家的梯度只来自路由到它的 token。EP 把专家分到不同卡：① 初始化时把 N_E 个专家均匀分配；② Router 选专家后用 <b>All-to-All</b> 把 token 发到专家所在卡（dispatch）；③ 各卡本地计算专家；④ 再一次 <b>All-to-All</b> 把结果发回原卡加权合并（combine）。前向两次、反向两次 All-to-All，对双向带宽和拥塞敏感。DeepSeek-V3 技术报告指出，跨节点专家并行让计算与通信之比接近 1:1，因此专门设计了 DualPipe 等手段来重叠 All-to-All。</p>
+  <p class="en">DP needs a full model per GPU, and a trillion-parameter expert set can't be replicated; besides, each expert's gradient comes only from tokens routed to it. EP spreads experts across GPUs: ① assign the N_E experts evenly at init; ② after routing, <b>All-to-All</b> sends tokens to the GPUs hosting their experts (dispatch); ③ each GPU computes its experts locally; ④ another <b>All-to-All</b> returns results for weighted merging (combine). Two All-to-Alls forward and two backward, sensitive to bisection bandwidth and congestion. The DeepSeek-V3 report notes that cross-node expert parallelism pushed the computation-to-communication ratio to about 1:1, which is why it designed DualPipe and other tricks to overlap the All-to-All.</p>
+  <h3><span class="zh">负载均衡三板斧</span><span class="en">Three load-balancing tools</span></h3>
+  <ul class="zh">
+    <li><b>辅助损失</b>：L_aux = α · N_E · Σ f_i · P_i，f_i 是专家 i 实际被选中的比例，P_i 是 Router 给它的平均概率。分布越均匀越小。</li>
+    <li><b>专家容量</b>：capacity = CF × (tokens × K / N_E)。超出的 token 被丢弃（只走残差）或溢出到别的专家。CF 太小丢得多，太大限不住。</li>
+    <li><b>无辅助损失的偏置调节</b>：DeepSeek-V3 给每个专家一个只用于选专家的偏置，按负载动态加减，以减少辅助损失对模型质量的干扰；另外还可以监控负载、把热门专家复制或迁移到空闲卡上。</li>
+    <li>Switch Transformer 取 K = 1：路由更简单、每个专家拿到的 batch 更大、通信更少；论文还用“选择性精度”（Router 内部用 FP32 计算）让稀疏模型在 BF16 下稳定训练。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Auxiliary loss</b>: L_aux = α · N_E · Σ f_i · P_i, where f_i is the fraction of tokens actually sent to expert i and P_i its mean router probability. Smaller when the load is even.</li>
+    <li><b>Expert capacity</b>: capacity = CF × (tokens × K / N_E). Extra tokens are dropped (residual only) or spill to other experts. Too small a CF drops too much; too large doesn't limit anything.</li>
+    <li><b>Auxiliary-loss-free bias</b>: DeepSeek-V3 adds a per-expert bias used only for expert selection and nudges it up or down with the observed load, reducing the quality cost of an auxiliary loss; you can also monitor load and replicate or move hot experts to idle GPUs.</li>
+    <li>Switch Transformer uses K = 1: simpler routing, larger per-expert batches, less communication; the paper also used selective precision (the router computes in FP32) to train sparse models stably in BF16.</li>
+  </ul>
+  <h3><span class="zh">框架</span><span class="en">Frameworks</span></h3>
+  <p class="zh">DeepSpeed-MoE 可以把 EP 与数据并行、ZeRO、张量并行和 Offload 组合；Megatron-Core 也提供 <code>--expert-model-parallel-size</code>。GShard 较早把 MoE + 自动分片用到 6000 亿参数的翻译模型。注意：EP 往往和 DP 维度折叠复用，不能简单写成 world = DP×TP×PP×EP，要让框架打印各 process group 核对。</p>
+  <p class="en">DeepSpeed-MoE can combine EP with data parallelism, ZeRO, tensor parallelism and offload; Megatron-Core offers <code>--expert-model-parallel-size</code>. GShard was an early system applying MoE + automatic sharding to a 600B-parameter translation model. Note: EP usually folds into the DP dimension, so world ≠ DP×TP×PP×EP in general; have the framework print every process group and check.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：一层 MoE 的账</span><span class="en">Example: the bill for one MoE layer</span></h2>
+  <p class="zh"><b>参数 vs 计算</b>：Mixtral 8×7B（公开数据）总参数约 46.7B，每个 token 只激活 2 个专家，激活参数约 12.9B，所以单 token 计算量接近一个 13B 的 Dense 模型，显存却要装下 47B。</p>
+  <p class="en"><b>Params vs compute</b>: Mixtral 8×7B (public figures) has about 46.7B parameters in total, but each token activates only 2 experts, about 12.9B, so per-token compute is close to a 13B dense model while memory must hold 47B.</p>
+  <p class="zh"><b>All-to-All 流量</b>（示意，取 Mixtral 的形状：h = 4096、8 个专家、K = 2）：每卡每微批 8192 个 token，BF16。dispatch 发出 8192 × 2 × 4096 × 2 B ≈ <b>268 MB</b>，combine 同样多；前向 + 反向共 4 次，约 <b>1.07 GB / 层 / 微批</b>（EP = 8 时其中约 7/8 离开本卡）。按跨机有效约 40 GB/s 估算，约 23 ms 一层，几十层叠起来非常可观，所以要把 EP 组尽量放在高带宽域、和计算重叠。</p>
+  <p class="en"><b>All-to-All traffic</b> (illustrative, Mixtral's shape: h = 4096, 8 experts, K = 2): 8192 tokens per GPU per micro-batch, BF16. Dispatch sends 8192 × 2 × 4096 × 2 B ≈ <b>268 MB</b> and combine as much again; 4 of them forward + backward, about <b>1.07 GB per layer per micro-batch</b> (with EP = 8 about 7/8 leaves the GPU). At about 40 GB/s effective cross-node that is about 23 ms per layer, which adds up over dozens of layers. So keep EP groups in high-bandwidth domains and overlap with compute.</p>
+  <p class="zh"><b>容量</b>：8192 × 2 / 8 个专家 = 平均每个专家 2048 个 token；CF = 1.25 时上限 2560，超过的被丢弃。也有“不丢 token”（dropless）的实现，用变长分组 GEMM 吃下不均匀的负载，代价是更难控制尾延迟。</p>
+  <p class="en"><b>Capacity</b>: 8192 × 2 / 8 experts = 2048 tokens per expert on average; with CF = 1.25 the cap is 2560 and the rest are dropped. Dropless implementations instead absorb uneven loads with variable-size grouped GEMMs, at the cost of harder-to-control tail latency.</p>
+  <pre><code>from deepspeed.moe.layer import MoE
+moe_layer = MoE(hidden_size=4096, expert=ffn,
+                num_experts=32,   # 32 expert stations
+                ep_size=4,        # spread over 4 GPUs, 8 each
+                k=2,              # each token visits 2 experts
+                capacity_factor=1.25)
+# output, l_aux, exp_counts = moe_layer(hidden_states); add l_aux to the loss
+
+# what the router does (sketch)
+logits = x @ W_r                         # [tokens, num_experts]
+probs = logits.softmax(-1)
+topv, topi = probs.topk(2, dim=-1)       # 2 experts per token
+f = one_hot(topi, E).float().mean((0, 1))  # fraction routed to each expert
+P = probs.mean(0)                        # mean router probability
+aux_loss = alpha * E * (f * P).sum()     # pushes routing toward balance</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>只看平均负载。</b>同步训练由最忙的卡决定，要看每卡 token 数的最大值 / P99 和 All-to-All 耗时。</li>
+    <li><b>以为 MoE 省显存。</b>省的是计算，全部专家参数（和优化器状态）都要放得下。</li>
+    <li><b>容量因子随手设。</b>太小大量丢 token 影响质量，太大起不到限流作用。</li>
+    <li><b>把 EP 组跨慢链路铺开。</b>All-to-All 对双向带宽和拥塞极敏感。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Watching only the mean load.</b> Synchronous training waits for the busiest GPU; track the max / P99 tokens per GPU and All-to-All time.</li>
+    <li><b>Thinking MoE saves memory.</b> It saves compute; all expert parameters (and optimizer states) still have to fit.</li>
+    <li><b>Picking the capacity factor casually.</b> Too small drops many tokens and hurts quality; too large doesn't limit anything.</li>
+    <li><b>Spreading an EP group over slow links.</b> All-to-All is very sensitive to bisection bandwidth and congestion.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：EP 的通信模式是什么？为什么比 DP 难优化？</span><span class="en">Interview: what is EP's communication pattern, and why is it harder than DP's?</span></summary><div>
+    <p class="zh">每个 MoE 层前向是 dispatch + combine 两次 All-to-All，反向再两次。每张卡都要和所有其他卡交换数据，且每次的数据量由路由结果动态决定、各卡不均；它位于两次计算之间的关键路径上，不像 DP 的梯度 All-Reduce 可以按 bucket 与反向自然重叠。优化手段：拓扑感知放置专家、分层 All-to-All、与专家计算分块流水重叠、限制每 token 跨节点数。</p>
+    <p class="en">Each MoE layer does two All-to-Alls forward (dispatch + combine) and two backward. Every GPU exchanges data with every other, the sizes depend on routing and vary per GPU, and the exchange sits on the critical path between two computations, unlike DP's gradient All-Reduce which overlaps naturally with backward via buckets. Remedies: topology-aware expert placement, hierarchical All-to-All, chunked pipelining with expert compute, and limiting how many nodes each token may visit.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：什么是路由坍塌？怎么防？</span><span class="en">Interview: what is routing collapse and how do you prevent it?</span></summary><div>
+    <p class="zh">Router 越选某个专家，它训练得越好，又更容易被选中，最终大部分 token 涌向少数专家，其余专家“饿死”。防法：辅助负载均衡损失、专家容量与 token 丢弃、Router 加噪声 / z-loss 稳定 logits，以及无辅助损失的偏置调节方案。</p>
+    <p class="en">The more the router picks an expert, the better that expert trains and the more it gets picked, until most tokens flood a few experts and the rest starve. Prevent it with the auxiliary balancing loss, expert capacity with token dropping, router noise / z-loss to stabilise logits, and auxiliary-loss-free bias adjustment schemes.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">MoE + EP = 调度员把每件货只送 2 个专科工位，工位分散在各分厂，货要坐两趟全员互发的物流车（All-to-All）；最怕某个工位排长队，全场都得等它。</p>
+  <p class="en">MoE + EP = a dispatcher sends each item to just 2 specialist stations spread across plants, each item rides two everyone-to-everyone trucks (All-to-All), and the worst case is one crowded station that the whole site waits for.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="moe-kernels,moe-inference,collectives,hybrid-parallel,data-parallel,deepseek-case"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/2101.03961">Switch Transformers: Scaling to Trillion Parameter Models with Simple and Efficient Sparsity</a> — W. Fedus, B. Zoph, N. Shazeer, 2021</li><li><a href="https://arxiv.org/abs/2006.16668">GShard: Scaling Giant Models with Conditional Computation and Automatic Sharding</a> — D. Lepikhin et al., 2020</li><li><a href="https://arxiv.org/abs/2201.05596">DeepSpeed-MoE: Advancing Mixture-of-Experts Inference and Training</a> — S. Rajbhandari et al., 2022</li><li><a href="https://arxiv.org/abs/2401.04088">Mixtral of Experts</a> — A. Q. Jiang et al., Mistral AI, 2024</li><li><a href="https://arxiv.org/abs/2412.19437">DeepSeek-V3 Technical Report</a> — DeepSeek-AI, 2024</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const cols = ['#1d5fd6', '#0f8a8a', '#7a3fd1', '#c2410c'];
+  const gpus = document.getElementById('gpus'), a2a = document.getElementById('a2a'), cpsG = document.getElementById('cps');
+  const loadsG = document.getElementById('loads'), st = document.getElementById('st');
+  const GX = i => 14 + i * 220, CAP = 5;
+  const tokXY = t => [GX(Math.floor(t / 4)) + 36 + (t % 4) * 46, 74];
+  const stXY = e => [GX(Math.floor(e / 2)) + 6 + (e % 2) * 102, 236];
+  // skewed routing (expert 2 is popular) and a balanced one
+  const skew = [[2, 0], [2, 5], [1, 3], [2, 6], [0, 4], [2, 7], [3, 5], [2, 1], [6, 0], [2, 4], [5, 3], [7, 6], [2, 0], [1, 4], [3, 7], [5, 6]];
+  const bal = Array.from({ length: 16 }, (_, t) => [t % 8, (t + 3) % 8]);
+  const slots = route => {   // copy index -> [expert, slot]
+    const cnt = Array(8).fill(0), out = [];
+    route.forEach((pair, t) => pair.forEach((e, k) => { out[t * 2 + k] = [e, cnt[e]++]; }));
+    return { out, cnt };
+  };
+  const SK = slots(skew), BA = slots(bal);
+  const slotXY = (e, k) => { const [x, y] = stXY(e); return [x + 16 + (k % 4) * 20, y + 52 + Math.floor(k / 4) * 22]; };
+  // draw GPUs, token trays, routers, stations
+  const tokC = [], tags = [], stCount = [], stBox = [];
+  for (let i = 0; i < 4; i++) {
+    const x = GX(i);
+    S('rect', { x, y: 18, width: 210, height: 366, rx: 12, fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-dasharray': '6 5', opacity: .5 }, gpus);
+    S('text', { x: x + 10, y: 38, 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: 'GPU ' + i }, gpus);
+    S('rect', { x: x + 52, y: 122, width: 106, height: 26, rx: 13, fill: '#22313f' }, gpus);
+    S('text', { x: x + 105, y: 140, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#ffc400', text: 'router top-2' }, gpus);
+    for (let k = 0; k < 2; k++) {
+      const e = i * 2 + k, [sx, sy] = stXY(e);
+      stBox.push(S('rect', { x: sx, y: sy, width: 96, height: 108, rx: 8, fill: '#15803d', opacity: .12, stroke: '#15803d', 'stroke-width': 1.5 }, gpus));
+      S('text', { x: sx + 8, y: sy + 20, 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: 'E' + e }, gpus);
+      stCount.push(S('text', { class: 'fade', x: sx + 88, y: sy + 20, 'text-anchor': 'end', 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: '' }, gpus));
+      for (let s = 0; s < 8; s++) {
+        const [px, py] = slotXY(e, s);
+        S('circle', { cx: px, cy: py, r: 8, fill: 'none', stroke: s < CAP ? '#9aa6b2' : '#d93a1f', 'stroke-dasharray': s < CAP ? '' : '3 2', opacity: .6 }, gpus);
+      }
+    }
+  }
+  for (let t = 0; t < 16; t++) {
+    const [x, y] = tokXY(t);
+    tokC.push(S('circle', { cx: x, cy: y, r: 15, fill: cols[Math.floor(t / 4)], stroke: '#1b2026', 'stroke-width': 1, style: 'transition:fill .5s' }, gpus));
+    S('text', { x, y: y + 5, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: '#fff', text: 't' + t }, gpus);
+    tags.push(S('text', { class: 'fade', x, y: y + 34, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: '' }, gpus));
+  }
+  // All-to-All band
+  for (let a = 0; a < 4; a++) for (let b = 0; b < 4; b++) {
+    const x1 = GX(a) + 105, x2 = GX(b) + 105;
+    S('path', { class: 'flow', d: `M${x1} 152 C ${x1} 190, ${x2} 186, ${x2} 226`, stroke: '#15803d', 'stroke-width': 1.6, fill: 'none', opacity: .7, 'marker-end': 'url(#epah)' }, a2a);
+  }
+  S('rect', { x: 360, y: 181, width: 180, height: 22, rx: 11, style: 'fill:var(--bg)', opacity: .92 }, a2a);
+  const a2aT = S('text', { x: 450, y: 197, 'text-anchor': 'middle', 'font-size': 14, 'font-weight': 700, fill: '#15803d', text: 'All-to-All' }, a2a);
+  // copies
+  const cps = [];
+  for (let c = 0; c < 32; c++) {
+    const g = S('g', { class: 'cp' }, cpsG);
+    S('circle', { cx: 0, cy: 0, r: 7, fill: cols[Math.floor(c / 8)], stroke: '#fff', 'stroke-width': 1.5 }, g);
+    cps.push(g);
+  }
+  // per-GPU load bars
+  const ldBar = [], ldT = [];
+  for (let i = 0; i < 4; i++) {
+    const x = GX(i);
+    S('text', { x: x + 6, y: 412, 'font-size': 12, fill: 'currentColor', text: 'load' }, loadsG);
+    S('rect', { x: x + 40, y: 401, width: 140, height: 14, rx: 3, fill: '#9aa6b2', opacity: .25 }, loadsG);
+    ldBar.push(S('rect', { class: 'ld', x: x + 40, y: 401, width: 140, height: 14, rx: 3, fill: '#15803d' }, loadsG));
+    ldT.push(S('text', { x: x + 186, y: 413, 'font-size': 12, 'font-weight': 700, fill: 'currentColor', text: '' }, loadsG));
+  }
+  const steps = [
+    { zh: '一层 MoE：8 个专家工位（每个是一个 FFN）分在 4 张 GPU 上，每卡 2 个（EP = 4）。每卡手上有 4 个 token。', en: 'One MoE layer: 8 expert stations (each an FFN) spread over 4 GPUs, 2 per GPU (EP = 4). Each GPU holds 4 tokens.' },
+    { zh: '调度员（Router）给每个 token 算 8 个专家的概率，挑最高的 2 个（Top-2）。注意 E2 被选得特别多。', en: 'The router scores all 8 experts for each token and picks the top 2. Notice how often E2 is chosen.' },
+    { zh: 'Dispatch：一次 All-to-All，把 32 份副本发往专家所在的 GPU。每张卡既向所有卡发，也从所有卡收。', en: 'Dispatch: one All-to-All ships the 32 copies to the GPUs hosting their experts. Every GPU sends to and receives from every other.' },
+    { zh: '专家计算：E2 排了 7 个，其他多数 3～4 个。GPU 1 负载最高，其他卡算完只能等它（straggler）。', en: 'Expert compute: E2 has a queue of 7, most others 3–4. GPU 1 carries the most load and the rest wait for it (straggler).' },
+    { zh: '容量上限：capacity = 1.25 × 32 / 8 = 5。E2 多出的 2 个 token 被丢弃（只走残差连接），换来负载被限住。', en: 'Capacity limit: capacity = 1.25 × 32 / 8 = 5. E2\'s 2 extra tokens are dropped (residual path only) in exchange for a bounded load.' },
+    { zh: 'Combine：第二次 All-to-All 把结果发回原 GPU，按 Router 概率加权求和：y = Σ p_i · E_i(x)。', en: 'Combine: a second All-to-All returns results to their home GPU, where they are blended by router probability: y = Σ p_i · E_i(x).' },
+    { zh: '辅助负载均衡损失让 Router 学着分散：每个专家都分到 4 个，4 张卡负载相同，没人拖后腿。', en: 'The auxiliary balancing loss teaches the router to spread out: every expert gets 4, all 4 GPUs carry equal load, nobody lags.' }
+  ];
+  const render = i => {
+    const R = i === 6 ? BA : SK, route = i === 6 ? bal : skew;
+    tags.forEach((t, k) => { t.textContent = 'E' + route[k][0] + ',E' + route[k][1]; t.classList.toggle('hide', i < 1 || i === 5); });
+    const atExpert = i >= 2 && i !== 5;
+    cps.forEach((g, c) => {
+      const t = c >> 1, [e, k] = R.out[c];
+      const drop = i === 4 && k >= CAP;
+      let x, y;
+      if (atExpert) [x, y] = slotXY(e, k); else [x, y] = tokXY(t);
+      if (i === 5) { x += (c % 2 ? 9 : -9); y += 27; }
+      g.style.transform = `translate(${x}px,${y}px)`;
+      g.classList.toggle('hide', i < 2 || (i === 5 && k >= CAP));
+      g.querySelector('circle').setAttribute('fill', drop ? '#d93a1f' : cols[Math.floor(t / 4)]);
+      g.style.opacity = drop ? .45 : '';
+    });
+    tokC.forEach((c, t) => c.setAttribute('fill', i === 5 ? '#15803d' : cols[Math.floor(t / 4)]));
+    a2a.classList.toggle('hide', !(i === 2 || i === 5));
+    a2aT.textContent = i === 5 ? 'All-to-All combine' : 'All-to-All dispatch';
+    stCount.forEach((t, e) => {
+      const n = R.cnt[e], shown = i === 4 ? Math.min(n, CAP) : n;
+      t.textContent = shown; t.classList.toggle('hide', !(i >= 3 && i !== 5));
+      t.setAttribute('fill', n > CAP && i !== 6 ? '#d93a1f' : 'currentColor');
+    });
+    stBox.forEach((b, e) => b.setAttribute('stroke', (i === 3 || i === 4) && R.cnt[e] > CAP ? '#d93a1f' : '#15803d'));
+    for (let g = 0; g < 4; g++) {
+      let l = R.cnt[2 * g] + R.cnt[2 * g + 1];
+      if (i === 4) l = Math.min(R.cnt[2 * g], CAP) + Math.min(R.cnt[2 * g + 1], CAP);
+      const on = i >= 3 && i !== 5;
+      ldBar[g].style.transform = `scaleX(${on ? l / 12 : 0})`;
+      ldBar[g].setAttribute('fill', l >= 10 && i === 3 ? '#d93a1f' : '#15803d');
+      ldT[g].textContent = on ? l : '';
+    }
+    st.textContent = ['8 experts, EP = 4, top-2', 'router: softmax(x·W_r) → top-2', 'dispatch: everyone → everyone', 'busiest GPU sets the step time', 'capacity = CF × tokens × k / E = 5', 'y = Σ p_i · E_i(x)', 'aux loss → balanced: 4 per expert'][i];
+  };
+  FA.player('#a1', { steps, render, interval: 3200 });
+}
+</script>
+</body>
+</html>

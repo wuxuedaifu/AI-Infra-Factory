@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kernel 与线程层级 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .blk{transform-origin:0 0;transition:transform .9s cubic-bezier(.4,.1,.2,1),opacity .5s}
+#a1 .order{transition:transform 1s cubic-bezier(.4,.1,.2,1),opacity .4s}
+#a1 .cell{transition:fill .5s}
+#a1 .arrow{transition:opacity .4s}
+#a1 .w{transition:fill .4s}
+#a1 .hide{opacity:0}
+</style>
+</head>
+<body data-topic="cuda-kernel">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">老板（CPU）手里有一百万对数字要相加。自己算太慢，于是写了一张<b>工单</b>：“每个工人把第 i 对数加起来，写到第 i 格”。他把工单交给 GPU 工厂，然后<b>转身就去忙别的事</b>，不在门口等。</p>
+    <p class="zh">工厂把一百万个工人按 256 人一组编成<b>班组（Block）</b>，班组被派到各个<b>车间（SM）</b>。车间里每 32 人一排，<b>齐步走</b>（Warp）。每个工人看一眼胸牌上的编号，就知道该去仓库第几格取料。所有人干的是同一件事，只是手里的料不同。</p>
+    <p class="en">The boss (the CPU) has a million pairs of numbers to add. Doing it alone is slow, so the boss writes a <b>work order</b>: “worker i, add pair i and write it to slot i”. The boss hands it to the GPU factory and <b>walks off to do other work</b> instead of waiting at the gate.</p>
+    <p class="en">The factory groups the million workers into <b>crews (blocks)</b> of 256 and sends each crew to a <b>workshop (SM)</b>. Inside, workers march in rows of 32 that move <b>in lockstep</b> (a warp). Each worker reads the number on their badge to know which warehouse slot to fetch. Everyone does the same job, just on different material.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>GPU / CUDA</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">老板下发一张工单</span><span class="en">Boss issues a work order</span></td><td>CPU launch kernel <code>&lt;&lt;&lt;grid, block&gt;&gt;&gt;</code></td><td><span class="zh">异步：下完单立刻返回</span><span class="en">Asynchronous: returns at once</span></td></tr>
+      <tr><td><span class="zh">工单内容</span><span class="en">What the order says</span></td><td><code>__global__</code> kernel <span class="zh">函数</span><span class="en">function</span></td><td><span class="zh">所有线程跑同一段代码</span><span class="en">Every thread runs the same code</span></td></tr>
+      <tr><td><span class="zh">工人</span><span class="en">One worker</span></td><td>Thread</td><td><span class="zh">处理一份数据</span><span class="en">Handles one piece of data</span></td></tr>
+      <tr><td><span class="zh">32 人一排，齐步走</span><span class="en">Row of 32 in lockstep</span></td><td>Warp</td><td><span class="zh">硬件真正调度的单位</span><span class="en">The unit hardware actually schedules</span></td></tr>
+      <tr><td><span class="zh">班组（最多 1024 人）</span><span class="en">A crew (≤ 1024 people)</span></td><td>Block</td><td><span class="zh">同组可共用工作台、可集合</span><span class="en">Shares a workbench, can sync</span></td></tr>
+      <tr><td><span class="zh">这张工单的全部班组</span><span class="en">All crews on this order</span></td><td>Grid</td><td><span class="zh">班组之间互不等待</span><span class="en">Crews don't wait for each other</span></td></tr>
+      <tr><td><span class="zh">车间（A100 有 108 个）</span><span class="en">Workshop (108 on an A100)</span></td><td>SM</td><td><span class="zh">一个班组整组进同一车间</span><span class="en">A whole block lands on one SM</span></td></tr>
+      <tr><td><span class="zh">胸牌编号</span><span class="en">Badge number</span></td><td><code>blockIdx.x * blockDim.x + threadIdx.x</code></td><td><span class="zh">决定去哪一格取料</span><span class="en">Decides which slot to fetch</span></td></tr>
+      <tr><td><span class="zh">工人的手 / 工作台 / 大仓库</span><span class="en">Hands / workbench / warehouse</span></td><td><span class="zh">寄存器 / Shared Memory / 全局内存 HBM</span><span class="en">Registers / shared memory / global HBM</span></td><td><span class="zh">越近越快，越远越大</span><span class="en">Closer is faster, farther is bigger</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：一张工单的一生</span><span class="en">Animation: the life of one work order</span></h2>
+  <p class="zh">简化版：32 个元素，4 个 Block，每个 Block 8 个线程，2 个车间。点“播放”或逐步查看。</p>
+  <p class="en">Simplified: 32 elements, 4 blocks of 8 threads, 2 workshops. Press Play or step through.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 430" role="img" aria-label="CUDA kernel launch animation">
+      <defs>
+        <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#d93a1f"/></marker>
+      </defs>
+      <!-- boss / CPU -->
+      <g>
+        <rect x="20" y="24" width="120" height="92" rx="10" fill="#22313f"/>
+        <circle cx="80" cy="56" r="16" fill="#ffc400"/>
+        <rect x="58" y="76" width="44" height="26" rx="8" fill="#ffc400"/>
+        <text x="80" y="136" text-anchor="middle" font-size="15" font-weight="700" fill="currentColor">CPU</text>
+      </g>
+      <!-- work order -->
+      <g class="order" id="ord">
+        <rect x="160" y="36" width="150" height="66" rx="4" fill="#fff8d6" stroke="#1b2026"/>
+        <text x="172" y="58" font-size="13" fill="#1b2026">vectorAdd</text>
+        <text x="172" y="78" font-size="13" fill="#1b2026">&lt;&lt;&lt;4, 8&gt;&gt;&gt;</text>
+        <text x="172" y="94" font-size="11" fill="#5b6570">C[i]=A[i]+B[i]</text>
+      </g>
+      <!-- SMs -->
+      <g id="sms"></g>
+      <!-- blocks -->
+      <g id="blks"></g>
+      <!-- HBM -->
+      <g id="hbm"></g>
+      <g id="arrows"></g>
+      <text id="idx" x="450" y="253" text-anchor="middle" font-size="15" font-weight="700" fill="#d93a1f"></text>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>Kernel</b> 是用 <code>__global__</code> 声明、由 CPU 启动、在 GPU 上执行的函数。一次启动会创建成千上万个线程，它们执行<b>同一段代码</b>，靠各自的编号处理<b>不同的数据</b>，这就是 SIMT（单指令多线程）。</p>
+  <p class="en">A <b>kernel</b> is a function marked <code>__global__</code>, launched by the CPU and executed on the GPU. One launch creates thousands of threads that run the <b>same code</b> and use their own index to work on <b>different data</b>. This is SIMT (single instruction, multiple threads).</p>
+  <h3><span class="zh">三级组织</span><span class="en">Three levels</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">层级</span><span class="en">Level</span></th><th><span class="zh">是什么</span><span class="en">What it is</span></th><th><span class="zh">能怎么协作</span><span class="en">How it cooperates</span></th><th><span class="zh">同步</span><span class="en">Sync</span></th></tr></thead>
+    <tbody>
+      <tr><td>Thread</td><td><span class="zh">最小执行单元</span><span class="en">Smallest unit of execution</span></td><td><span class="zh">私有寄存器</span><span class="en">Private registers</span></td><td>—</td></tr>
+      <tr><td>Block</td><td><span class="zh">≤1024 个线程，整体放在一个 SM 上</span><span class="en">≤1024 threads, placed on one SM</span></td><td>Shared Memory</td><td><code>__syncthreads()</code></td></tr>
+      <tr><td>Grid</td><td><span class="zh">一次启动的所有 Block</span><span class="en">All blocks of one launch</span></td><td><span class="zh">只能经由全局内存</span><span class="en">Only through global memory</span></td><td><span class="zh">kernel 结束</span><span class="en">Kernel end</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">关键事实</span><span class="en">Key facts</span></h3>
+  <ul class="zh">
+    <li>CPU 和 GPU 各有自己的内存，kernel 只能直接读写<b>显存</b>，数据要先 <code>cudaMemcpy</code> 过去。</li>
+    <li>启动是<b>异步</b>的：<code>&lt;&lt;&lt;&gt;&gt;&gt;</code> 立刻返回，要等结果需 <code>cudaDeviceSynchronize()</code> 或拷回时隐式同步。</li>
+    <li>Block 之间执行顺序<b>不保证</b>，所以同一个程序能在 10 个 SM 或 132 个 SM 的卡上都跑，卡越大越快。</li>
+    <li>硬件真正的调度单位是 <b>Warp（32 线程）</b>，所以 Block 大小最好是 32 的倍数，常用 128 或 256。</li>
+  </ul>
+  <ul class="en">
+    <li>CPU and GPU have separate memories. A kernel can only touch <b>device memory</b>, so data is copied over first with <code>cudaMemcpy</code>.</li>
+    <li>Launches are <b>asynchronous</b>: <code>&lt;&lt;&lt;&gt;&gt;&gt;</code> returns at once. Wait with <code>cudaDeviceSynchronize()</code>, or implicitly when copying results back.</li>
+    <li>Block order is <b>not guaranteed</b>, which is why one program runs on a GPU with 10 SMs or 132 SMs and simply gets faster on the bigger one.</li>
+    <li>The hardware really schedules <b>warps of 32</b>, so block sizes should be multiples of 32; 128 or 256 are common.</li>
+  </ul>
+  <div class="formula">idx = blockIdx.x × blockDim.x + threadIdx.x</div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：向量加法</span><span class="en">Example: vector add</span></h2>
+  <pre><code>__global__ void vectorAdd(const float* A, const float* B, float* C, int N) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;   // my badge number
+    if (idx &lt; N) C[idx] = A[idx] + B[idx];             // last crew may have extra people
+}
+
+int N = 1000000;
+int threads = 256;                          // people per crew
+int blocks  = (N + threads - 1) / threads;  // round up: 3907 crews
+vectorAdd&lt;&lt;&lt;blocks, threads&gt;&gt;&gt;(d_A, d_B, d_C, N);   // returns immediately
+cudaDeviceSynchronize();                    // now wait for the factory</code></pre>
+  <p class="zh">算一算：N = 1,000,000，每组 256 人，需要 ⌈1,000,000 / 256⌉ = <b>3907</b> 个班组，共 1,000,192 个工人。最后一组多出 192 人，<code>if (idx &lt; N)</code> 让他们<b>站着别动</b>，否则会写到仓库外面（越界）。</p>
+  <p class="en">Do the sum: N = 1,000,000 with 256 per crew needs ⌈1,000,000 / 256⌉ = <b>3907</b> crews, 1,000,192 workers in total. The last crew has 192 extra people; <code>if (idx &lt; N)</code> tells them to <b>stand still</b>, otherwise they would write past the end of the array.</p>
+  <p class="zh">例如第 3 号班组（blockIdx.x = 3）里的第 5 号工人（threadIdx.x = 5）：idx = 3 × 256 + 5 = <b>773</b>，他负责 <code>C[773] = A[773] + B[773]</code>。</p>
+  <p class="en">For example, worker 5 (threadIdx.x = 5) in crew 3 (blockIdx.x = 3): idx = 3 × 256 + 5 = <b>773</b>, so they compute <code>C[773] = A[773] + B[773]</code>.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>忘了边界检查。</b>N 不是 Block 大小的整数倍时，多出来的线程会越界写。</li>
+    <li><b>以为 launch 完结果就有了。</b>启动是异步的；用 CPU 计时不加同步，测到的只是“下单时间”。</li>
+    <li><b>Block 设成 100 这种非 32 倍数。</b>最后一个 warp 只有 4 人干活，28 个位置空转。</li>
+    <li><b>想让不同 Block 互相等待。</b>Block 之间没有普通的同步手段，需要拆成两个 kernel 或用协作组。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>No bounds check.</b> When N isn't a multiple of the block size, the extra threads write out of bounds.</li>
+    <li><b>Assuming results exist right after launch.</b> Launches are async; timing on the CPU without a sync measures only “placing the order”.</li>
+    <li><b>A block size like 100.</b> The last warp has 4 busy threads and 28 idle lanes.</li>
+    <li><b>Making blocks wait for each other.</b> There's no ordinary cross-block sync; split into two kernels or use cooperative groups.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：为什么 Block 之间不能直接同步？</span><span class="en">Interview: why can't blocks synchronize with each other?</span></summary><div>
+    <p class="zh">因为 Block 的数量可以远多于 SM 能同时容纳的数量，后面的 Block 要等前面的跑完才能上车间。如果早上车间的 Block 等一个还没上车间的 Block，就会死锁。正因为 Block 互相独立，同一份程序才能自动扩展到更多 SM 的 GPU 上。</p>
+    <p class="en">There can be far more blocks than the SMs can hold at once; later blocks only start when earlier ones finish. If a running block waited on one that hasn't been scheduled yet, it would deadlock. Because blocks are independent, the same program scales automatically to GPUs with more SMs.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：Block 大小怎么选？</span><span class="en">Interview: how do you pick a block size?</span></summary><div>
+    <p class="zh">取 32 的倍数（常用 128/256）；再看每线程寄存器和 Shared Memory 用量对 occupancy 的影响，最后用实测（Nsight Compute）定。</p>
+    <p class="en">Use a multiple of 32 (128 or 256 are typical); check how registers and shared memory per thread limit occupancy; then measure with Nsight Compute.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">Kernel 是一张工单：老板下单就走，工人按胸牌编号各取一份料，32 人一排齐步干。</p>
+  <p class="en">A kernel is a work order: the boss drops it and leaves, each worker uses their badge number to grab one piece, and rows of 32 work in lockstep.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="gpu-arch,warp-simt,memory-hierarchy,occupancy,coalescing"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/">CUDA C++ Programming Guide</a> — NVIDIA</li><li><a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/">CUDA C++ Best Practices Guide</a> — NVIDIA</li><li><a href="https://developer.nvidia.com/blog/even-easier-introduction-cuda/">An Even Easier Introduction to CUDA</a> — Mark Harris, NVIDIA Technical Blog</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const sms = document.getElementById('sms'), blks = document.getElementById('blks');
+  const hbm = document.getElementById('hbm'), arrows = document.getElementById('arrows');
+  const idxT = document.getElementById('idx'), ord = document.getElementById('ord');
+  const colors = ['#1d5fd6', '#0f8a8a', '#7a3fd1', '#c2410c'];
+  // two SM workshops
+  [[340, 'SM 0'], [620, 'SM 1']].forEach(([x, n]) => {
+    S('rect', { x: x - 10, y: 24, width: 250, height: 210, rx: 12, fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-dasharray': '6 5', opacity: .5 }, sms);
+    S('text', { x: x, y: 46, 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: n }, sms);
+  });
+  // home spots (row under the CPU) and SM spots for each block
+  const home = b => [24 + b * 72, 170];
+  const spot = b => [b < 2 ? 340 : 620, 60 + (b % 2) * 86];
+  const blocks = [];
+  for (let b = 0; b < 4; b++) {
+    const g = S('g', { class: 'blk' }, blks);
+    S('rect', { x: 0, y: 0, width: 230, height: 74, rx: 8, fill: colors[b], opacity: .14, stroke: colors[b] }, g);
+    S('text', { x: 8, y: 17, 'font-size': 12, 'font-weight': 700, fill: colors[b], text: 'Block ' + b }, g);
+    const ws = [];
+    for (let t = 0; t < 8; t++) {
+      const c = S('circle', { class: 'w', cx: 18 + t * 27, cy: 48, r: 10, fill: '#ffffff', stroke: colors[b], 'stroke-width': 2 }, g);
+      S('text', { x: 18 + t * 27, y: 52, 'text-anchor': 'middle', 'font-size': 10, fill: '#1b2026', text: t }, g);
+      ws.push(c);
+    }
+    blocks.push({ g, ws });
+  }
+  // HBM warehouse: A, B, C rows of 32 cells
+  const cells = { A: [], B: [], C: [] };
+  S('rect', { x: 20, y: 262, width: 860, height: 156, rx: 10, fill: '#22313f', opacity: .08 }, hbm);
+  S('text', { x: 30, y: 282, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'HBM / global memory' }, hbm);
+  ['A', 'B', 'C'].forEach((r, ri) => {
+    S('text', { x: 34, y: 312 + ri * 38, 'font-size': 15, 'font-weight': 700, fill: 'currentColor', text: r }, hbm);
+    for (let i = 0; i < 32; i++) {
+      const b = Math.floor(i / 8);
+      cells[r].push(S('rect', { class: 'cell', x: 58 + i * 25.5, y: 296 + ri * 38, width: 22, height: 24, rx: 3, fill: r === 'C' ? '#ffffff' : colors[b], 'fill-opacity': r === 'C' ? 1 : .35, stroke: '#9aa6b2' }, hbm));
+    }
+  });
+  // arrows for step "fetch": from cells of block 3 thread 5 to worker
+  const a1 = S('path', { class: 'arrow', d: '', stroke: '#d93a1f', 'stroke-width': 2.5, fill: 'none', 'marker-end': 'url(#ah)' }, arrows);
+  const a2 = S('path', { class: 'arrow', d: '', stroke: '#d93a1f', 'stroke-width': 2.5, fill: 'none', 'marker-end': 'url(#ah)' }, arrows);
+  const place = (b, [x, y], sc) => { blocks[b].g.style.transform = `translate(${x}px,${y}px) scale(${sc})`; };
+  const setW = (fn) => blocks.forEach((bk, b) => bk.ws.forEach((c, t) => c.setAttribute('fill', fn(b, t))));
+  const setC = (n) => cells.C.forEach((c, i) => c.setAttribute('fill', i < n ? colors[Math.floor(i / 8)] : '#ffffff'));
+
+  const steps = [
+    { zh: 'CPU（老板）在主机上准备好数据，并已用 cudaMemcpy 把 A、B 送进 GPU 的大仓库 HBM。', en: 'The CPU (boss) has prepared the data and already copied A and B into the GPU warehouse (HBM) with cudaMemcpy.' },
+    { zh: '老板下发工单 vectorAdd<<<4, 8>>>：4 个班组，每组 8 人。下完单老板立刻去忙别的（异步）。', en: 'The boss issues vectorAdd<<<4, 8>>>: 4 crews of 8 workers. The boss goes straight back to other work (asynchronous).' },
+    { zh: '工单被拆成 4 个 Block，整个 Grid 等待进车间。', en: 'The order becomes 4 blocks; the whole grid waits to enter the workshops.' },
+    { zh: '每个 Block 整组进入一个车间（SM）。Block 0、1 去 SM 0，Block 2、3 去 SM 1；谁先谁后没有保证。', en: 'Each block moves as a whole into one SM: blocks 0 and 1 to SM 0, blocks 2 and 3 to SM 1. Their order is not guaranteed.' },
+    { zh: '看胸牌：Block 3 的 5 号工人算出 idx = 3 × 8 + 5 = 29，所以他只管第 29 格。', en: 'Read the badge: worker 5 of block 3 computes idx = 3 × 8 + 5 = 29, so slot 29 is theirs alone.' },
+    { zh: '他从仓库取 A[29] 和 B[29] 放进自己的手（寄存器）。其他 31 个工人同时在取自己那一格。', en: 'They fetch A[29] and B[29] into their hands (registers). The other 31 workers fetch their own slots at the same time.' },
+    { zh: '所有工人齐步做加法，把结果写回 C[idx]。同一段代码，32 份不同的数据。', en: 'Everyone adds in lockstep and writes back C[idx]. Same code, 32 different pieces of data.' },
+    { zh: '全部 Block 完成，工单结束。CPU 调用 cudaDeviceSynchronize() 才会等到这一刻，再把 C 拷回去。', en: 'All blocks finish and the order is done. Only cudaDeviceSynchronize() makes the CPU wait for this moment before copying C back.' }
+  ];
+  const render = i => {
+    ord.classList.toggle('hide', i === 0 || i >= 3);
+    for (let b = 0; b < 4; b++) {
+      blocks[b].g.classList.toggle('hide', i < 2);
+      place(b, i < 3 ? home(b) : spot(b), i < 3 ? .3 : 1);
+    }
+    if (i === 2) for (let b = 0; b < 4; b++) place(b, [24 + b * 120, 170], .5);
+    setW((b, t) => (i === 4 || i === 5) && b === 3 && t === 5 ? '#ffc400' : (i >= 6 ? colors[b] : '#ffffff'));
+    idxT.textContent = (i === 4 || i === 5) ? 'idx = blockIdx.x × blockDim.x + threadIdx.x = 3 × 8 + 5 = 29' : (i === 1 ? '<<<grid = 4, block = 8>>>' : '');
+    cells.A.forEach((c, k) => c.setAttribute('stroke', i === 5 && k === 29 ? '#d93a1f' : '#9aa6b2'));
+    cells.B.forEach((c, k) => c.setAttribute('stroke', i === 5 && k === 29 ? '#d93a1f' : '#9aa6b2'));
+    setC(i >= 6 ? 32 : 0);
+    // worker position of block 3 thread 5 at SM spot
+    const [bx, by] = spot(3), wx = bx + 18 + 5 * 27, wy = by + 60;
+    const ax = 58 + 29 * 25.5 + 11;
+    a1.setAttribute('d', `M${ax - 4} 296 C ${ax - 4} 270, ${wx} 260, ${wx} ${wy}`);
+    a2.setAttribute('d', `M${ax + 6} 334 C ${ax + 40} 290, ${wx + 8} 262, ${wx + 4} ${wy}`);
+    a1.classList.toggle('hide', i !== 5); a2.classList.toggle('hide', i !== 5);
+  };
+  FA.player('#a1', { steps, render, interval: 2800 });
+}
+</script>
+</body>
+</html>

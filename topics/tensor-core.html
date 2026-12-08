@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tensor Core · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .tile{transform-origin:0 0;transition:transform 1s cubic-bezier(.4,.1,.2,1),opacity .5s}
+#a1 .ram{transform-origin:0 0;transition:transform .45s cubic-bezier(.6,0,.4,1)}
+#a1 .cell{transition:fill .4s}
+#a1 .bar{transform-box:fill-box;transform-origin:left center;transition:transform 1s cubic-bezier(.4,.1,.2,1)}
+#a1 .fade{transition:opacity .5s}
+#a1 .hide{opacity:0}
+</style>
+</head>
+<body data-topic="tensor-core">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">车间接到一批活：把两块 4×4 的钢板“相乘”，得到一块新的 4×4 钢板。按老办法，工人（CUDA Core）拿起 A 的一行、B 的一列，乘一下、加一下（一次 FMA），再乘一下、加一下……一个格子要 4 下，16 个格子就是 <b>64 下</b>。工人手很快，可一拍只能做一下。</p>
+    <p class="zh">厂长发现：矩阵乘法的动作极其规则，永远是“一整块乘一整块再加上去”。于是在车间里装了几台<b>专用冲压机（Tensor Core）</b>：把 A 板、B 板放进模具，<b>咣</b>一下，整块 D = A×B + C 就压出来了。机器只会这一个动作，但做这个动作比手工快一个量级。</p>
+    <p class="zh">冲压机有脾气：料必须是它认的规格（FP16/BF16/TF32/FP8 等），板子尺寸最好是模具的整数倍（8、16 的倍数），否则边角要垫料（padding）白压一次；而且送料要跟得上，否则机器空等。车间里也不是所有活都能上冲压机：Softmax、LayerNorm 这类“打磨、清点”还得靠工人手工。</p>
+    <p class="en">The workshop gets an order: “multiply” two 4×4 steel plates to make a new 4×4 plate. The old way, a worker (a CUDA core) takes a row of A and a column of B, multiplies and adds (one FMA), then again… Four moves per cell, 16 cells: <b>64 moves</b>. The worker is quick, but it's one move per beat.</p>
+    <p class="en">The plant manager notices that matrix multiplication is perfectly regular: always “a whole block times a whole block, added on”. So he installs <b>stamping presses (Tensor Cores)</b>. Put plates A and B in the die, <b>bang</b>, and the whole D = A×B + C comes out. The press knows only this one move, but it's an order of magnitude faster than hand work.</p>
+    <p class="en">The press is fussy. Material must be a type it accepts (FP16/BF16/TF32/FP8…), plate sizes should be multiples of the die (multiples of 8 or 16) or the edges get padded and pressed for nothing, and feeding must keep up or the press sits idle. And not every job fits the press: Softmax and LayerNorm, the “polishing and counting”, still need workers by hand.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>GPU</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">工人手工乘一下加一下</span><span class="en">Worker: one multiply-add by hand</span></td><td>CUDA Core FMA: d = a×b + c</td><td><span class="zh">通用，什么都能做</span><span class="en">General purpose, does anything</span></td></tr>
+      <tr><td><span class="zh">专用冲压机</span><span class="en">Stamping press</span></td><td>Tensor Core MMA: D = A×B + C</td><td><span class="zh">只做矩阵块乘加，吞吐高一个量级</span><span class="en">Only block multiply-add, ~10× throughput</span></td></tr>
+      <tr><td><span class="zh">模具尺寸</span><span class="en">Die size</span></td><td>MMA shape (e.g. m16n8k16)</td><td><span class="zh">维度最好是 8/16 的倍数</span><span class="en">Dimensions ideally multiples of 8/16</span></td></tr>
+      <tr><td><span class="zh">冲压机认的料</span><span class="en">Material the press accepts</span></td><td>FP16 / BF16 / TF32 / FP8 / FP4 / INT8</td><td><span class="zh">随代际增加，见精度站</span><span class="en">Grows with each generation</span></td></tr>
+      <tr><td><span class="zh">成品先放高精度托盘</span><span class="en">Output collected on a precise tray</span></td><td>FP32 accumulator</td><td><span class="zh">低精度乘、高精度累加</span><span class="en">Multiply low, accumulate high</span></td></tr>
+      <tr><td><span class="zh">边角垫料白压</span><span class="en">Padding pressed for nothing</span></td><td>Tile padding / shape efficiency</td><td><span class="zh">小而碎的矩阵浪费大</span><span class="en">Small, odd shapes waste a lot</span></td></tr>
+      <tr><td><span class="zh">一班人轮流给冲压机送料</span><span class="en">A crew feeding the press</span></td><td>Warp / warpgroup issues MMA; TMA/cp.async feeds tiles</td><td><span class="zh">送料跟不上就是带宽受限</span><span class="en">Slow feeding = bandwidth-bound</span></td></tr>
+      <tr><td><span class="zh">打磨、清点（只能手工）</span><span class="en">Polishing, counting (hand only)</span></td><td>Softmax, LayerNorm, element-wise</td><td><span class="zh">端到端加速受 Amdahl 限制</span><span class="en">Amdahl caps end-to-end speed-up</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：手工 64 下 vs 冲压一下</span><span class="en">Animation: 64 moves by hand vs one stamp</span></h2>
+  <p class="zh">示意：第一代 Tensor Core（Volta）每拍完成一个 4×4×4 乘加；之后每代每拍做得更多。</p>
+  <p class="en">Schematic: a first-generation Tensor Core (Volta) finishes one 4×4×4 multiply-add per cycle; later generations do more per cycle.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 440" role="img" aria-label="CUDA core vs Tensor Core animation">
+      <g id="left"></g>
+      <g id="right"></g>
+      <g id="cmp" class="fade"></g>
+      <g id="amd" class="fade"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh">普通 CUDA Core 一次做一个标量 FMA：<code>d = a × b + c</code>。Tensor Core 面向<b>矩阵块</b>做 MMA（Matrix Multiply-Accumulate）：<code>D = A × B + C</code>。它不是“一条指令算任意大的矩阵”，大 GEMM 由 cuBLAS/CUTLASS/Triton 切成层级 Tile：Thread Block Tile → Warp Tile → MMA 指令。</p>
+  <p class="en">A CUDA core does one scalar FMA: <code>d = a × b + c</code>. A Tensor Core does an MMA (matrix multiply-accumulate) on <b>blocks</b>: <code>D = A × B + C</code>. It is not “one instruction for any size of matrix”: cuBLAS/CUTLASS/Triton cut a big GEMM into a tile hierarchy: thread-block tile → warp tile → MMA instruction.</p>
+  <div class="formula">GEMM FLOPs = 2 · M · N · K</div>
+  <h3><span class="zh">为什么矩阵乘适合专用单元</span><span class="en">Why matrix multiply suits a dedicated unit</span></h3>
+  <ul class="zh">
+    <li>动作规则、无分支，硬件可以把数据通路做死，省去大量取指、调度开销。</li>
+    <li>Tile 中的 A、B 元素被反复使用，算术强度高，搬来的数据够冲压机吃很久。</li>
+    <li>可以“低精度输入、高精度累加”：FP16/BF16 相乘，FP32 累加，既快又不丢长点积的精度。</li>
+  </ul>
+  <ul class="en">
+    <li>The work is regular and branch-free, so the data path can be hard-wired, cutting fetch and scheduling overhead.</li>
+    <li>A and B values in a tile are reused many times, so intensity is high and each delivery feeds the press for a long time.</li>
+    <li>Inputs can be low precision while the accumulator stays high: multiply in FP16/BF16, accumulate in FP32, fast without losing long dot-product accuracy.</li>
+  </ul>
+  <h3><span class="zh">各代 Tensor Core</span><span class="en">Tensor Core generations</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">代</span><span class="en">Gen</span></th><th><span class="zh">架构 / 产品</span><span class="en">Architecture / product</span></th><th><span class="zh">新增格式与能力</span><span class="en">New formats & features</span></th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td>Volta V100</td><td>FP16 in, FP32 accumulate</td></tr>
+      <tr><td>2</td><td>Turing</td><td>INT8 / INT4</td></tr>
+      <tr><td>3</td><td>Ampere A100, RTX 30</td><td><span class="zh">TF32、BF16、2:4 结构化稀疏；无 FP8</span><span class="en">TF32, BF16, 2:4 structured sparsity; no FP8</span></td></tr>
+      <tr><td>4</td><td>Ada RTX 4090/L40S; Hopper H100/H200</td><td><span class="zh">FP8（E4M3/E5M2）；Hopper 有 warpgroup 级 wgmma 与 Transformer Engine</span><span class="en">FP8 (E4M3/E5M2); Hopper adds warpgroup wgmma and Transformer Engine</span></td></tr>
+      <tr><td>5</td><td>Blackwell B200/GB200, RTX 5090</td><td>FP6 / FP4; microscaling formats (MXFP8/6/4, NVFP4)</td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">什么能上冲压机，什么不能</span><span class="en">What goes on the press, and what doesn't</span></h3>
+  <p class="zh"><b>能：</b>GEMM/BMM/Linear、部分卷积、Attention 中的 QK<sup>T</sup> 与 PV、MoE 的 grouped GEMM。<b>不一定：</b>Softmax、LayerNorm/RMSNorm、采样与 Top-k、小逐元素 Kernel、不规则 Gather/Scatter、通信和 I/O。</p>
+  <p class="en"><b>Yes:</b> GEMM/BMM/Linear, some convolutions, QK<sup>T</sup> and PV in attention, MoE grouped GEMM. <b>Not necessarily:</b> Softmax, LayerNorm/RMSNorm, sampling and top-k, tiny element-wise kernels, irregular gather/scatter, communication and I/O.</p>
+  <h3><span class="zh">三个必须会算的式子</span><span class="en">Three formulas to know</span></h3>
+  <div class="formula">η_shape = M·N·K / (M′·N′·K′),  M′ = ⌈M/q⌉·q</div>
+  <div class="formula">MFU_tc = (2MNK / t) / P_peak,dtype</div>
+  <div class="formula">S_end = 1 / ((1 − p) + p / s)</div>
+  <p class="zh">MFU 的分母必须和实际 dtype、稠密/稀疏口径一致：规格表上 H100 的“~1979 TFLOPS FP16”是 2:4 稀疏口径，稠密约 989。</p>
+  <p class="en">The MFU denominator must match the real dtype and dense/sparse basis: H100's “~1979 TFLOPS FP16” on the spec sheet assumes 2:4 sparsity; dense is about 989.</p>
+  <div class="callout note"><b><span class="zh">怎样确认真的上了冲压机</span><span class="en">How to confirm the press is really used</span></b><span class="zh">看 dtype、形状和实际调用的库 Kernel（Profiler 里 Kernel 名常含 <code>gemm</code>、<code>hmma</code>、<code>wgmma</code>），再用 Nsight Compute 看 Tensor Pipe 利用率。只看 API 参数或 GPU Util 不够。</span><span class="en">Check dtypes, shapes and the actual library kernel (profiler names often contain <code>gemm</code>, <code>hmma</code>, <code>wgmma</code>), then check Tensor pipe utilisation in Nsight Compute. API arguments or GPU Util alone prove nothing.</span></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：算一算</span><span class="en">Example: do the numbers</span></h2>
+  <h3><span class="zh">1. A100 的冲压机有多快</span><span class="en">1. How fast are A100's presses?</span></h3>
+  <p class="zh">A100 有 108 个 SM，每 SM 4 个第三代 Tensor Core，每个每拍做 256 个 FP16 FMA（= 512 FLOP），频率约 1.41 GHz：</p>
+  <p class="en">A100 has 108 SMs with 4 third-gen Tensor Cores each; each does 256 FP16 FMAs (= 512 FLOPs) per cycle at about 1.41 GHz:</p>
+  <div class="formula">108 × 4 × 256 × 2 × 1.41 GHz ≈ 312 TFLOPS (FP16/BF16 dense)</div>
+  <div class="formula">108 × 64 FP32 cores × 2 × 1.41 GHz ≈ 19.5 TFLOPS (FP32, CUDA cores)</div>
+  <p class="zh">同一块芯片，冲压机比手工快约 <b>16 倍</b>。</p>
+  <p class="en">Same chip, the presses are about <b>16×</b> faster than hand work.</p>
+  <h3><span class="zh">2. 解码阶段的“小矩阵”浪费（示意）</span><span class="en">2. The small-matrix waste in decoding (illustrative)</span></h3>
+  <p class="zh">推理 decode 时一次只来 1 个 token：M = 1, N = K = 4096。若实现要把 M 补齐到 q = 16，则 η<sub>shape</sub> = 1 / 16 = <b>6.25%</b>，冲压机 94% 在压垫料。把 M 攒到 1024（批处理），η 接近 100%。这就是连续批处理（Continuous Batching）能大幅提升吞吐的原因之一。</p>
+  <p class="en">In decode only one token arrives at a time: M = 1, N = K = 4096. If M is padded to q = 16, η<sub>shape</sub> = 1/16 = <b>6.25%</b>: 94% of the press stroke squeezes padding. Batch M up to 1024 and η approaches 100%. That's one reason continuous batching boosts throughput so much.</p>
+  <h3><span class="zh">3. Amdahl 上界</span><span class="en">3. The Amdahl ceiling</span></h3>
+  <p class="zh">一个训练 Step 中 GEMM 占 50%，换更低精度让 GEMM 理想地快 4 倍：S = 1 / (0.5 + 0.5/4) = <b>1.6 倍</b>，不是 4 倍。</p>
+  <p class="en">If GEMM is 50% of a training step and lower precision makes GEMM ideally 4× faster: S = 1 / (0.5 + 0.5/4) = <b>1.6×</b>, not 4×.</p>
+  <pre><code>import torch
+# FP32 matmuls may use TF32 Tensor Cores (Ampere+), still FP32 tensors in memory
+torch.backends.cuda.matmul.allow_tf32 = True
+a = torch.randn(4096, 4096, device="cuda")
+b = torch.randn(4096, 4096, device="cuda")
+with torch.autocast("cuda", dtype=torch.bfloat16):   # GEMMs run in BF16 on Tensor Cores
+    c = a @ b                                         # accumulate in FP32 inside the MMA
+# TFLOPS = 2 * N**3 / seconds / 1e12  (time with torch.cuda.synchronize() around it)</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>Tensor 是 FP16 就一定用了 Tensor Core。</b>算子、形状、布局、库算法都可能让它走普通管线。</li>
+    <li><b>低精度峰值翻倍，模型速度就翻倍。</b>非 GEMM、访存、通信、cast 和形状效率都会吃掉收益。</li>
+    <li><b>拿稀疏峰值当 MFU 分母。</b>稠密任务要用稠密峰值，否则 MFU 被算低一半。</li>
+    <li><b>以为小矩阵也能吃满冲压机。</b>Launch、cast 和尾块占比太高，可能根本没提速。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>FP16 tensors must be using Tensor Cores.</b> The op, shape, layout or library algorithm may still pick the ordinary pipeline.</li>
+    <li><b>Double the low-precision peak, double the model speed.</b> Non-GEMM work, memory traffic, comms, casts and shape efficiency eat the gain.</li>
+    <li><b>Using the sparse peak as the MFU denominator.</b> Dense jobs need the dense peak, or MFU looks half as big.</li>
+    <li><b>Expecting small matrices to saturate the press.</b> Launch, cast and tail tiles dominate; there may be no speed-up at all.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：Tensor Core 与 CUDA Core 的区别？</span><span class="en">Interview: Tensor Core vs CUDA core?</span></summary><div>
+    <p class="zh">Tensor Core 面向固定形状的矩阵乘累加，支持多种低精度输入和更高精度累加，吞吐比 CUDA Core 高一个量级（A100 上 FP16 约 312 vs FP32 约 19.5 TFLOPS）；CUDA Core 执行通用的标量/向量指令。一个 AI Kernel 往往两者都用：GEMM 主循环上 Tensor Core，epilogue（bias、激活）和归约用 CUDA Core。</p>
+    <p class="en">Tensor Cores do fixed-shape matrix multiply-accumulate with several low-precision inputs and higher-precision accumulation, about 10× the throughput (A100: ~312 FP16 vs ~19.5 FP32 TFLOPS). CUDA cores run general scalar/vector instructions. Real AI kernels use both: Tensor Cores in the GEMM main loop, CUDA cores for epilogues (bias, activation) and reductions.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：为什么形状影响 Tensor Core 利用率？</span><span class="en">Interview: why does shape affect Tensor Core utilisation?</span></summary><div>
+    <p class="zh">硬件按 Tile 处理矩阵。不规则或很小的 M/N/K 会产生尾块、padding、工作量不足以填满所有 SM 和更多调度开销，有用计算占比下降。常见经验是让维度为 8 或 16 的倍数，FP8 的 TE Linear 常要求可被 16 整除。</p>
+    <p class="en">Hardware works tile by tile. Odd or tiny M/N/K create tail tiles, padding, too little work to fill every SM and more scheduling overhead, so the useful fraction drops. Rule of thumb: dimensions as multiples of 8 or 16; FP8 TE Linear layers often need divisibility by 16.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">工人手工 64 下，冲压机咣一下：Tensor Core 只会矩阵乘加，但只要料对、尺寸对、送料跟得上，就快一个量级。</p>
+  <p class="en">64 moves by hand, one bang on the press: Tensor Cores only do matrix multiply-add, but with the right material, the right size and fast feeding they are an order of magnitude faster.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="gpu-arch,low-precision,gemm,mixed-precision,mfu,roofline"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/">CUDA C++ Programming Guide</a> — NVIDIA (warp matrix functions, wmma)</li><li>NVIDIA Tesla V100 GPU Architecture (whitepaper) — NVIDIA, 2017</li><li>NVIDIA A100 Tensor Core GPU Architecture (whitepaper) — NVIDIA, 2020</li><li>NVIDIA H100 Tensor Core GPU Architecture (whitepaper) — NVIDIA, 2022</li><li><a href="https://github.com/NVIDIA/cutlass">CUTLASS</a> — NVIDIA (GEMM tiling hierarchy)</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const $ = id => document.getElementById(id);
+  const L = (zh, en) => FA.lang() === 'en' ? en : zh;
+  const BLUE = '#1d5fd6', RED = '#d93a1f', YEL = '#ffc400', STEEL = '#22313f', GREEN = '#15803d', GREY = '#9aa6b2';
+  const left = $('left'), right = $('right'), cmp = $('cmp'), amd = $('amd');
+  const grid = (g, x, y, color, label, cls) => {
+    const cells = [];
+    S('text', { x: x + 44, y: y - 8, 'text-anchor': 'middle', 'font-size': 14, 'font-weight': 700, fill: color, text: label }, g);
+    for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++)
+      cells.push(S('rect', { class: 'cell', x: x + c * 22, y: y + r * 22, width: 20, height: 20, rx: 2, fill: cls || '#ffffff', 'fill-opacity': cls ? .35 : 1, stroke: color }, g));
+    return cells;
+  };
+  // ---- left: CUDA core
+  S('rect', { x: 14, y: 14, width: 420, height: 248, rx: 12, fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-dasharray': '6 5', opacity: .55 }, left);
+  S('text', { x: 28, y: 38, 'font-size': 15, 'font-weight': 700, fill: 'currentColor', text: 'CUDA Core' }, left);
+  const lA = grid(left, 34, 72, BLUE, 'A', BLUE), lB = grid(left, 152, 72, '#c2410c', 'B', '#c2410c');
+  S('text', { x: 136, y: 122, 'text-anchor': 'middle', 'font-size': 18, fill: 'currentColor', text: '×' }, left);
+  S('text', { x: 256, y: 122, 'text-anchor': 'middle', 'font-size': 18, fill: 'currentColor', text: '→' }, left);
+  const lD = grid(left, 286, 72, GREEN, 'D');
+  S('circle', { cx: 120, cy: 210, r: 16, fill: YEL, stroke: '#1b2026', 'stroke-width': 2 }, left);
+  S('rect', { x: 108, y: 226, width: 24, height: 22, rx: 6, fill: YEL, stroke: '#1b2026' }, left);
+  const lCnt = S('text', { x: 150, y: 222, 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: '' }, left);
+  const lFor = S('text', { x: 150, y: 244, 'font-size': 12, fill: 'currentColor', text: '' }, left);
+  // ---- right: Tensor Core press
+  S('rect', { x: 456, y: 14, width: 430, height: 248, rx: 12, fill: 'none', stroke: BLUE, 'stroke-width': 2, 'stroke-dasharray': '6 5' }, right);
+  S('text', { x: 470, y: 38, 'font-size': 15, 'font-weight': 700, fill: BLUE, text: 'Tensor Core' }, right);
+  const tA = S('g', { class: 'tile' }, right), tB = S('g', { class: 'tile' }, right);
+  grid(tA, 0, 0, BLUE, 'A', BLUE); grid(tB, 0, 0, '#c2410c', 'B', '#c2410c');
+  // press frame
+  S('rect', { x: 606, y: 56, width: 14, height: 190, fill: STEEL }, right);
+  S('rect', { x: 724, y: 56, width: 14, height: 190, fill: STEEL }, right);
+  S('rect', { x: 606, y: 48, width: 132, height: 16, fill: STEEL }, right);
+  S('rect', { x: 620, y: 214, width: 104, height: 14, fill: GREY }, right);
+  const ram = S('g', { class: 'ram' }, right);
+  S('rect', { x: 628, y: 64, width: 88, height: 30, fill: YEL, stroke: '#1b2026' }, ram);
+  S('text', { x: 672, y: 84, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: '#1b2026', text: 'MMA' }, ram);
+  const rD = grid(right, 768, 110, GREEN, 'D');
+  const prec = S('text', { class: 'fade', x: 672, y: 258, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: RED, text: 'in: FP16 / BF16 · acc: FP32' }, right);
+  const rCnt = S('text', { x: 770, y: 228, 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: '' }, right);
+  // ---- bottom compare bars
+  const cmpT = S('text', { x: 20, y: 298, 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: '' }, cmp);
+  S('text', { x: 20, y: 336, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'CUDA Core' }, cmp);
+  const cb1 = S('rect', { class: 'bar', x: 130, y: 320, width: 640, height: 24, rx: 3, fill: STEEL }, cmp);
+  const ct1 = S('text', { x: 780, y: 337, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: '64' }, cmp);
+  S('text', { x: 20, y: 380, 'font-size': 13, 'font-weight': 700, fill: BLUE, text: 'Tensor Core' }, cmp);
+  const cb2 = S('rect', { class: 'bar', x: 130, y: 364, width: 10, height: 24, rx: 3, fill: BLUE }, cmp);
+  const ct2 = S('text', { x: 150, y: 381, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: '1' }, cmp);
+  const cmpN = S('text', { x: 20, y: 420, 'font-size': 12, fill: 'currentColor', text: '' }, cmp);
+  // ---- Amdahl bars
+  const amdT = S('text', { x: 20, y: 298, 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: '' }, amd);
+  const labs = [];
+  const ab = (y, gw, lab) => {
+    labs.push(S('text', { x: 20, y: y + 17, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: lab }, amd));
+    S('rect', { x: 130, y: y, width: gw, height: 26, fill: BLUE }, amd);
+    S('rect', { x: 130 + gw, y: y, width: 320, height: 26, fill: GREY }, amd);
+    S('text', { x: 130 + gw / 2, y: y + 18, 'text-anchor': 'middle', 'font-size': 12, fill: '#ffffff', text: 'GEMM' }, amd);
+    return S('text', { x: 130 + gw + 160, y: y + 18, 'text-anchor': 'middle', 'font-size': 12, fill: '#1b2026', text: '' }, amd);
+  };
+  const o1 = ab(318, 320, 'before'), o2 = ab(362, 80, 'after');
+  const amdN = S('text', { x: 20, y: 420, 'font-size': 13, 'font-weight': 700, fill: RED, text: '' }, amd);
+  const steps = [
+    { zh: '任务：D = A × B + C，A、B、D 都是 4×4 的“钢板”。每个格子要 4 次乘加，共 64 次 FMA。', en: 'The job: D = A × B + C, with A, B and D as 4×4 “plates”. Each cell needs 4 multiply-adds: 64 FMAs in total.' },
+    { zh: '手工（CUDA Core）：拿 A 的第 0 行和 B 的第 0 列，乘一下加一下，4 拍算出 D[0][0]。', en: 'By hand (a CUDA core): take row 0 of A and column 0 of B, multiply-add four times: 4 cycles for D[0][0].' },
+    { zh: '一格接一格，16 拍才算完第一行。工人很快，但每拍只有一个动作。', en: 'Cell by cell, 16 cycles for the first row. The worker is fast, but it is one move per cycle.' },
+    { zh: '64 拍后整块 D 才完成。（真实 GPU 里有很多工人并行，但每个工人每拍仍只做 1 次 FMA。）', en: 'After 64 cycles the whole D is done. (A real GPU runs many workers in parallel, but each still does 1 FMA per cycle.)' },
+    { zh: '冲压机（Tensor Core）：把整块 A 板和 B 板送进模具。送料由一个 Warp（Hopper 上是 4 个 Warp 组成的 warpgroup）协同完成。', en: 'The press (Tensor Core): load whole plates A and B into the die. A warp (on Hopper, a warpgroup of 4 warps) cooperates to feed it.' },
+    { zh: '咣！一次冲压，16 个格子、64 次乘加同时完成。第一代 Tensor Core 每拍 64 FMA；A100 每个 Tensor Core 每拍 256 个 FP16 FMA。', en: 'Bang! One stroke finishes all 16 cells, 64 multiply-adds at once. A first-gen Tensor Core does 64 FMAs per cycle; each A100 Tensor Core does 256 FP16 FMAs per cycle.' },
+    { zh: '模具内部：输入是低精度（FP16/BF16/TF32/FP8），累加用 FP32 托盘，长点积不丢精度。', en: 'Inside the die: inputs are low precision (FP16/BF16/TF32/FP8) while the accumulator is an FP32 tray, so long dot products keep their accuracy.' },
+    { zh: '但不是所有活都能上冲压机。若一步里 GEMM 占 50%，GEMM 快 4 倍，整体只快 1 / (0.5 + 0.5/4) = 1.6 倍（Amdahl）。', en: 'But not every job fits the press. If GEMM is 50% of a step and becomes 4× faster, the step is only 1 / (0.5 + 0.5/4) = 1.6× faster (Amdahl).' }
+  ];
+  const render = i => {
+    const doneL = [0, 1, 4, 16, 16, 16, 16, 16][i];
+    lD.forEach((c, k) => c.setAttribute('fill', k < doneL ? GREEN : '#ffffff'));
+    lA.forEach((c, k) => c.setAttribute('stroke-width', i === 1 && Math.floor(k / 4) === 0 ? 3 : 1));
+    lB.forEach((c, k) => c.setAttribute('stroke-width', i === 1 && k % 4 === 0 ? 3 : 1));
+    lA.forEach((c, k) => c.setAttribute('stroke', i === 1 && Math.floor(k / 4) === 0 ? RED : BLUE));
+    lB.forEach((c, k) => c.setAttribute('stroke', i === 1 && k % 4 === 0 ? RED : '#c2410c'));
+    const cyc = [0, 4, 16, 64, 64, 64, 64, 64][i];
+    lCnt.textContent = L('已用 ' + cyc + ' 拍', cyc + ' cycles');
+    lFor.textContent = i === 1 ? 'D[0][0] = Σ A[0][k]·B[k][0]' : (i >= 3 ? L('64 次 FMA，一拍一次', '64 FMAs, one per cycle') : '');
+    // right side tiles
+    const inPress = i >= 4;
+    tA.style.transform = inPress ? 'translate(630px,162px) scale(.5)' : 'translate(486px,66px)';
+    tB.style.transform = inPress ? 'translate(674px,162px) scale(.5)' : 'translate(486px,168px)';
+    tA.classList.toggle('hide', i >= 5); tB.classList.toggle('hide', i >= 5);
+    ram.style.transform = (i === 5 || i === 6) ? 'translate(0px,112px)' : 'translate(0px,0px)';
+    rD.forEach(c => c.setAttribute('fill', i >= 5 ? GREEN : '#ffffff'));
+    rCnt.textContent = i >= 5 ? L('1 拍', '1 cycle') : '';
+    prec.classList.toggle('hide', i !== 6);
+    // bottom panels
+    cmp.classList.toggle('hide', !(i === 3 || i === 5 || i === 6));
+    amd.classList.toggle('hide', i !== 7);
+    cmpT.textContent = L('完成 64 次 FMA 所需的拍数', 'Cycles to finish 64 FMAs');
+    cb2.style.transform = `scaleX(${i >= 5 ? 1 : 0.001})`; ct2.style.opacity = i >= 5 ? 1 : 0;
+    cmpN.textContent = L('A100 整卡：FP16 Tensor Core 约 312 TFLOPS vs FP32 CUDA Core 约 19.5 TFLOPS（约 16 倍）', 'Whole A100: ~312 TFLOPS FP16 on Tensor Cores vs ~19.5 TFLOPS FP32 on CUDA cores (~16×)');
+    amdT.textContent = L('一个训练 Step 的时间（GEMM 占 50%）', 'One training step (GEMM is 50%)');
+    o1.textContent = L('其他：Softmax / Norm / 通信 / I/O', 'other: Softmax / Norm / comms / I/O'); o2.textContent = o1.textContent;
+    labs[0].textContent = L('优化前', 'before'); labs[1].textContent = L('优化后', 'after');
+    amdN.textContent = L('GEMM 快 4 倍 → 整步只快 1.6 倍', 'GEMM 4× faster → step only 1.6× faster');
+  };
+  FA.player('#a1', { steps, render, interval: 3000 });
+}
+</script>
+</body>
+</html>

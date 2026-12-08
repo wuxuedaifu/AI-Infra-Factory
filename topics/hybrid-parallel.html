@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>3D / 5D 混合并行 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .gpu{transition:fill .6s,stroke .4s,stroke-width .4s,opacity .5s}
+#a1 .fade{transition:opacity .5s}
+#a1 .hide{opacity:0}
+#a1 .flow{stroke-dasharray:7 6;animation:hpflow 1s linear infinite}
+@keyframes hpflow{to{stroke-dashoffset:-13}}
+@media (prefers-reduced-motion:reduce){#a1 .flow{animation:none}}
+.calc{border:2px solid var(--steel);border-radius:12px;padding:14px 16px;margin:10px 0;background:var(--panel)}
+.calc .in{display:flex;flex-wrap:wrap;gap:8px 14px;margin-bottom:10px}
+.calc label{display:flex;flex-direction:column;font-size:13.5px;font-weight:600}
+.calc input,.calc select{font:15px var(--mono);width:96px;padding:5px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}
+.calc ul{list-style:none;padding:0;margin:8px 0}
+.calc li{margin:3px 0;font-size:15px}
+.calc .ok{color:var(--green);font-weight:700}
+.calc .bad{color:var(--red);font-weight:700}
+.calc .warn{color:#b45309;font-weight:700}
+.calc .kpi{display:flex;flex-wrap:wrap;gap:10px;margin:8px 0}
+.calc .kpi div{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:6px 12px;font-size:14px}
+.calc .kpi b{display:block;font-size:20px;font-variant-numeric:tabular-nums}
+</style>
+</head>
+<body data-topic="hybrid-parallel">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">集团要造一台超大的机器，32 个分厂（32 张 GPU）分布在 4 个工业园区（4 个节点，每园区 8 个）。怎么搭组织架构？第一层：园区里挨着的 4 个分厂结成一个<b>合伙小组</b>，一起切同一块大钢板（TP = 4），因为他们每道工序都要对账，必须用园区内的高速传送带（NVLink）。</p>
+    <p class="zh">第二层：80 道工序太多，一个小组也做不完，于是把工序分成 4 段，交给 4 个小组排成一条<b>装配线</b>（PP = 4），只在段与段之间递半成品，走城际干线（InfiniBand）也不怕。第三层：一条装配线已经用了 16 个分厂，剩下 16 个照样再搭一条<b>一模一样的线</b>，两条线接不同的订单，每天收工前对一次返修单（DP = 2）。</p>
+    <p class="zh">原则只有一句：<b>谁对账最勤，谁就坐得最近</b>。TP 每层都要对账，必须在一个园区里；PP 只递半成品，可以跨园区；DP 一步才对一次账，放在最外层。整个集团的人数 = TP × PP × DP = 4 × 4 × 2 = 32。再遇到长订单（CP）、专科工位（EP），就再加两个维度，变成 5D。</p>
+    <p class="en">The group must build a gigantic machine with 32 branch plants (32 GPUs) in 4 industrial parks (4 nodes of 8). How to organise them? Level one: 4 neighbouring plants in a park form a <b>partnership</b> that cuts the same big steel sheet together (TP = 4). They settle accounts at every step, so they need the in-park fast belt (NVLink).</p>
+    <p class="en">Level two: 80 process steps are too many for one partnership, so the steps are split into 4 segments run by 4 partnerships in an <b>assembly line</b> (PP = 4). They only hand over WIP between segments, so the intercity line (InfiniBand) is fine. Level three: one line already uses 16 plants, so the other 16 build <b>an identical line</b>; the two lines take different orders and compare correction notes once per day (DP = 2).</p>
+    <p class="en">One rule covers it: <b>whoever settles most often sits closest</b>. TP settles every layer, so it stays inside a park; PP only hands over WIP and can cross parks; DP settles once per step and goes outermost. Head count = TP × PP × DP = 4 × 4 × 2 = 32. Add long orders (CP) and specialist stations (EP) and you have 5D.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">技术概念</span><span class="en">Tech term</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">集团总人数</span><span class="en">Group head count</span></td><td>world_size = TP × PP × DP</td><td><span class="zh">DP 是“剩下的”</span><span class="en">DP is what's left over</span></td></tr>
+      <tr><td><span class="zh">合伙切钢板的小组</span><span class="en">Partnership cutting one sheet</span></td><td><span class="zh">TP 组（节点内）</span><span class="en">TP group (inside a node)</span></td><td><span class="zh">每层 All-Reduce，走 NVLink，TP 不超过一个 NVLink 域（常见 8 卡）</span><span class="en">All-Reduce every layer over NVLink, TP ≤ 8</span></td></tr>
+      <tr><td><span class="zh">装配线的一段</span><span class="en">One segment of the line</span></td><td><span class="zh">PP stage（可跨节点）</span><span class="en">PP stage (may cross nodes)</span></td><td><span class="zh">只传激活，P2P，通信小</span><span class="en">Only activations, P2P, small traffic</span></td></tr>
+      <tr><td><span class="zh">一模一样的另一条线</span><span class="en">An identical second line</span></td><td><span class="zh">DP 副本</span><span class="en">DP replica</span></td><td><span class="zh">每步一次梯度 All-Reduce，可重叠</span><span class="en">One gradient All-Reduce per step, overlappable</span></td></tr>
+      <tr><td><span class="zh">员工的三个工牌号</span><span class="en">An employee's three badge numbers</span></td><td><span class="zh">rank 的 (tp, dp, pp) 坐标 / DeviceMesh</span><span class="en">A rank's (tp, dp, pp) coordinates / DeviceMesh</span></td><td><span class="zh">同一张卡属于三个通信组</span><span class="en">One GPU belongs to three groups</span></td></tr>
+      <tr><td><span class="zh">谁对账勤谁坐得近</span><span class="en">Frequent settlers sit closest</span></td><td><span class="zh">拓扑感知映射</span><span class="en">Topology-aware mapping</span></td><td><span class="zh">TP 最内层，DP 最外层</span><span class="en">TP innermost, DP outermost</span></td></tr>
+      <tr><td><span class="zh">长订单分段 / 专科工位</span><span class="en">Long orders / specialist stations</span></td><td>CP / EP → 5D</td><td><span class="zh">EP 常与 DP 维度折叠</span><span class="en">EP often folds into DP</span></td></tr>
+      <tr><td><span class="zh">账本也拆开记</span><span class="en">Split the ledgers too</span></td><td><span class="zh">DP 组内 ZeRO-1 / 分布式优化器</span><span class="en">ZeRO-1 / distributed optimizer inside DP</span></td><td><span class="zh">与 TP/PP 兼容最好</span><span class="en">Plays best with TP/PP</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：32 张卡的组织架构图</span><span class="en">Animation: the org chart of 32 GPUs</span></h2>
+  <p class="zh">4 个节点 × 8 卡，TP = 4，PP = 4，DP = 2。采用 Megatron 默认顺序（TP 变化最快，其次 DP，最后 PP）：rank = tp + 4·(dp + 2·pp)。每个节点上下两排是两个 DP 副本。</p>
+  <p class="en">4 nodes × 8 GPUs, TP = 4, PP = 4, DP = 2, in Megatron's default order (TP varies fastest, then DP, then PP): rank = tp + 4·(dp + 2·pp). The two rows in each node are the two DP replicas.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 430" role="img" aria-label="3D parallel mapping animation">
+      <defs>
+        <marker id="hpah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1d5fd6"/></marker>
+        <marker id="hpar" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="#d93a1f"/></marker>
+      </defs>
+      <g id="nodes"></g>
+      <g id="tpg" class="fade"></g>
+      <g id="ppg" class="fade"></g>
+      <g id="dpg" class="fade"></g>
+      <g id="bad" class="fade"></g>
+      <g id="gpus"></g>
+      <text id="st1" x="450" y="340" text-anchor="middle" font-size="15" font-weight="700" fill="#d93a1f"></text>
+      <text id="st2" x="450" y="366" text-anchor="middle" font-size="14" fill="currentColor"></text>
+      <text id="st3" x="450" y="390" text-anchor="middle" font-size="14" fill="currentColor"></text>
+    </svg>
+  </div></div>
+
+  <h3><span class="zh">计算器：给你的集群排一个 3D 配置</span><span class="en">Calculator: lay out a 3D config for your cluster</span></h3>
+  <p class="zh">显存按混合精度 Adam 每参数 16 字节粗估（不含激活、缓冲和碎片），按 80 GB 卡判断。检查项是常见经验法则：TP 留在节点内来自 Megatron PTD-P 论文，m ≥ 4·PP 来自 GPipe 论文，其余是整除约束。</p>
+  <p class="en">Memory uses the rough 16 bytes per parameter for mixed-precision Adam (no activations, buffers or fragmentation), judged against an 80 GB GPU. The checks are common rules of thumb: TP inside a node comes from the Megatron PTD-P paper, m ≥ 4·PP from the GPipe paper, the rest are divisibility constraints.</p>
+  <div class="calc" id="hc">
+    <div class="in">
+      <label><span class="zh">参数量 (B)</span><span class="en">Params (B)</span><input id="hP" type="number" value="70" min="0.1" step="0.1"></label>
+      <label><span class="zh">层数</span><span class="en">Layers</span><input id="hL" type="number" value="80" min="1"></label>
+      <label><span class="zh">注意力头</span><span class="en">Heads</span><input id="hH" type="number" value="64" min="1"></label>
+      <label><span class="zh">每节点 GPU</span><span class="en">GPUs / node</span><input id="hG" type="number" value="8" min="1"></label>
+      <label><span class="zh">节点数</span><span class="en">Nodes</span><input id="hN" type="number" value="8" min="1"></label>
+      <label>TP<input id="hT" type="number" value="8" min="1"></label>
+      <label>PP<input id="hPP" type="number" value="4" min="1"></label>
+      <label><span class="zh">micro-batch</span><span class="en">Micro-batch</span><input id="hMB" type="number" value="1" min="1"></label>
+      <label><span class="zh">微批数 m</span><span class="en">Micro-batches m</span><input id="hM" type="number" value="32" min="1"></label>
+      <label>ZeRO<select id="hZ"><option value="0">0</option><option value="1" selected>1</option></select></label>
+    </div>
+    <div class="kpi" id="hk"></div>
+    <ul id="hchk"></ul>
+    <svg id="hmap" viewBox="0 0 900 80" role="img" aria-label="rank to node mapping"></svg>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh">大模型训练同时面对三重压力：<b>显存</b>（GPT-3 175B 的模型状态约 16Φ ≈ 2.8 TB）、<b>算力</b>（GPT-3 论文给出约 3640 PF-days ≈ 3.1×10²³ FLOPs，一张 A100 即使按 312 TFLOPS 峰值满速跑也要约 32 年）、<b>通信</b>。没有单一策略能全部解决，3D 并行的分工是：<b>TP 解决“单层太大”，PP 解决“层数太多”，DP 解决“训练太慢”</b>。Megatron-LM 的 PTD-P 论文系统研究了这种组合。</p>
+  <p class="en">Large-model training faces three pressures at once: <b>memory</b> (GPT-3 175B model state ≈ 16Φ ≈ 2.8 TB), <b>compute</b> (about 3640 PF-days ≈ 3.1×10²³ FLOPs per the GPT-3 paper; one A100 running flat out at its 312 TFLOPS peak would need about 32 years), and <b>communication</b>. No single strategy handles all three. 3D parallelism splits the job: <b>TP for "one layer too big", PP for "too many layers", DP for "too slow"</b>. The Megatron-LM PTD-P paper studies this combination in depth.</p>
+  <h3><span class="zh">通信层次与摆放位置</span><span class="en">Communication tiers and placement</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">维度</span><span class="en">Dim</span></th><th><span class="zh">切什么</span><span class="en">Splits</span></th><th><span class="zh">通信</span><span class="en">Comm</span></th><th><span class="zh">频率 / 量</span><span class="en">Frequency / size</span></th><th><span class="zh">放在哪</span><span class="en">Where</span></th></tr></thead>
+    <tbody>
+      <tr><td>TP</td><td><span class="zh">层内权重</span><span class="en">Weights within a layer</span></td><td>All-Reduce</td><td><span class="zh">每层前 2 反 2，最高</span><span class="en">2 fwd + 2 bwd per layer, highest</span></td><td><span class="zh">节点内 NVLink</span><span class="en">In-node NVLink</span></td></tr>
+      <tr><td>CP / SP</td><td><span class="zh">序列</span><span class="en">Sequence</span></td><td>P2P ring / All-to-All</td><td><span class="zh">每层 Attention</span><span class="en">Every attention layer</span></td><td><span class="zh">高带宽域</span><span class="en">High-bandwidth domain</span></td></tr>
+      <tr><td>EP</td><td><span class="zh">MoE 专家</span><span class="en">MoE experts</span></td><td>All-to-All</td><td><span class="zh">每个 MoE 层 ×4</span><span class="en">×4 per MoE layer</span></td><td><span class="zh">看双向带宽</span><span class="en">Needs bisection bandwidth</span></td></tr>
+      <tr><td>PP</td><td><span class="zh">层</span><span class="en">Layers</span></td><td>P2P send/recv</td><td><span class="zh">每微批一次，小</span><span class="en">Once per micro-batch, small</span></td><td><span class="zh">可跨节点</span><span class="en">Across nodes</span></td></tr>
+      <tr><td>DP</td><td>batch</td><td>All-Reduce / Reduce-Scatter</td><td><span class="zh">每步一次，中，可重叠</span><span class="en">Once per step, medium, overlappable</span></td><td><span class="zh">最外层，跨节点</span><span class="en">Outermost, across nodes</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">选型流程（常用经验法则）</span><span class="en">Configuration procedure (common rules of thumb)</span></h3>
+  <p class="zh">下面的步骤综合了 Megatron PTD-P 论文的结论（TP 先开到单节点 GPU 数、PP 跨节点、剩下的给 DP）和常见工程做法，是起点而不是定律。</p>
+  <p class="en">These steps combine the Megatron PTD-P paper's takeaways (TP up to the GPUs in a node, PP across nodes, the rest to DP) with common engineering practice. They are a starting point, not a law.</p>
+  <ol class="zh">
+    <li><b>算显存</b>：≈ 16 × 参数量（70B ≈ 1.12 TB）。能放进单卡就只用 DDP；模型状态 OOM 先试重计算、混合精度、ZeRO/FSDP。</li>
+    <li><b>定 TP</b>：单层太大或想把一层的计算分摊时开；TP ≤ 单个 NVLink 域的 GPU 数（常见为 8），通常取 2 / 4 / 8；hidden 和 heads 要整除。</li>
+    <li><b>定 PP</b>：TP 之后模型仍放不下时开，层数最好整除；气泡 ≈ (PP−1)/m，按 GPipe 的经验配 m ≥ 4·PP。</li>
+    <li><b>DP = 总卡数 / (TP × PP)</b>：&lt; 1 说明硬件不够；DP 越大 global batch 越大，要确认它仍在模型能有效利用的 batch 范围内，并用 ZeRO-1 / 分布式优化器在 DP 内分片优化器状态。</li>
+    <li><b>长序列加 CP/SP，MoE 加 EP</b>；最后按拓扑重排 rank，用 profiler 调：通信占比高 → 减 TP；气泡高 → 加 m；利用率低 → 查数据加载和 batch。</li>
+  </ol>
+  <ol class="en">
+    <li><b>Size the memory</b>: ≈ 16 × params (70B ≈ 1.12 TB). If it fits one GPU, just use DDP; for model-state OOM try recomputation, mixed precision, ZeRO/FSDP first.</li>
+    <li><b>Pick TP</b>: when a layer is too big or its compute should be shared; TP ≤ GPUs in one NVLink domain (commonly 8), usually 2 / 4 / 8; hidden size and heads must divide.</li>
+    <li><b>Pick PP</b>: when the model still won't fit after TP; layers should divide evenly; bubble ≈ (PP−1)/m, so follow GPipe's m ≥ 4·PP.</li>
+    <li><b>DP = total GPUs / (TP × PP)</b>: below 1 means not enough hardware; a larger DP means a larger global batch, so check it stays within what the model can use efficiently, and shard optimizer states across DP with ZeRO-1 / a distributed optimizer.</li>
+    <li><b>Add CP/SP for long sequences, EP for MoE</b>; finally reorder ranks to match the topology and tune with a profiler: high comm share → lower TP; big bubble → raise m; low utilisation → check data loading and batch size.</li>
+  </ol>
+  <p class="zh">公开案例：BLOOM-176B 在 384 张 A100 80GB 上训练，采用 TP = 4、PP = 12、DP = 8（4 × 12 × 8 = 384），TP 组在节点内。</p>
+  <p class="en">A public example: BLOOM-176B trained on 384 A100 80GB GPUs with TP = 4, PP = 12, DP = 8 (4 × 12 × 8 = 384), keeping TP groups inside nodes.</p>
+  <p class="zh">注意：rank 到 (tp, dp, pp) 的映射由框架决定（Megatron 默认 tp-cp-ep-dp-pp 顺序），不能凭乘积猜通信组；EP 常常与 DP 折叠，不能总写成 world = DP×TP×PP×CP×EP。要让框架打印每个 process group 核对。</p>
+  <p class="en">Note: how ranks map to (tp, dp, pp) is up to the framework (Megatron defaults to tp-cp-ep-dp-pp order), so never guess groups from the product; EP often folds into DP, so world ≠ DP×TP×PP×CP×EP in general. Have the framework print every process group and check.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：70B 放到 64 张 H100</span><span class="en">Example: 70B on 64 H100s</span></h2>
+  <p class="zh">8 节点 × 8 卡，80 层、64 个 head。模型状态 16 × 70×10⁹ = <b>1.12 TB</b>，单卡 80 GB 远远不够。</p>
+  <ul class="zh">
+    <li>TP = 8（开满一台机器，64 / 8 ✓）；PP = 4（80 / 4 = 20 层一段 ✓）；DP = 64 / 32 = <b>2</b>。</li>
+    <li>每卡参数 70B / 32 ≈ 2.19B → 不分片状态 ≈ 35 GB；开 ZeRO-1（DP 内分片优化器）：4 × 2.19 + 12 × 2.19 / 2 ≈ <b>21.9 GB</b>，留出空间给激活。</li>
+    <li>m = 32：气泡 3 / 35 ≈ <b>8.6%</b>；global batch = 1 × 32 × 2 = 64 条序列。想要更大 batch，加梯度累积或加卡（DP）。</li>
+  </ul>
+  <p class="en">8 nodes × 8 GPUs, 80 layers, 64 heads. Model state is 16 × 70×10⁹ = <b>1.12 TB</b>, far beyond 80 GB.</p>
+  <ul class="en">
+    <li>TP = 8 (fills a machine, 64 / 8 ✓); PP = 4 (80 / 4 = 20 layers per stage ✓); DP = 64 / 32 = <b>2</b>.</li>
+    <li>Params per GPU 70B / 32 ≈ 2.19B → unsharded state ≈ 35 GB; with ZeRO-1 (optimizer sharded in DP): 4 × 2.19 + 12 × 2.19 / 2 ≈ <b>21.9 GB</b>, leaving room for activations.</li>
+    <li>m = 32: bubble 3 / 35 ≈ <b>8.6%</b>; global batch = 1 × 32 × 2 = 64 sequences. For a bigger batch, accumulate more or add GPUs (DP).</li>
+  </ul>
+  <p class="zh">再做一个小练习（示意）：7B 模型（32 层，h = 4096，32 个 head）放到 2 节点 × 8 卡，取 TP = 2、PP = 4，则 DP = 16 / (2 × 4) = 2；hidden 4096 / 2 ✓，heads 32 / 2 ✓，32 / 4 = 8 层一段 ✓。</p>
+  <p class="en">A smaller exercise (illustrative): a 7B model (32 layers, h = 4096, 32 heads) on 2 nodes × 8 GPUs with TP = 2, PP = 4 gives DP = 16 / (2 × 4) = 2; hidden 4096 / 2 ✓, heads 32 / 2 ✓, 32 / 4 = 8 layers per stage ✓.</p>
+  <pre><code># Megatron-LM launch (per node)
+GPUS_PER_NODE=8; NNODES=8
+TP=8; PP=4      # DP = 64 / (8*4) = 2, derived automatically
+# virtual pipeline = interleaved 1F1B; --sequence-parallel = SP with TP;
+# --use-distributed-optimizer = ZeRO-1 style optimizer sharding over DP
+torchrun --nproc_per_node=$GPUS_PER_NODE --nnodes=$NNODES ... pretrain_gpt.py \
+  --tensor-model-parallel-size $TP \
+  --pipeline-model-parallel-size $PP \
+  --num-layers-per-virtual-pipeline-stage 5 \
+  --sequence-parallel \
+  --use-distributed-optimizer \
+  --num-layers 80 --hidden-size 8192 --num-attention-heads 64 \
+  --micro-batch-size 1 --global-batch-size 64 --bf16</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>TP 越大越好。</b>TP 一旦超出节点（NVLink 域），每层 All-Reduce 都走慢链路，吞吐急剧下降；常见上限是 8。</li>
+    <li><b>PP 越大越好。</b>同样的 m 下气泡随 PP 增大，还要更多微批和更复杂的 stage 均衡；够用就好。</li>
+    <li><b>DP 越多越好。</b>DP 变大会把 global batch 推大，超出模型能有效利用的范围后，每个样本带来的收敛收益下降；同步延迟和最慢 rank 的拖尾也随之变差。</li>
+    <li><b>global batch 乘总卡数。</b>只能乘 DP：micro_batch × m × DP。</li>
+    <li><b>能用简单方案却叠满维度。</b>每加一维就多一套通信组、检查点格式和排障复杂度；改 TP/PP 后检查点要重分片。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>"Bigger TP is better."</b> Once TP leaves the node (NVLink domain), every layer's All-Reduce crosses slow links and throughput collapses; 8 is the usual ceiling.</li>
+    <li><b>"Bigger PP is better."</b> For a given m the bubble grows with PP, and you need more micro-batches and harder stage balancing; use only as much as you need.</li>
+    <li><b>"More DP is better."</b> More DP pushes the global batch up; beyond what the model can use efficiently, each sample buys less convergence, and sync latency and slowest-rank tails also get worse.</li>
+    <li><b>Global batch × total GPUs.</b> Multiply by DP only: micro_batch × m × DP.</li>
+    <li><b>Stacking every dimension when a simple plan works.</b> Each one adds process groups, checkpoint formats and debugging pain; changing TP/PP requires resharding checkpoints.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：给定模型和集群，怎么选 DP、TP、PP？</span><span class="en">Interview: given a model and a cluster, how do you choose DP, TP, PP?</span></summary><div>
+    <p class="zh">先满足容量：估 16Φ 显存，单层放不下开 TP（≤ 节点内卡数、整除 hidden/heads），整体放不下开 PP（层数整除，m ≥ 4PP）或 ZeRO/FSDP；再把高频通信放在快链路上（TP 节点内、PP/DP 跨节点）；剩下的卡都给 DP。然后实测：显存、通信占比、气泡、MFU，迭代调整，而不是套固定比例。</p>
+    <p class="en">Satisfy capacity first: estimate 16Φ; if one layer doesn't fit, use TP (≤ GPUs per node, dividing hidden/heads); if the model doesn't fit, use PP (dividing layers, m ≥ 4PP) or ZeRO/FSDP. Then put frequent communication on fast links (TP inside nodes, PP/DP across). Give all remaining GPUs to DP. Then measure memory, comm share, bubble and MFU and iterate instead of applying fixed ratios.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：ZeRO-3 能和 TP、PP 一起用吗？Megatron 和 DeepSpeed 各擅长什么？</span><span class="en">Interview: can ZeRO-3 combine with TP and PP? What are Megatron and DeepSpeed each good at?</span></summary><div>
+    <p class="zh">可以，但常见做法是 TP + PP + ZeRO-1（分布式优化器），因为 ZeRO-2/3 与 PP 的微批梯度累积配合差、All-Gather 开销大；大层交给 TP 往往比纯 ZeRO-3 更省通信。Megatron-LM 擅长 TP/PP（NVIDIA 官方、千卡预训练），DeepSpeed 擅长 ZeRO 显存优化与 Offload、与 HuggingFace 集成好，两者常结合（Megatron-DeepSpeed）。</p>
+    <p class="en">Yes, but the common choice is TP + PP + ZeRO-1 (distributed optimizer), because ZeRO-2/3 interact poorly with PP's micro-batch gradient accumulation and add heavy All-Gathers. Giving big layers to TP usually costs less communication than pure ZeRO-3. Megatron-LM excels at TP/PP (NVIDIA's own, thousand-GPU pre-training); DeepSpeed excels at ZeRO memory savings and offload with good HuggingFace integration. They are often combined (Megatron-DeepSpeed).</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">混合并行就是集团组织架构：同园区的小组合伙切钢板（TP），小组串成装配线跨园区（PP），整条线再复制几条接不同订单（DP）；谁对账最勤谁坐得最近，总人数 = TP × PP × DP。</p>
+  <p class="en">Hybrid parallelism is a group org chart: partnerships in one park cut the sheet together (TP), partnerships chain into a line across parks (PP), and whole lines are copied to take different orders (DP); frequent settlers sit closest, and head count = TP × PP × DP.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="data-parallel,tensor-parallel,pipeline-parallel,sequence-parallel,expert-parallel,zero,cluster-network,mfu"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/2104.04473">Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM (PTD-P)</a> — D. Narayanan et al., 2021</li><li><a href="https://arxiv.org/abs/1909.08053">Megatron-LM: Training Multi-Billion Parameter Language Models Using Model Parallelism</a> — M. Shoeybi et al., 2019</li><li><a href="https://arxiv.org/abs/1910.02054">ZeRO: Memory Optimizations Toward Training Trillion Parameter Models</a> — S. Rajbhandari et al., 2019</li><li><a href="https://arxiv.org/abs/1811.06965">GPipe: Efficient Training of Giant Neural Networks using Pipeline Parallelism</a> — Y. Huang et al., 2018</li><li><a href="https://arxiv.org/abs/2211.05100">BLOOM: A 176B-Parameter Open-Access Multilingual Language Model</a> — BigScience Workshop, 2022</li><li><a href="https://arxiv.org/abs/2005.14165">Language Models are Few-Shot Learners (GPT-3)</a> — T. Brown et al., 2020</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const TP = 4, DP = 2, PP = 4;
+  const stc = ['#1d5fd6', '#0f8a8a', '#7a3fd1', '#c2410c'];
+  const nodesG = document.getElementById('nodes'), gpusG = document.getElementById('gpus');
+  const tpg = document.getElementById('tpg'), ppg = document.getElementById('ppg'), dpg = document.getElementById('dpg'), bad = document.getElementById('bad');
+  const st1 = document.getElementById('st1'), st2 = document.getElementById('st2'), st3 = document.getElementById('st3');
+  const NX = n => 14 + n * 222;
+  const coord = r => ({ tp: r % TP, dp: Math.floor(r / TP) % DP, pp: Math.floor(r / (TP * DP)) });
+  const XY = r => { const c = coord(r); return [NX(c.pp) + 16 + c.tp * 47, 96 + c.dp * 84]; };
+  const layerT = [];
+  for (let n = 0; n < 4; n++) {
+    S('rect', { x: NX(n), y: 42, width: 206, height: 218, rx: 12, fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-dasharray': '6 5', opacity: .5 }, nodesG);
+    S('text', { x: NX(n) + 10, y: 34, 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: 'node ' + n }, nodesG);
+    layerT.push(S('text', { class: 'fade', x: NX(n) + 196, y: 34, 'text-anchor': 'end', 'font-size': 13, 'font-weight': 700, fill: stc[n], text: 'L' + (n * 20 + 1) + '–' + (n * 20 + 20) }, nodesG));
+  }
+  const ib = S('g', { class: 'fade' }, nodesG);
+  S('line', { x1: 40, y1: 290, x2: 860, y2: 290, stroke: '#9aa6b2', 'stroke-width': 6, 'stroke-linecap': 'round' }, ib);
+  for (let n = 0; n < 4; n++) S('line', { x1: NX(n) + 103, y1: 260, x2: NX(n) + 103, y2: 290, stroke: '#9aa6b2', 'stroke-width': 4 }, ib);
+  S('text', { x: 450, y: 312, 'text-anchor': 'middle', 'font-size': 13, fill: 'currentColor', text: 'InfiniBand / RoCE between nodes · NVLink inside each node' }, ib);
+  // TP group outlines
+  for (let n = 0; n < 4; n++) for (let d = 0; d < DP; d++) {
+    S('rect', { x: NX(n) + 9, y: 89 + d * 84, width: 188, height: 54, rx: 8, fill: 'none', stroke: '#15803d', 'stroke-width': 3 }, tpg);
+    S('text', { x: NX(n) + 103, y: 160 + d * 84, 'text-anchor': 'middle', 'font-size': 12, fill: '#15803d', text: 'TP group · NVLink' }, tpg);
+  }
+  // PP arrows between nodes for each DP row
+  for (let n = 0; n < 3; n++) for (let d = 0; d < DP; d++) {
+    const y = 116 + d * 84;
+    S('path', { class: 'flow', d: `M${NX(n) + 199} ${y} L ${NX(n + 1) + 7} ${y}`, stroke: '#1d5fd6', 'stroke-width': 3, fill: 'none', 'marker-end': 'url(#hpah)' }, ppg);
+  }
+  // DP all-reduce: vertical arrows between rows
+  for (let r = 0; r < 32; r++) {
+    const c = coord(r); if (c.dp !== 0) continue;
+    const [x, y] = XY(r);
+    S('path', { class: 'flow', d: `M${x + 20} ${y + 42} L ${x + 20} ${y + 82}`, stroke: '#ffc400', 'stroke-width': 3, fill: 'none' }, dpg);
+  }
+  // bad mapping: TP across nodes
+  const badRanks = [0, 8, 16, 24];
+  for (let k = 0; k < 3; k++) {
+    const [x1, y1] = XY(badRanks[k]), [x2, y2] = XY(badRanks[k + 1]);
+    S('path', { d: `M${x1 + 20} ${y1} C ${x1 + 20} ${y1 - 40}, ${x2 + 20} ${y2 - 40}, ${x2 + 20} ${y2 - 2}`, stroke: '#d93a1f', 'stroke-width': 3, fill: 'none', 'stroke-dasharray': '6 4', 'marker-end': 'url(#hpar)' }, bad);
+  }
+  // GPUs
+  const G = [];
+  for (let r = 0; r < 32; r++) {
+    const [x, y] = XY(r);
+    const rc = S('rect', { class: 'gpu', x, y, width: 40, height: 40, rx: 6, fill: '#9aa6b2', stroke: '#1b2026', 'stroke-width': 1 }, gpusG);
+    S('text', { x: x + 20, y: y + 25, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#fff', text: 'r' + r }, gpusG);
+    G.push(rc);
+  }
+  const steps = [
+    { zh: '32 张 GPU：4 个节点（园区）× 8 张。节点内是 NVLink 高速传送带，节点之间走 InfiniBand 城际干线，带宽差近一个数量级。', en: '32 GPUs: 4 nodes (parks) × 8. Inside a node is the fast NVLink belt; between nodes runs the InfiniBand line, with nearly 10× less bandwidth.' },
+    { zh: '第一层 TP = 4：同一节点里相邻的 4 张卡结成小组，合切每一层的权重。它们每层都要 All-Reduce，必须在 NVLink 内。', en: 'Level one, TP = 4: 4 neighbouring GPUs in a node form a group that splits every layer\'s weights. They All-Reduce every layer, so they must stay on NVLink.' },
+    { zh: '第二层 PP = 4：80 层切成 4 段，每段 20 层放在一个节点。激活沿蓝色箭头跨节点点对点传递，量小、频率低。', en: 'Level two, PP = 4: 80 layers cut into 4 stages of 20, one per node. Activations flow point to point across nodes along the blue arrows: small and infrequent.' },
+    { zh: '第三层 DP = 2：上排和下排是两条完全相同的流水线，各吃不同的数据。每步结束时，对应位置的两张卡做一次梯度 All-Reduce（黄色）。', en: 'Level three, DP = 2: the top and bottom rows are two identical pipelines on different data. At the end of each step, matching GPUs All-Reduce their gradients (yellow).' },
+    { zh: '一张卡同时属于三个组。以 r13 为例：坐标 (tp 1, dp 1, pp 1)。TP 组 r12–r15，DP 组 {r9, r13}，PP 组 {r5, r13, r21, r29}。', en: 'One GPU belongs to three groups. Take r13: coordinates (tp 1, dp 1, pp 1). TP group r12–r15, DP group {r9, r13}, PP group {r5, r13, r21, r29}.' },
+    { zh: '总账：world = TP × PP × DP = 4 × 4 × 2 = 32。每卡只存 1/16 的参数（TP × PP），global batch 只乘 DP。', en: 'The totals: world = TP × PP × DP = 4 × 4 × 2 = 32. Each GPU stores 1/16 of the parameters (TP × PP), and the global batch multiplies by DP only.' },
+    { zh: '反例：如果把 TP 组排成 r0、r8、r16、r24（跨 4 个节点），每层的 All-Reduce 都要走慢速干线，训练会急剧变慢。所以最勤的通信放最近。', en: 'Counter-example: a TP group of r0, r8, r16, r24 (across 4 nodes) sends every layer\'s All-Reduce over the slow line, and training slows dramatically. Put the most frequent traffic closest.' }
+  ];
+  const T13 = [12, 13, 14, 15], D13 = [9, 13], P13 = [5, 13, 21, 29];
+  const render = i => {
+    G.forEach((g, r) => {
+      const c = coord(r);
+      let f = '#9aa6b2', op = 1, sw = 1, sk = '#1b2026';
+      if (i >= 2 && i !== 6) f = stc[c.pp];
+      if (i === 1) f = '#15803d';
+      if (i === 4) {
+        const inAny = T13.includes(r) || D13.includes(r) || P13.includes(r);
+        op = inAny ? 1 : .25;
+        if (r === 13) { sw = 4; sk = '#d93a1f'; }
+      }
+      if (i === 6) { f = badRanks.includes(r) ? '#d93a1f' : '#9aa6b2'; op = badRanks.includes(r) ? 1 : .35; }
+      g.setAttribute('fill', f); g.setAttribute('opacity', op); g.setAttribute('stroke-width', sw); g.setAttribute('stroke', sk);
+    });
+    tpg.classList.toggle('hide', !(i === 1 || i === 5));
+    ppg.classList.toggle('hide', !(i === 2 || i === 5));
+    dpg.classList.toggle('hide', !(i === 3 || i === 5));
+    bad.classList.toggle('hide', i !== 6);
+    layerT.forEach(t => t.classList.toggle('hide', i < 2 || i === 6));
+    const L = [
+      ['4 nodes × 8 GPUs = 32', '', ''],
+      ['TP = 4 → 8 TP groups', 'each group acts like one big GPU', 'All-Reduce every layer (fwd 2 + bwd 2)'],
+      ['PP = 4 → 4 stages × 20 layers', 'P2P activations across nodes', 'bubble ≈ (PP − 1) / m'],
+      ['DP = 32 / (TP × PP) = 2', 'gradient All-Reduce once per step', 'here DP pairs even share a node'],
+      ['rank 13 = (tp 1, dp 1, pp 1)', 'TP {12,13,14,15} · DP {9,13} · PP {5,13,21,29}', 'rank = tp + 4·(dp + 2·pp)'],
+      ['world = 4 × 4 × 2 = 32', 'params per GPU = 1 / (TP·PP) = 1/16', 'global batch = micro × m × DP'],
+      ['✗ TP spread across nodes', 'every layer crosses InfiniBand', 'rule: TP inside the node, DP outermost']
+    ][i];
+    st1.textContent = L[0]; st2.textContent = L[1]; st3.textContent = L[2];
+  };
+  FA.player('#a1', { steps, render, interval: 3400 });
+}
+{
+  const $ = id => document.getElementById(id);
+  const stc = ['#1d5fd6', '#0f8a8a', '#7a3fd1', '#c2410c', '#15803d', '#b45309', '#be185d', '#0369a1'];
+  const calc = () => {
+    const zh = FA.lang() === 'zh';
+    const P = +$('hP').value, L = +$('hL').value, H = +$('hH').value, g = +$('hG').value, n = +$('hN').value;
+    const tp = Math.max(1, +$('hT').value), pp = Math.max(1, +$('hPP').value), mb = +$('hMB').value, m = +$('hM').value, z = +$('hZ').value;
+    const world = g * n, mp = tp * pp, dp = world / mp, dpi = Math.floor(dp);
+    const loc = P / mp;                                   // B params per GPU
+    const mem = dpi >= 1 ? (z ? 4 * loc + 12 * loc / dpi : 16 * loc) : 16 * loc;   // GB
+    const bub = pp > 1 ? (pp - 1) / (m + pp - 1) : 0;
+    const K = (lb, v) => `<div>${lb}<b>${v}</b></div>`;
+    $('hk').innerHTML = K('world', world) + K('DP', Number.isInteger(dp) ? dp : '—') +
+      K(zh ? '每卡参数' : 'params / GPU', loc.toFixed(2) + ' B') + K(zh ? '每卡模型状态' : 'state / GPU', mem.toFixed(1) + ' GB') +
+      K(zh ? '气泡' : 'bubble', (bub * 100).toFixed(1) + '%') + K('global batch', Number.isInteger(dp) ? mb * m * dp : '—');
+    const it = (cls, zhT, enT) => `<li><span class="${cls}">${cls === 'ok' ? '✓' : cls === 'bad' ? '✗' : '!'}</span> ${zh ? zhT : enT}</li>`;
+    const out = [];
+    out.push(Number.isInteger(dp) && dp >= 1 ? it('ok', `总卡数 ${world} 能被 TP×PP = ${mp} 整除`, `${world} GPUs divide by TP×PP = ${mp}`) : it('bad', `总卡数 ${world} 不能被 TP×PP = ${mp} 整除（或 DP &lt; 1，硬件不足）`, `${world} GPUs don't divide by TP×PP = ${mp} (or DP &lt; 1: not enough hardware)`));
+    out.push(tp <= g ? it('ok', `TP = ${tp} ≤ 每节点 ${g} 卡，TP 组留在 NVLink 内`, `TP = ${tp} ≤ ${g} GPUs per node, TP stays on NVLink`) : it('bad', `TP = ${tp} 超过每节点 ${g} 卡，TP 会跨节点`, `TP = ${tp} exceeds ${g} GPUs per node; TP would cross nodes`));
+    out.push(H % tp === 0 ? it('ok', `heads ${H} 能被 TP 整除`, `${H} heads divide by TP`) : it('bad', `heads ${H} 不能被 TP = ${tp} 整除`, `${H} heads don't divide by TP = ${tp}`));
+    out.push(L % pp === 0 ? it('ok', `层数 ${L} 能被 PP 整除（每段 ${L / pp} 层）`, `${L} layers divide by PP (${L / pp} per stage)`) : it('warn', `层数 ${L} 不能被 PP = ${pp} 整除，stage 不均`, `${L} layers don't divide by PP = ${pp}; uneven stages`));
+    if (pp > 1) out.push(m >= 4 * pp ? it('ok', `m = ${m} ≥ 4·PP = ${4 * pp}`, `m = ${m} ≥ 4·PP = ${4 * pp}`) : it('warn', `m = ${m} &lt; 4·PP = ${4 * pp}，气泡偏大`, `m = ${m} &lt; 4·PP = ${4 * pp}; large bubble`));
+    out.push(mem < 60 ? it('ok', `模型状态 ${mem.toFixed(1)} GB，80 GB 卡还剩约 ${(80 - mem).toFixed(0)} GB 给激活`, `Model state ${mem.toFixed(1)} GB leaves about ${(80 - mem).toFixed(0)} GB of an 80 GB GPU for activations`) :
+      mem < 80 ? it('warn', `模型状态 ${mem.toFixed(1)} GB，激活空间很紧`, `Model state ${mem.toFixed(1)} GB; little room for activations`) :
+      it('bad', `模型状态 ${mem.toFixed(1)} GB &gt; 80 GB，加大 TP/PP 或开 ZeRO`, `Model state ${mem.toFixed(1)} GB &gt; 80 GB; raise TP/PP or use ZeRO`));
+    $('hchk').innerHTML = out.join('');
+    // mapping strip: nodes with GPUs coloured by pipeline stage (Megatron order tp, dp, pp)
+    const svg = $('hmap'); while (svg.firstChild) svg.removeChild(svg.firstChild);
+    const shown = Math.min(n, 16), nw = 880 / shown, cw = Math.min(14, (nw - 8) / g);
+    for (let k = 0; k < shown; k++) {
+      FA.svg('rect', { x: 10 + k * nw, y: 6, width: nw - 6, height: 40, rx: 5, fill: 'none', stroke: 'currentColor', opacity: .4 }, svg);
+      for (let j = 0; j < g; j++) {
+        const r = k * g + j, ps = Number.isInteger(dp) ? Math.floor(r / (tp * dp)) : 0;
+        FA.svg('rect', { x: 13 + k * nw + j * cw, y: 12, width: cw - 2, height: 28, rx: 2, fill: Number.isInteger(dp) ? stc[ps % 8] : '#9aa6b2', opacity: Number.isInteger(dp) ? .85 : .4 }, svg);
+      }
+    }
+    FA.svg('text', { x: 10, y: 66, 'font-size': 13, fill: 'currentColor', text: (zh ? '每个框 = 一个节点，颜色 = PP stage（rank 顺序 tp→dp→pp）' : 'each box = one node, colour = PP stage (rank order tp→dp→pp)') + (n > 16 ? (zh ? '，只画前 16 个节点' : ', first 16 nodes shown') : '') }, svg);
+  };
+  ['hP', 'hL', 'hH', 'hG', 'hN', 'hT', 'hPP', 'hMB', 'hM', 'hZ'].forEach(id => $(id).addEventListener('input', calc));
+  document.addEventListener('fa-lang', calc);
+  calc();
+}
+</script>
+</body>
+</html>

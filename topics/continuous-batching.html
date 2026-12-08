@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Continuous Batching 与调度 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .bar,#a2 .blk{transition:width .8s ease,opacity .4s}
+#a1 .now{transition:transform .8s ease}
+#a1 .hide,#a2 .hide{opacity:0}
+#a2 .row{transition:opacity .5s}
+</style>
+</head>
+<body data-topic="continuous-batching">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">交付中心的食堂只有 4 个座位（GPU 一轮能并行处理的序列数）。老规矩是<b>整桌开席</b>：凑满 4 位客人才上菜，整桌<b>最慢的那位</b>吃完才撤桌、换下一桌。吃 3 口就饱的客人只能干坐着，门外排队的人越排越长。这就是<b>静态批处理（Static Batching）</b>：请求长短差很多，短请求释放出来的座位一直空着。</p>
+    <p class="zh">新厂长改成<b>流水席</b>：每上完一道菜（一次 decode 迭代）就看一眼，谁吃完了立刻撤盘，门口的人马上补座。座位几乎永远是满的。这就是 <b>Continuous Batching</b>（又叫 in-flight / iteration-level batching）：调度的边界从“整个请求”缩小到“一次迭代”。</p>
+    <p class="zh">新问题：一位客人点了一桌 2000 道的大套餐（长 prompt 的 Prefill），厨房一轮全给他做，其他正在吃的人就要停筷等很久（ITL 尖峰）。办法是<b>分批上菜</b>（Chunked Prefill）：每轮厨房有固定的出菜预算（token budget），先保证每位在座客人一道，剩下的预算再分给大套餐的一段。</p>
+    <p class="en">The canteen has only 4 seats (the sequences the GPU runs together each step). The old rule was <b>whole-table service</b>: wait until 4 guests sit down, serve, and clear the table only when the <b>slowest guest</b> is done. A guest who is full after 3 bites just sits there while the line outside grows. That is <b>static batching</b>: requests differ wildly in length, and seats freed by short ones stay empty.</p>
+    <p class="en">The new manager runs a <b>rolling banquet</b>: after every round of dishes (one decode iteration) he checks the room, clears anyone who is done and seats the next person at once. Seats stay almost always full. That is <b>continuous batching</b> (also in-flight or iteration-level batching): the scheduling boundary shrinks from "a whole request" to "one iteration".</p>
+    <p class="en">New problem: one guest orders a 2000-dish banquet (prefill of a long prompt). If the kitchen spends a whole round on him, everyone else waits with chopsticks in the air (an ITL spike). The fix is <b>serving it in portions</b> (chunked prefill): each round has a fixed dish budget (token budget); first every seated guest gets one dish, and the remaining budget goes to the next portion of the banquet.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">推理系统</span><span class="en">Inference system</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">座位数</span><span class="en">Number of seats</span></td><td><code>max_num_seqs</code></td><td><span class="zh">一轮最多的活动序列数（batch 宽度）</span><span class="en">Max active sequences per step (batch width)</span></td></tr>
+      <tr><td><span class="zh">每轮出菜预算</span><span class="en">Dishes per round</span></td><td><code>max_num_batched_tokens</code></td><td><span class="zh">一轮真实工作量：decode 1 token/序列，prefill 可上千</span><span class="en">The real work per step: decode is 1 token/seq, prefill can be thousands</span></td></tr>
+      <tr><td><span class="zh">整桌开席、整桌撤</span><span class="en">Whole-table service</span></td><td>Static batching</td><td><span class="zh">等最长的序列，产生 padding 浪费</span><span class="en">Waits for the longest sequence; padding waste</span></td></tr>
+      <tr><td><span class="zh">等几分钟凑一桌</span><span class="en">Wait a bit to fill a table</span></td><td>Dynamic batching</td><td><span class="zh">只解决“开始时怎么组批”，中途不补位</span><span class="en">Only fixes how a batch starts; no refill mid-way</span></td></tr>
+      <tr><td><span class="zh">流水席，随吃随补</span><span class="en">Rolling banquet</span></td><td>Continuous / iteration-level batching</td><td><span class="zh">完成即退出，新请求下一轮进入</span><span class="en">Finished requests leave, new ones join next step</span></td></tr>
+      <tr><td><span class="zh">大套餐分批上</span><span class="en">Banquet in portions</span></td><td>Chunked prefill</td><td><span class="zh">长 prompt 不再独占一轮，ITL 更稳</span><span class="en">Long prompts no longer hog a step; steadier ITL</span></td></tr>
+      <tr><td><span class="zh">衣帽间满了请人暂离</span><span class="en">Cloakroom full, ask a guest to step out</span></td><td>Preemption (recompute / swap)</td><td><span class="zh">KV 不够时释放某请求的 KV，之后重算或换回</span><span class="en">When KV runs out, free a request's KV; recompute or swap back later</span></td></tr>
+      <tr><td><span class="zh">门口限流</span><span class="en">Door control</span></td><td>Admission / backpressure</td><td><span class="zh">连续组批不能突破物理容量</span><span class="en">Continuous batching can't beat physical capacity</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 1：整桌开席 vs 流水席</span><span class="en">Animation 1: whole-table vs rolling banquet</span></h2>
+  <p class="zh">同一队请求（字母后数字 = 要生成的 token 数），4 个座位，每格 = 一次 decode 迭代。红线是“现在”。</p>
+  <p class="en">The same request queue (the number after each letter = tokens to generate), 4 seats, one cell = one decode iteration. The red line is "now".</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 440" role="img" aria-label="Static vs continuous batching Gantt chart">
+      <g id="cb-grid"></g><g id="cb-bars"></g><g id="cb-top"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 2：Chunked Prefill 让出菜节奏变稳</span><span class="en">Animation 2: chunked prefill steadies the rhythm</span></h2>
+  <p class="zh">32 个序列在 decode（绿），一个 2048 token 的长 prompt 到达（蓝）。块宽 ∝ 这一轮的耗时（示意成本模型：一轮 ≈ 10 ms 固定开销 + 0.09 ms × prefill token 数，推导见下文“例子”）；每块结束时每个 decode 用户拿到一个 token。</p>
+  <p class="en">32 sequences are decoding (green) when a 2048-token prompt arrives (blue). Block width ∝ step time (illustrative cost model: one step ≈ 10 ms fixed + 0.09 ms × prefill tokens; derived in the Example below). At the end of each block every decoding user gets one token.</p>
+  <div class="anim" id="a2"><div class="stage">
+    <svg viewBox="0 0 900 300" role="img" aria-label="Chunked prefill timeline">
+      <g id="ck"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <h3><span class="zh">三种 Batching 不要混淆</span><span class="en">Three kinds of batching</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th></th><th><span class="zh">何时组批</span><span class="en">When the batch forms</span></th><th><span class="zh">中途能否进出</span><span class="en">Join/leave mid-way?</span></th><th><span class="zh">适合</span><span class="en">Good for</span></th></tr></thead>
+    <tbody>
+      <tr><td>Static</td><td><span class="zh">执行前固定</span><span class="en">Fixed before running</span></td><td><span class="zh">否，全部完成才换批</span><span class="en">No; next batch only when all finish</span></td><td><span class="zh">离线、长度已分桶；shape 稳定易用 CUDA Graph</span><span class="en">Offline, length-bucketed; stable shapes suit CUDA Graphs</span></td></tr>
+      <tr><td>Dynamic</td><td><span class="zh">短窗口内收集兼容请求</span><span class="en">Collect compatible requests in a short window</span></td><td><span class="zh">否</span><span class="en">No</span></td><td><span class="zh">固定输出 shape 的模型服务</span><span class="en">Models with fixed output shapes</span></td></tr>
+      <tr><td>Continuous</td><td><span class="zh">每个迭代重新组成</span><span class="en">Re-formed every iteration</span></td><td><span class="zh">是，完成即退出、新请求补位</span><span class="en">Yes; done ones leave, new ones fill in</span></td><td><span class="zh">自回归 LLM 在线服务</span><span class="en">Online autoregressive LLM serving</span></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">Continuous Batching 来自 Orca（OSDI'22）的 iteration-level scheduling，是<b>调度策略</b>而不是一个 CUDA kernel。它要配合 packed input（把有效 token 紧排，不 padding）、Block Table、KV Cache Manager 和变长 Attention 才能落地。</p>
+  <p class="en">Continuous batching comes from Orca's iteration-level scheduling (OSDI'22). It is a <b>scheduling policy</b>, not a CUDA kernel. It needs packed inputs (valid tokens laid end to end, no padding), block tables, a KV cache manager and variable-length attention to work.</p>
+
+  <h3><span class="zh">Scheduler 每轮做什么</span><span class="en">What the scheduler does every step</span></h3>
+  <pre><code>while server_alive:
+    collect_new_requests()
+    propagate_cancellation()            # client gone -&gt; stop now, free KV
+    reclaim_finished_kv_blocks()
+    budget = max_num_batched_tokens
+    schedule_decode_requests(budget, kv_budget, deadlines)   # 1 token each
+    schedule_prefill_chunks(remaining_budget, kv_budget, priorities)
+    reserve_kv_blocks()                 # reserve BEFORE running, never OOM mid-step
+    execute_one_iteration()
+    sample_and_stream_tokens()
+    update_request_state_and_metrics()</code></pre>
+  <p class="zh">至少维护三类队列：<b>Waiting</b>（已准入未开始）、<b>Running</b>（已有 KV）、<b>Finished/Cancelled</b>（待回收）；有抢占时还有 <b>Swapped/Paused</b>。</p>
+  <p class="en">It keeps at least three queues: <b>Waiting</b> (admitted, not started), <b>Running</b> (holds KV), <b>Finished/Cancelled</b> (to reclaim); with preemption also <b>Swapped/Paused</b>.</p>
+
+  <h3><span class="zh">四个预算一起管</span><span class="en">Four budgets at once</span></h3>
+  <ul class="zh">
+    <li><b>Sequence budget</b> <code>max_num_seqs</code>：太小 GPU 吃不饱，太大 KV 压力和单步延迟上升。</li>
+    <li><b>Token budget</b> <code>max_num_batched_tokens</code>：只看序列数会把“128 个 decode token”和“128 个 8K prompt”当成一样贵。</li>
+    <li><b>KV budget</b>：KV_used + KV_reserved + KV_new ≤ KV_capacity，否则等待、拒绝或抢占。先执行后 OOM 不叫调度。</li>
+    <li><b>Time / SLO budget</b>：一轮太大，ITL 就超标。目标是在 P99 TTFT 与 P99 ITL 满足 SLO 时最大化 Goodput。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Sequence budget</b> <code>max_num_seqs</code>: too small starves the GPU; too large raises KV pressure and step latency.</li>
+    <li><b>Token budget</b> <code>max_num_batched_tokens</code>: counting sequences alone treats "128 decode tokens" and "128 prompts of 8K" as equal.</li>
+    <li><b>KV budget</b>: KV_used + KV_reserved + KV_new ≤ KV_capacity, else wait, reject or preempt. Running first and OOMing later is not scheduling.</li>
+    <li><b>Time / SLO budget</b>: a step that is too big breaks ITL. The goal is max goodput subject to P99 TTFT and P99 ITL SLOs.</li>
+  </ul>
+  <div class="formula">B_token = N_decode + Σ_j C_j^prefill,&nbsp;&nbsp; C_i = min(PromptRemaining_i, BudgetRemaining)</div>
+
+  <h3><span class="zh">Prefill 优先、Decode 优先与 Chunked Prefill</span><span class="en">Prefill-first, decode-first and chunked prefill</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">策略</span><span class="en">Policy</span></th><th><span class="zh">好处</span><span class="en">Gain</span></th><th><span class="zh">代价</span><span class="en">Cost</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">Prefill 优先</span><span class="en">Prefill-first</span></td><td><span class="zh">新请求 TTFT 低</span><span class="en">Low TTFT for new requests</span></td><td><span class="zh">大 prompt 占满一轮，在途请求 ITL 尖峰</span><span class="en">A big prompt fills a step; ITL spikes for running users</span></td></tr>
+      <tr><td><span class="zh">Decode 优先</span><span class="en">Decode-first</span></td><td><span class="zh">流式输出平稳</span><span class="en">Smooth streaming</span></td><td><span class="zh">decode 一直占满预算时新请求<b>饿死</b>，需最低 prefill 配额 / aging</span><span class="en">New prompts can <b>starve</b> if decode fills the budget; needs a prefill quota or aging</span></td></tr>
+      <tr><td>Chunked prefill</td><td><span class="zh">prefill 与 decode 同轮共存，ITL 可控</span><span class="en">Prefill and decode share a step; ITL under control</span></td><td><span class="zh">更多迭代、更多 launch，小 chunk GEMM 效率降，长请求 TTFT 可能变大</span><span class="en">More steps and launches; small chunks hurt GEMM efficiency; long-prompt TTFT may grow</span></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">Chunked Prefill 与“stall-free”调度在 Sarathi-Serve（OSDI'24）中被系统化提出。Chunk 大小是 TTFT、ITL、吞吐之间的旋钮，没有跨硬件通用的最优值。当前 vLLM V1 在可用场景默认开启 Chunked Prefill（以本机 <code>--help</code> 和启动日志为准）。</p>
+  <p class="en">Chunked prefill with "stall-free" scheduling was laid out systematically in Sarathi-Serve (OSDI'24). Chunk size is a knob between TTFT, ITL and throughput; no value is best on all hardware. Current vLLM V1 enables chunked prefill by default where supported (check your local <code>--help</code> and startup log).</p>
+
+  <h3><span class="zh">抢占与过载</span><span class="en">Preemption and overload</span></h3>
+  <p class="zh">KV 不够时可以拒绝新请求、暂停低优先级请求、<b>丢掉其 KV 稍后重算（recompute）</b>或 <b>换出到主机内存（swap/offload）</b>。抢占不是免费的：重算省下现在的显存，却增加未来的 GPU 工作和尾延迟。到达率 λ 超过服务率 μ（ρ = λ/μ → 1）时，Continuous Batching 也救不了，需要 Admission Control 与 Backpressure。</p>
+  <p class="en">When KV runs out you can reject new requests, pause low-priority ones, <b>drop their KV and recompute later</b>, or <b>swap it to host memory</b>. Preemption isn't free: recompute saves memory now but adds GPU work and tail latency later. When arrival rate λ approaches service rate μ (ρ = λ/μ → 1), continuous batching can't save you; you need admission control and backpressure.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：静态批的 padding 浪费</span><span class="en">Example: padding waste in a static batch</span></h2>
+  <p class="zh">示意：一个静态 batch 里 4 个请求要生成 5、10、25、100 个 token。batch 必须跑满 100 步。</p>
+  <p class="en">Illustration: 4 requests in a static batch generate 5, 10, 25 and 100 tokens. The batch must run all 100 steps.</p>
+  <pre><code>useful slots    = 5 + 10 + 25 + 100     = 140
+allocated slots = 4 x 100               = 400
+efficiency      = 140 / 400             = 35 %       (65 % of seat-steps sit idle)
+
+Waste_static = 1 - sum(O_i) / (B * max(O_i))</code></pre>
+  <p class="zh">动画 1 的玩具队列里，到第 16 步时静态批完成 <b>8</b> 个请求（前 15 步座位利用率 38/60 ≈ 63%），流水席完成 <b>12</b> 个，座位一直满。注意：Continuous Batching 不减少每个有效 token 的计算量，它减少的是空座、排队、队头阻塞和被取消后的无效 decode。</p>
+  <p class="en">In the toy queue of animation 1, by step 16 static batching finishes <b>8</b> requests (seat use over the first 15 steps 38/60 ≈ 63%) while the rolling banquet finishes <b>12</b> with seats always full. Note: continuous batching does not cut the compute per useful token; it cuts empty seats, queueing, head-of-line blocking and wasted decode after cancel.</p>
+  <p class="zh">Token budget 例子：<code>max_num_batched_tokens = 512</code>，32 个序列在 decode，占 32；剩下 480 给 2048 token 的 prompt，切成 480 + 480 + 480 + 480 + 128，共 5 轮完成 prefill。</p>
+  <p class="en">Token budget example: <code>max_num_batched_tokens = 512</code> with 32 decoding sequences uses 32; the other 480 go to the 2048-token prompt, split as 480 + 480 + 480 + 480 + 128, so its prefill finishes in 5 steps.</p>
+  <p class="zh">动画 2 的成本模型从哪来（示意，A100 80GB 上的 7B 模型粗估）：decode 一轮至少要读一遍 14 GB 权重，约 7 ms，再加上 KV 读取和调度开销，取 <b>≈10 ms</b>；Prefill 每 token 约 14 GFLOP，按 312 TFLOPS 峰值的 50% 算约 156 TFLOPS，即每 token <b>≈0.09 ms</b>。于是：</p>
+  <p class="en">Where the cost model of animation 2 comes from (illustrative, a rough estimate for a 7B model on an A100 80GB): one decode step must read the 14 GB of weights at least once, about 7 ms, plus KV reads and overhead, so take <b>≈10 ms</b>. Prefill costs about 14 GFLOP per token; at 50% of the 312 TFLOPS peak, about 156 TFLOPS, that is <b>≈0.09 ms</b> per token. So:</p>
+  <pre><code>decode-only step           = 10 ms
+step with 2048-token prefill = 10 + 2048 x 0.09 = ~194 ms   -&gt; ITL ~19x for every decoding user
+step with a 480-token chunk  = 10 +  480 x 0.09 = ~53 ms    -&gt; ITL ~5x, but spread over 5 steps</code></pre>
+  <pre><code>vllm serve "$MODEL" --gpu-memory-utilization 0.85 \
+  --max-num-seqs 32 --max-num-batched-tokens 2048
+# sweep max-num-seqs and max-num-batched-tokens one at a time, with an open-loop load
+vllm bench serve --model "$MODEL" --request-rate 4 --max-concurrency 32 \
+  --random-input-len 1024 --random-output-len 256 --percentile-metrics ttft,tpot,itl</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>把 Dynamic Batching 当 Continuous Batching。</b>只在开始前等一个窗口组批，不等于每轮补位。</li>
+    <li><b>只调 <code>max_num_seqs</code>。</b>请求数表达不了 prompt 成本，要同时看 token budget、KV block 和上下文长度。</li>
+    <li><b>Token budget 越大越好。</b>大预算可能提高 GEMM 效率，也会阻塞 decode、恶化 ITL。扫描找 SLO Goodput 峰值。</li>
+    <li><b>KV 满了还继续加并发。</b>抢占和重算增多，吞吐看似不变而 P99 爆炸。</li>
+    <li><b>用闭环客户端压测。</b>闭环会随服务变慢而自动降速，掩盖过载；找容量要用固定到达率的开环压测。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Calling dynamic batching continuous batching.</b> Waiting for a window before starting is not refilling every step.</li>
+    <li><b>Tuning only <code>max_num_seqs</code>.</b> Request count says nothing about prompt cost; watch the token budget, KV blocks and context length too.</li>
+    <li><b>"A bigger token budget is always better."</b> It may help GEMM efficiency but blocks decode and worsens ITL. Sweep to find the goodput peak.</li>
+    <li><b>Adding concurrency when KV is full.</b> Preemption and recompute rise; throughput looks flat while P99 explodes.</li>
+    <li><b>Load testing with a closed loop.</b> A closed-loop client slows down with the server and hides overload; use an open-loop fixed arrival rate to find capacity.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：为什么 LLM 服务需要迭代级调度？</span><span class="en">Interview: why does LLM serving need iteration-level scheduling?</span></summary><div>
+    <p class="zh">每个请求要经历数量不确定的 decode step，结束时间不同。静态 batch 必须等最长序列，产生空转；迭代级调度让完成或取消的请求立即退出，新请求下一轮进入，减少 padding、队头阻塞和小 batch 空洞。</p>
+    <p class="en">Each request runs an unknown number of decode steps and finishes at a different time. A static batch waits for the longest sequence and idles; iteration-level scheduling lets finished or cancelled requests leave at once and new ones join next step, cutting padding, head-of-line blocking and small-batch gaps.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：为什么要同时限制 sequence 数和 token 数？</span><span class="en">Interview: why limit both sequences and tokens?</span></summary><div>
+    <p class="zh">Sequence 数描述 batch 宽度；token 数描述本轮真实工作量。Decode 每序列每轮 1 个 token，prefill 一次可上千 token，只限请求数无法控制单轮耗时。</p>
+    <p class="en">Sequence count is the batch width; token count is the real work this step. Decode is 1 token per sequence per step, while prefill can be thousands, so limiting requests alone can't bound step time.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：Continuous Batching 为什么依赖 PagedAttention？</span><span class="en">Interview: why does continuous batching lean on PagedAttention?</span></summary><div>
+    <p class="zh">严格说逻辑上不是必须，但请求随时进出、长度不一，需要灵活分配 KV。Block 化管理减少按最大长度连续预留的碎片，并支持快速回收、前缀共享和抢占，所以 vLLM 把两者绑在一起。</p>
+    <p class="en">Strictly it isn't logically required, but requests join and leave at any time with different lengths, so KV must be allocated flexibly. Block-based management cuts the fragmentation of max-length contiguous reservations and supports fast reclaim, prefix sharing and preemption, which is why vLLM pairs them.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">流水席：每上一道菜就撤走吃完的、补上排队的；大套餐分批上，别让全桌停筷。</p>
+  <p class="en">Rolling banquet: after every round of dishes, clear the finished guests and seat the next; serve the big banquet in portions so nobody else stops eating.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="inference-arch,paged-attention,kv-cache,pd-disaggregation,cuda-graph"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://www.usenix.org/conference/osdi22/presentation/yu">Orca: A Distributed Serving System for Transformer-Based Generative Models</a> — Yu et al., OSDI 2022</li><li><a href="https://arxiv.org/abs/2309.06180">Efficient Memory Management for Large Language Model Serving with PagedAttention</a> — Kwon et al., SOSP 2023</li><li><a href="https://arxiv.org/abs/2403.02310">Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve</a> — Agrawal et al., OSDI 2024</li><li><a href="https://docs.vllm.ai/">vLLM documentation</a> — vLLM project</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const grid = document.getElementById('cb-grid'), barsG = document.getElementById('cb-bars'), top = document.getElementById('cb-top');
+  const en = () => FA.lang() === 'en';
+  const X0 = 140, CW = 40, RH = 30, PY = [56, 256];
+  const Q = [['A', 3], ['B', 5], ['C', 8], ['D', 4], ['E', 6], ['F', 2], ['G', 7], ['H', 3], ['I', 4], ['J', 5], ['K', 4], ['L', 3], ['M', 5], ['N', 4], ['O', 6], ['P', 3]];
+  const pal = ['#1d5fd6', '#0e7490', '#7a3fd1', '#c2410c', '#15803d', '#b45309', '#be185d', '#475569'];
+  const col = k => pal[k % pal.length];
+  // static schedule: batches of 4
+  const stat = [], idle = [];
+  for (let b = 0, t = 0; b * 4 < Q.length; b++) {
+    const grp = Q.slice(b * 4, b * 4 + 4), end = t + Math.max(...grp.map(q => q[1]));
+    grp.forEach((q, s) => { stat.push({ k: b * 4 + s, seat: s, a: t, b: t + q[1] }); if (t + q[1] < end) idle.push({ seat: s, a: t + q[1], b: end }); });
+    t = end;
+  }
+  // continuous schedule: earliest free seat takes next
+  const cont = [], free = [0, 0, 0, 0];
+  Q.forEach((q, k) => { let s = 0; for (let j = 1; j < 4; j++) if (free[j] < free[s]) s = j; cont.push({ k, seat: s, a: free[s], b: free[s] + q[1] }); free[s] += q[1]; });
+  // panels
+  const titles = [], seatsL = [];
+  PY.forEach((py, p) => {
+    titles.push(S('text', { x: 14, y: py - 18, 'font-size': 14, 'font-weight': 700, fill: p ? '#15803d' : '#d93a1f' }, grid));
+    for (let s = 0; s < 4; s++) {
+      seatsL.push(S('text', { x: 14, y: py + s * RH + 20, 'font-size': 13, fill: 'currentColor' }, grid));
+      for (let c = 0; c < 16; c++) S('rect', { x: X0 + c * CW, y: py + s * RH, width: CW, height: RH, fill: 'none', stroke: 'currentColor', opacity: .15 }, grid);
+    }
+    for (let c = 0; c <= 16; c += 4) S('text', { x: X0 + c * CW, y: py - 4, 'font-size': 12, 'text-anchor': 'middle', fill: 'currentColor', opacity: .7, text: c }, grid);
+  });
+  const mk = (list, py, isIdle) => list.map(r => {
+    const g = S('g', {}, barsG);
+    const rect = S('rect', { class: 'bar', x: X0 + r.a * CW + 1, y: py + r.seat * RH + 3, width: 0, height: RH - 6, rx: 4, fill: isIdle ? '#9aa6b2' : col(r.k), opacity: isIdle ? .35 : .9 }, g);
+    const t = isIdle ? null : S('text', { x: X0 + r.a * CW + 7, y: py + r.seat * RH + 20, 'font-size': 12, 'font-weight': 700, fill: '#fff', text: Q[r.k][0] + Q[r.k][1] }, g);
+    return { r, rect, t };
+  });
+  const SB = mk(stat, PY[0], false), SI = mk(idle, PY[0], true), CB = mk(cont, PY[1], false);
+  const nowL = PY.map(py => S('line', { class: 'now', x1: 0, y1: py - 6, x2: 0, y2: py + 4 * RH + 6, stroke: '#d93a1f', 'stroke-width': 3 }, top));
+  const cnt = PY.map((py, p) => S('text', { x: X0 + 16 * CW + 14, y: py + 46, 'font-size': 14, 'font-weight': 700, fill: 'currentColor' }, top));
+  const cnt2 = PY.map((py, p) => S('text', { x: X0 + 16 * CW + 14, y: py + 70, 'font-size': 13, fill: 'currentColor' }, top));
+  const note = S('text', { x: X0, y: PY[0] + 4 * RH + 30, 'font-size': 13, 'font-weight': 700, fill: '#d93a1f' }, top);
+  const note2 = S('text', { x: X0, y: PY[1] + 4 * RH + 30, 'font-size': 13, 'font-weight': 700, fill: '#15803d' }, top);
+  const T = [0, 3, 5, 8, 12, 16, 16];
+  const steps = [
+    { zh: '同一队 16 个请求，4 个座位。上面是“整桌开席”（静态批），下面是“流水席”（Continuous Batching）。A、B、C、D 同时入座。', en: 'Same queue of 16 requests and 4 seats. Top: whole-table service (static batching). Bottom: rolling banquet (continuous batching). A, B, C and D sit down together.' },
+    { zh: '第 3 步：A 吃完了。静态批里它的座位变灰——空等；流水席立刻让 E 入座。', en: 'Step 3: A is done. In the static batch its seat turns grey and sits idle; the rolling banquet seats E at once.' },
+    { zh: '第 5 步：D、B 也吃完。静态批已有 3 个座位空转，全在等最慢的 C（8 道菜）。流水席补上 F、G。', en: 'Step 5: D and B are done too. The static batch now idles 3 seats, all waiting for slow C (8 dishes). The rolling banquet seats F and G.' },
+    { zh: '第 8 步：C 终于吃完，静态批才开第二桌 E–H。流水席这时已经送走 5 位客人（静态批 4 位），并且 4 个座位一直坐满。', en: 'Step 8: C finally finishes, and only now does the static batch start table 2 (E–H). The rolling banquet has already served 5 guests (static: 4), with all 4 seats always busy.' },
+    { zh: '第 12 步：静态批第二桌又在等最慢的 G（7 道）。灰色格子就是 padding 浪费：GPU 在算，但没有产出。', en: 'Step 12: table 2 of the static batch waits for slow G (7 dishes). Grey cells are padding waste: the GPU runs but produces nothing.' },
+    { zh: '第 16 步：静态批完成 8 个请求，流水席完成 12 个。同样的座位、同样的菜量，差别只在调度粒度。', en: 'Step 16: static batching has finished 8 requests, the rolling banquet 12. Same seats, same work; only the scheduling granularity differs.' },
+    { zh: '小结：静态批前 15 步座位利用率 38/60 ≈ 63%；流水席只要队列不空就接近 100%。真实系统还受 KV 容量、token budget 约束。', en: 'Summary: static batching uses 38/60 ≈ 63% of seat-steps in the first 15 steps; the rolling banquet stays near 100% while the queue is non-empty. Real systems are also bound by KV capacity and the token budget.' }
+  ];
+  const setBars = (B, t) => B.forEach(({ r, rect, t: tt }) => {
+    const w = Math.max(0, Math.min(r.b, t) - r.a) * CW - 2;
+    rect.setAttribute('width', Math.max(0, w)); rect.classList.toggle('hide', w <= 0);
+    if (tt) tt.classList.toggle('hide', w < 26);
+  });
+  const render = i => {
+    const t = T[i];
+    titles[0].textContent = en() ? 'Static batching: whole table' : '静态批：整桌开席、整桌撤';
+    titles[1].textContent = en() ? 'Continuous batching: rolling banquet' : 'Continuous Batching：流水席';
+    seatsL.forEach((e, k) => { e.textContent = (en() ? 'Seat ' : '座位 ') + (k % 4); });
+    setBars(SB, t); setBars(SI, t); setBars(CB, t);
+    nowL.forEach(l => { l.style.transform = `translate(${X0 + t * CW}px,0)`; });
+    const dS = stat.filter(r => r.b <= t).length, dC = cont.filter(r => r.b <= t).length;
+    cnt[0].textContent = (en() ? 'done: ' : '完成：') + dS; cnt[1].textContent = (en() ? 'done: ' : '完成：') + dC;
+    cnt2[0].textContent = i === 6 ? (en() ? 'seat use 63%' : '座位利用 63%') : '';
+    cnt2[1].textContent = i === 6 ? (en() ? 'seat use ~100%' : '座位利用 ~100%') : '';
+    note.textContent = (i >= 2 && i <= 4) ? (en() ? 'grey = seat idle, waiting for the slowest guest' : '灰色 = 座位空等最慢的客人') : '';
+    note2.textContent = (i >= 1 && i <= 5) ? (en() ? 'a freed seat is refilled at the next iteration' : '空出的座位下一轮立刻补人') : '';
+  };
+  FA.player('#a1', { steps, render, interval: 3000 });
+}
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const g = document.getElementById('ck');
+  const en = () => FA.lang() === 'en';
+  const X0 = 150, W = (d, p) => 2.7 * (10 + 0.09 * p); // illustrative step cost in ms (see Example), 2.7 px per ms
+  // row A: no chunk ; row B: chunked
+  const rowA = [[32, 0], [32, 0], [32, 0], [32, 2048], [32, 0], [32, 0]];
+  const rowB = [[32, 0], [32, 0], [32, 0], [32, 480], [32, 480], [32, 480], [32, 480], [32, 128]];
+  const Y = [70, 190];
+  const lab = Y.map(y => S('text', { x: 14, y: y + 26, 'font-size': 13, 'font-weight': 700, fill: 'currentColor' }, g));
+  const build = (row, y) => { let x = X0; return row.map(([d, p]) => {
+    const w = W(d, p), grp = S('g', { class: 'blk' }, g);
+    const dw = p ? Math.max(14, w * d / (d + p)) : w - 3;
+    S('rect', { x, y, width: dw, height: 40, rx: 3, fill: '#15803d', opacity: .85 }, grp);
+    if (p) { S('rect', { x: x + dw, y, width: w - dw - 3, height: 40, rx: 3, fill: '#1d5fd6', opacity: .85 }, grp); S('text', { x: x + dw + (w - dw) / 2, y: y + 25, 'text-anchor': 'middle', 'font-size': 12, fill: '#fff', text: p }, grp); }
+    S('path', { d: `M${x + w - 3} ${y - 4} l0 -10`, stroke: '#d93a1f', 'stroke-width': 2 }, grp);
+    const o = { grp, x, w }; x += w; return o; }); };
+  const A = build(rowA, Y[0]), B = build(rowB, Y[1]);
+  const spikeA = S('path', { d: `M${A[2].x + A[2].w - 3} ${Y[0] - 22} H${A[3].x + A[3].w - 3}`, stroke: '#d93a1f', 'stroke-width': 2, 'marker-end': '' }, g);
+  const spikeT = S('text', { x: A[3].x + A[3].w / 2, y: Y[0] - 28, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#d93a1f' }, g);
+  const ittB = S('text', { x: B[4].x, y: Y[1] - 22, 'font-size': 13, 'font-weight': 700, fill: '#1d5fd6' }, g);
+  const ttftB = S('text', { x: X0, y: Y[1] + 66, 'font-size': 13, fill: 'currentColor' }, g);
+  const ttftA = S('text', { x: X0, y: Y[0] + 66, 'font-size': 13, fill: 'currentColor' }, g);
+  const legend = S('text', { x: 14, y: 290, 'font-size': 12, fill: 'currentColor', opacity: .8 }, g);
+  const steps = [
+    { zh: '平时：32 个用户在 decode，每轮 32 个 token，轮次短而均匀；每个红色刻度 = 每个用户拿到 1 个 token。', en: 'Normally: 32 users decode, 32 tokens per step, short even steps; each red tick = every user gets 1 token.' },
+    { zh: '不切块：2048 token 的 prompt 一次塞进一轮，这一轮变得很长。正在聊天的 32 个用户的下一个字要等约 19 倍的时间——ITL 尖峰。', en: 'No chunking: the 2048-token prompt goes into one step, which becomes very long. The 32 chatting users wait about 19× longer for their next word: an ITL spike.' },
+    { zh: 'Chunked Prefill：每轮预算 512，先给 32 个 decode，剩下 480 给长 prompt。切成 480×4 + 128，五轮做完，每轮约是平时的 5 倍，而不是 19 倍。', en: 'Chunked prefill: budget 512 per step; 32 go to decode first, the remaining 480 to the long prompt. Split 480×4 + 128, done in five steps, each about 5× a normal step instead of 19×.' },
+    { zh: '取舍：ITL 稳了，但长 prompt 自己的 TTFT 推迟到第 5 块结束，还多了 launch 和调度开销。chunk 大小就是 TTFT 与 ITL 之间的旋钮。', en: 'Trade-off: ITL is steady, but the long prompt\'s own TTFT moves to the end of chunk 5, with extra launch and scheduling cost. Chunk size is the knob between TTFT and ITL.' }
+  ];
+  const render = i => {
+    lab[0].textContent = en() ? 'No chunking' : '不切块';
+    lab[1].textContent = en() ? 'Chunked (512)' : '切块（512）';
+    A.forEach((b, k) => b.grp.classList.toggle('hide', i === 0 ? k === 3 || k > 3 : false));
+    B.forEach(b => b.grp.classList.toggle('hide', i < 2));
+    lab[1].classList.toggle('hide', i < 2);
+    spikeT.textContent = en() ? 'ITL ≈ 19×' : 'ITL ≈ 19 倍';
+    [spikeA, spikeT].forEach(e => e.classList.toggle('hide', i === 0 || i === 2));
+    ittB.textContent = en() ? 'ITL ≈ 5×' : 'ITL ≈ 5 倍';
+    ittB.classList.toggle('hide', i < 2);
+    ttftA.textContent = i === 3 ? (en() ? 'long prompt: first token after 1 big step' : '长 prompt：1 大轮后出首 token') : '';
+    ttftB.textContent = i === 3 ? (en() ? 'long prompt: first token after 5 chunks (later TTFT)' : '长 prompt：5 块后才出首 token（TTFT 变晚）') : '';
+    legend.textContent = en() ? 'green = decode tokens · blue = prefill tokens · red tick = one token to every decoding user' : '绿 = decode token · 蓝 = prefill token · 红刻度 = 每个 decode 用户出 1 个 token';
+  };
+  FA.player('#a2', { steps, render, interval: 3400 });
+}
+</script>
+</body>
+</html>

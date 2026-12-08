@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>数据并行 DP / DDP · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .crate{transform-origin:0 0;transition:transform 1s cubic-bezier(.4,.1,.2,1),opacity .5s}
+#a1 .bar{transform-box:fill-box;transform-origin:50% 100%;transition:transform .8s cubic-bezier(.4,.1,.2,1),fill .6s}
+#a1 .prog{transform-box:fill-box;transform-origin:0 50%;transition:transform 1s linear}
+#a1 .bp{transition:fill .6s,stroke .4s,stroke-width .4s}
+#a1 .fade{transition:opacity .5s}
+#a1 .hide{opacity:0}
+#a1 .flow{stroke-dasharray:10 8;animation:dpflow 1s linear infinite}
+@keyframes dpflow{to{stroke-dashoffset:-18}}
+#a2 .seg{animation:dppop .5s ease both}
+@keyframes dppop{from{opacity:0}to{opacity:1}}
+@media (prefers-reduced-motion:reduce){#a1 .flow{animation:none}}
+</style>
+</head>
+<body data-topic="data-parallel">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">老板接了一大批订单（一个 global batch）。一个工厂做太慢，于是他开了 4 个<b>一模一样的分厂</b>，每个分厂都复印了<b>同一套图纸</b>（模型副本），再把订单拆成 4 箱，每厂一箱（<code>DistributedSampler</code>）。各厂独立试做（forward）、找茬（backward），各自写出一叠<b>返修单</b>（梯度）。</p>
+    <p class="zh">问题来了：订单不同，返修单也不同。要是各厂按自己的返修单改图纸，下一轮 4 套图纸就不一样了，等于开了 4 家互不相干的厂。所以改图纸之前，物流公司（NCCL）把 4 家的返修单沿一个<b>环</b>传一圈、加起来再除以 4（<b>Ring All-Reduce</b>）。每家拿到同一份“平均返修单”，按它改图纸，图纸就<b>永远保持一致</b>。</p>
+    <p class="zh">早期的做法（<code>nn.DataParallel</code>）是总厂 GPU0 代收代发所有单子，总厂累垮了。现在的 <b>DDP</b> 是每厂一个独立厂长（一个进程），大家地位平等。聪明的地方在于：返修单是从最后一道工序往前写的，<b>写满一摞（一个 25 MB 的 bucket）就先寄出去</b>，一边寄一边接着写，寄送时间就藏进了干活时间里。代价也很明确：每个分厂都存着整套图纸和工艺账本（显存冗余），而且每一步都要交换一次和梯度一样大的单子。</p>
+    <p class="en">The boss has a huge batch of orders (one global batch). One plant is too slow, so he opens 4 <b>identical branch plants</b>. Each plant gets a photocopy of <b>the same blueprint</b> (a model replica), and the orders are split into 4 crates, one per plant (<code>DistributedSampler</code>). Each plant runs its own trial production (forward), finds faults (backward) and writes a stack of <b>correction notes</b> (gradients).</p>
+    <p class="en">Here is the catch: different orders give different notes. If each plant edited its blueprint from its own notes, the 4 blueprints would drift apart and you would just have 4 unrelated factories. So before anyone edits, the logistics company (NCCL) passes the notes around a <b>ring</b>, adds them up and divides by 4 (<b>Ring All-Reduce</b>). Every plant receives the same averaged note, applies it, and the blueprints <b>stay identical</b>.</p>
+    <p class="en">The old way (<code>nn.DataParallel</code>) made head plant GPU0 collect and resend everything, and it was overwhelmed. Modern <b>DDP</b> gives each plant its own manager (one process), all equal. The clever bit: notes are written from the last process step backwards, and <b>as soon as one stack (a 25 MB bucket) is full it is shipped</b> while writing continues, so shipping hides behind work. The price is clear too: every plant stores the full blueprint and ledgers (memory redundancy), and every step exchanges notes as big as the gradients.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">技术概念</span><span class="en">Tech term</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">一个分厂 + 独立厂长</span><span class="en">One branch plant + its own manager</span></td><td><span class="zh">一个 DP rank = 一个进程 + 一张 GPU</span><span class="en">One DP rank = one process + one GPU</span></td><td><span class="zh">多进程绕开 Python GIL，可跨机</span><span class="en">Multi-process avoids the Python GIL and spans machines</span></td></tr>
+      <tr><td><span class="zh">每厂一份相同图纸</span><span class="en">Same blueprint in every plant</span></td><td><span class="zh">模型副本（DDP 初始化时 broadcast 参数）</span><span class="en">Model replica (DDP broadcasts params at init)</span></td><td><span class="zh">每卡都存 16Φ 字节模型状态</span><span class="en">Every GPU holds 16Φ bytes of model state</span></td></tr>
+      <tr><td><span class="zh">订单拆箱，每厂一箱</span><span class="en">Orders split into crates</span></td><td><code>DistributedSampler</code> + <code>set_epoch()</code></td><td><span class="zh">DDP 不会替你切数据</span><span class="en">DDP does not split the data for you</span></td></tr>
+      <tr><td><span class="zh">试做 / 找茬</span><span class="en">Trial run / find faults</span></td><td>forward / backward</td><td><span class="zh">各卡独立，无需通信</span><span class="en">Independent per GPU, no communication</span></td></tr>
+      <tr><td><span class="zh">返修单</span><span class="en">Correction notes</span></td><td><span class="zh">本地梯度 g<sub>i</sub></span><span class="en">Local gradient g<sub>i</sub></span></td><td><span class="zh">各卡不同，必须平均</span><span class="en">Differs per GPU, must be averaged</span></td></tr>
+      <tr><td><span class="zh">物流公司环形交换</span><span class="en">Logistics firm passes notes in a ring</span></td><td>NCCL Ring All-Reduce</td><td><span class="zh">每卡收发 ≈ 2(N−1)/N × 梯度大小</span><span class="en">Each GPU moves ≈ 2(N−1)/N × gradient size</span></td></tr>
+      <tr><td><span class="zh">攒满一摞再寄</span><span class="en">Ship once a stack is full</span></td><td>gradient bucket（<code>bucket_cap_mb=25</code>）</td><td><span class="zh">合并小消息，摊薄启动延迟</span><span class="en">Merges small messages, amortises launch latency</span></td></tr>
+      <tr><td><span class="zh">边写边寄</span><span class="en">Ship while still writing</span></td><td><span class="zh">反向计算与 All-Reduce 重叠</span><span class="en">Backward overlapped with All-Reduce</span></td><td><span class="zh">把通信藏进计算时间</span><span class="en">Hides communication behind compute</span></td></tr>
+      <tr><td><span class="zh">总厂代收代发</span><span class="en">Head plant relays everything</span></td><td><code>nn.DataParallel</code><span class="zh">（单进程多线程）</span><span class="en"> (single process, threads)</span></td><td><span class="zh">GPU0 成瓶颈，已不推荐</span><span class="en">GPU0 bottleneck; not recommended</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：一个训练步里的 4 个分厂</span><span class="en">Animation: 4 branch plants in one training step</span></h2>
+  <p class="zh">简化版：global batch = 16 条样本，4 张 GPU，每张分到 4 条；每份梯度画成 3 根柱子。</p>
+  <p class="en">Simplified: a global batch of 16 samples, 4 GPUs with 4 samples each; each gradient is drawn as 3 bars.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 440" role="img" aria-label="Data parallel training step animation">
+      <defs>
+        <marker id="dpah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#15803d"/></marker>
+      </defs>
+      <rect x="230" y="8" width="440" height="60" rx="10" fill="#22313f" opacity=".08"/>
+      <text x="244" y="34" font-size="14" font-weight="700" fill="currentColor">global batch</text>
+      <text x="244" y="54" font-size="13" fill="currentColor">= 16</text>
+      <g id="plants"></g>
+      <g id="ring" class="fade"></g>
+      <g id="crates"></g>
+      <text id="st" x="450" y="402" text-anchor="middle" font-size="15" font-weight="700" fill="#d93a1f"></text>
+    </svg>
+  </div></div>
+
+  <h3><span class="zh">第二张图：返修单什么时候寄出？（bucket 与重叠）</span><span class="en">Second figure: when are the notes shipped? (buckets and overlap)</span></h3>
+  <p class="zh">同一个训练步，比较 4 种寄送方式。灰色是计算，绿色是 All-Reduce，红色小段是每条消息固定的启动开销 α。</p>
+  <p class="en">The same training step under 4 shipping policies. Grey is compute, green is All-Reduce, the small red piece is the fixed start-up cost α of each message.</p>
+  <div class="anim" id="a2"><div class="stage">
+    <svg viewBox="0 0 900 250" role="img" aria-label="DDP bucket overlap timeline">
+      <text x="20" y="78" font-size="14" font-weight="700" fill="currentColor">compute</text>
+      <text x="20" y="138" font-size="14" font-weight="700" fill="currentColor">comm</text>
+      <line x1="110" y1="170" x2="880" y2="170" stroke="currentColor" opacity=".35"/>
+      <g id="tl"></g>
+      <text id="tlt" x="110" y="32" font-size="15" font-weight="700" fill="#d93a1f"></text>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>数据并行（Data Parallelism）</b>：每张 GPU 保存一份完整模型，训练数据切成 N 份，每张卡算自己那份的前向和反向，再把所有卡的梯度<b>求平均</b>，用同一个平均梯度更新各自的副本。模型代码几乎不用改，这是它最大的优点；每张卡都存完整的参数、梯度和优化器状态，是它最大的缺点（ZeRO / FSDP 正是为此而生）。</p>
+  <p class="en"><b>Data parallelism</b>: every GPU keeps a full copy of the model, the data is split N ways, each GPU runs forward and backward on its own share, then the gradients of all GPUs are <b>averaged</b> and every replica applies the same averaged gradient. Its biggest strength is that the model code barely changes; its biggest weakness is that every GPU stores the full parameters, gradients and optimizer states (ZeRO / FSDP exist to fix exactly that).</p>
+  <h3><span class="zh">DP 与 DDP</span><span class="en">DP vs DDP</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th></th><th><code>nn.DataParallel</code> (DP)</th><th><code>DistributedDataParallel</code> (DDP)</th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">进程模型</span><span class="en">Process model</span></td><td><span class="zh">单进程多线程，受 GIL 限制</span><span class="en">One process, many threads; GIL-bound</span></td><td><span class="zh">每卡一个进程，torchrun 启动</span><span class="en">One process per GPU, launched by torchrun</span></td></tr>
+      <tr><td><span class="zh">梯度汇总</span><span class="en">Gradient sync</span></td><td><span class="zh">GPU0 收集、更新、再广播（参数服务器式）</span><span class="en">GPU0 gathers, updates, broadcasts (parameter-server style)</span></td><td><span class="zh">All-Reduce，所有卡平等</span><span class="en">All-Reduce, all GPUs equal</span></td></tr>
+      <tr><td><span class="zh">范围</span><span class="en">Scope</span></td><td><span class="zh">仅单机</span><span class="en">Single machine only</span></td><td><span class="zh">单机和多机</span><span class="en">Single and multi-node</span></td></tr>
+      <tr><td><span class="zh">现状</span><span class="en">Status</span></td><td><span class="zh">官方不推荐</span><span class="en">Not recommended</span></td><td><span class="zh">工业标准</span><span class="en">Industry standard</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">Ring All-Reduce：通信量为什么几乎和卡数无关</span><span class="en">Ring All-Reduce: why traffic barely depends on GPU count</span></h3>
+  <p class="zh">N 张卡排成环，把梯度切成 N 块。<b>阶段一 Reduce-Scatter</b>：每步把一块发给下一家并累加收到的块，N−1 步后每家各持有一块“全体之和”。<b>阶段二 All-Gather</b>：再转 N−1 步，把完成的块传遍全环。每卡共发送 2(N−1) 次、每次 K/N 字节。</p>
+  <p class="en">N GPUs form a ring and the gradient is cut into N chunks. <b>Phase 1, Reduce-Scatter</b>: each step sends one chunk to the next GPU and adds the chunk it receives; after N−1 steps each GPU owns one fully summed chunk. <b>Phase 2, All-Gather</b>: N−1 more steps pass the finished chunks around. Each GPU sends 2(N−1) times, K/N bytes each.</p>
+  <div class="formula">V_ring = 2 × (N−1)/N × K ≈ 2K &nbsp;&nbsp; T ≈ n_step·α + V_ring / B_eff</div>
+  <p class="zh">所以卡数从 8 涨到 1024，每卡要搬的量只从 1.75K 涨到约 2K；真正变差的是步数带来的延迟项 α、最慢 rank 的拖尾，以及跨机带宽远低于 NVLink。</p>
+  <p class="en">Going from 8 to 1024 GPUs only grows per-GPU traffic from 1.75K to about 2K. What really hurts is the latency term α from more steps, the slowest-rank tail, and cross-node bandwidth being far below NVLink.</p>
+  <h3><span class="zh">两大优化：分桶与重叠</span><span class="en">Two key optimisations: bucketing and overlap</span></h3>
+  <ul class="zh">
+    <li><b>梯度分桶</b>：参数按反向顺序（倒序）装桶，桶满 <code>bucket_cap_mb</code>（默认 25 MB）触发一次 All-Reduce，避免成千上万次小消息。小模型可调小（约 10 MB），超大模型可调大（50–100 MB），要实测。</li>
+    <li><b>通信计算重叠</b>：autograd hook 发现一个桶的梯度全部算完，立刻异步发起 All-Reduce，同时继续算更前面的层。桶太大启动晚，桶太小消息碎。</li>
+    <li><code>gradient_as_bucket_view=True</code> 让梯度直接是桶的视图，省一次拷贝；<code>find_unused_parameters</code> 默认 False，只在确有不参与反向的参数时打开。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Gradient bucketing</b>: parameters are packed into buckets in reverse order; a full bucket (<code>bucket_cap_mb</code>, default 25 MB) triggers one All-Reduce instead of thousands of tiny ones. Try ~10 MB for small models, 50–100 MB for huge ones, and measure.</li>
+    <li><b>Compute/communication overlap</b>: when an autograd hook sees that every gradient in a bucket is ready, it launches an async All-Reduce and backward keeps computing earlier layers. Too-large buckets start late; too-small ones fragment.</li>
+    <li><code>gradient_as_bucket_view=True</code> makes gradients views into the bucket and saves a copy; keep <code>find_unused_parameters=False</code> unless some parameters really skip backward.</li>
+  </ul>
+  <div class="formula">T_step ≈ max(T_compute, T_comm) + T_unhidden &nbsp;&nbsp;(vs. T_compute + T_comm)</div>
+  <h3><span class="zh">全局 Batch 与梯度累积</span><span class="en">Global batch and gradient accumulation</span></h3>
+  <div class="formula">B_global = B_micro × N_acc × D</div>
+  <p class="zh">D 是<b>数据并行度</b>，不是总卡数（混合并行时 TP/PP 的卡在处理同一份样本）。梯度累积时，非最后一个微步要把 forward 和 backward 都放进 <code>ddp.no_sync()</code>，否则每个微步都会 All-Reduce。扩展效率 E<sub>N</sub> = Throughput<sub>N</sub> / (N × Throughput<sub>1</sub>)；同步训练的步时间由<b>最慢的 rank</b> 决定。</p>
+  <p class="en">D is the <b>data-parallel degree</b>, not the total GPU count (in hybrid setups TP/PP ranks work on the same samples). With gradient accumulation, put both forward and backward of every non-final micro-step inside <code>ddp.no_sync()</code>, or each micro-step will All-Reduce. Scaling efficiency E<sub>N</sub> = Throughput<sub>N</sub> / (N × Throughput<sub>1</sub>); in synchronous training the step time is set by the <b>slowest rank</b>.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：能不能放下？要搬多少？</span><span class="en">Example: does it fit, and how much moves?</span></h2>
+  <p class="zh"><b>显存</b>（混合精度 + Adam，按每参数 16 字节：BF16 参数 2 + 梯度 2 + FP32 主参数 4 + Adam 两个矩 8）：</p>
+  <p class="en"><b>Memory</b> (mixed precision + Adam, 16 bytes per parameter: BF16 param 2 + grad 2 + FP32 master 4 + two Adam moments 8):</p>
+  <ul class="zh">
+    <li>1.3B 模型：16 × 1.3×10⁹ ≈ <b>20.8 GB</b> → 80 GB 的 A100 放得下，再加激活，纯 DDP 可行。</li>
+    <li>7B 模型：16 × 7×10⁹ = <b>112 GB</b> → 每张卡都要存一整份，80 GB 放不下。卡再多也没用，DDP 不省显存，需要 ZeRO / FSDP。</li>
+  </ul>
+  <ul class="en">
+    <li>1.3B model: 16 × 1.3×10⁹ ≈ <b>20.8 GB</b> → fits on an 80 GB A100 with room for activations; plain DDP works.</li>
+    <li>7B model: 16 × 7×10⁹ = <b>112 GB</b> → every GPU needs a full copy, and 80 GB is not enough. More GPUs don't help, because DDP saves no memory; use ZeRO / FSDP.</li>
+  </ul>
+  <p class="zh"><b>通信</b>（1.3B，8 卡，BF16 梯度 K = 2.6 GB）：每卡收发 2 × 7/8 × 2.6 ≈ <b>4.6 GB</b>。若单机 8×A100 NVLink 上 All-Reduce 的有效带宽按约 200 GB/s 估（示意），约 23 ms；若跨机只靠一块 200 Gb/s（≈ 25 GB/s）网卡，约 180 ms。这就是为什么要靠 bucket 重叠把它藏到反向计算里。</p>
+  <p class="en"><b>Traffic</b> (1.3B, 8 GPUs, BF16 gradient K = 2.6 GB): each GPU sends and receives 2 × 7/8 × 2.6 ≈ <b>4.6 GB</b>. Assuming an effective All-Reduce rate of about 200 GB/s on an 8×A100 NVLink node (illustrative), that is about 23 ms; over a single 200 Gb/s (≈ 25 GB/s) NIC across nodes it is about 180 ms. That is why bucketed overlap with backward matters.</p>
+  <p class="zh"><b>全局 batch</b>：micro batch 4，累积 8 步，D = 8 → 4 × 8 × 8 = <b>256</b>。</p>
+  <p class="en"><b>Global batch</b>: micro batch 4, 8 accumulation steps, D = 8 → 4 × 8 × 8 = <b>256</b>.</p>
+  <pre><code># torchrun --nproc_per_node=8 train.py
+dist.init_process_group("nccl")
+local_rank = int(os.environ["LOCAL_RANK"])
+torch.cuda.set_device(local_rank)
+torch.manual_seed(2026)                       # same init on every rank
+model = DDP(MyModel().cuda(), device_ids=[local_rank],
+            bucket_cap_mb=25, gradient_as_bucket_view=True)
+sampler = DistributedSampler(dataset, shuffle=True)   # each rank gets a different shard
+loader = DataLoader(dataset, batch_size=4, sampler=sampler, pin_memory=True)
+
+for epoch in range(epochs):
+    sampler.set_epoch(epoch)                  # new shuffle every epoch
+    for step, (x, y) in enumerate(loader):
+        last = (step + 1) % ACC == 0
+        ctx = contextlib.nullcontext() if last else model.no_sync()
+        with ctx:                             # skip All-Reduce on non-final micro-steps
+            loss = criterion(model(x.cuda()), y.cuda()) / ACC
+            loss.backward()                   # hooks launch bucketed All-Reduce here
+        if last:
+            optimizer.step(); optimizer.zero_grad(set_to_none=True)</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>以为 DDP 会自动分数据。</b>不用 <code>DistributedSampler</code>，8 张卡会算同一批数据，等于白开。</li>
+    <li><b>忘了 <code>sampler.set_epoch(epoch)</code>。</b>每个 epoch 的打乱顺序都一样。</li>
+    <li><b>全局 batch 乘了总卡数。</b>混合并行时只能乘 DP 度；卡数变了还要重新看学习率和 warmup。</li>
+    <li><b>以为 DDP 省显存。</b>它只加速，每卡模型状态仍是 16Φ 字节。</li>
+    <li><b>只看 rank0 计时。</b>同步训练看最慢的 rank；GPU 计时前后要 synchronize。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Assuming DDP splits the data.</b> Without <code>DistributedSampler</code>, 8 GPUs compute the same batch and you gain nothing.</li>
+    <li><b>Forgetting <code>sampler.set_epoch(epoch)</code>.</b> Every epoch gets the same shuffle.</li>
+    <li><b>Multiplying the global batch by the total GPU count.</b> In hybrid setups multiply only by the DP degree; when that changes, revisit the learning rate and warmup.</li>
+    <li><b>Thinking DDP saves memory.</b> It only adds speed; each GPU still holds 16Φ bytes of model state.</li>
+    <li><b>Timing only rank 0.</b> Synchronous training runs at the slowest rank's pace; synchronize before and after GPU timing.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：DDP 和 DataParallel 有什么区别？</span><span class="en">Interview: how is DDP different from DataParallel?</span></summary><div>
+    <p class="zh">DataParallel 是单进程多线程，只能单机，GPU0 负责分发输入、收集梯度、更新并广播参数，形成单点瓶颈并受 GIL 限制。DDP 每卡一个进程，可跨机，用 All-Reduce 同步梯度，所有卡对等，并通过 bucket 把通信和反向重叠。即使单机，DDP 通常也更快。</p>
+    <p class="en">DataParallel is one process with threads, single machine only; GPU0 scatters inputs, gathers gradients, updates and broadcasts, which creates a bottleneck and hits the GIL. DDP runs one process per GPU, works across nodes, syncs gradients with All-Reduce among equal peers, and overlaps that with backward via buckets. Even on one machine DDP is usually faster.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：DDP 的梯度通信怎样和反向计算重叠？bucket 怎么调？</span><span class="en">Interview: how does DDP overlap gradient communication with backward, and how do you tune buckets?</span></summary><div>
+    <p class="zh">DDP 按反向顺序把参数分进 bucket，给每个参数注册 autograd hook。一个 bucket 的梯度全部就绪就异步发起 All-Reduce，反向继续算前面的层。bucket 太大，要等到反向末尾才能发，重叠变少；太小，消息碎、启动延迟 α 累积。用 profiler 看 NCCL kernel 是否与计算 kernel 在时间线上重叠来调。</p>
+    <p class="en">DDP packs parameters into buckets in backward order and registers autograd hooks. When every gradient in a bucket is ready it launches an async All-Reduce while backward continues with earlier layers. Too large a bucket only ships near the end of backward, so little overlaps; too small fragments messages and piles up the start-up cost α. Tune by checking in the profiler that NCCL kernels overlap compute kernels on the timeline.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：卡数翻倍，Ring All-Reduce 时间会翻倍吗？</span><span class="en">Interview: if you double the GPUs, does Ring All-Reduce time double?</span></summary><div>
+    <p class="zh">带宽项不会：每卡数据量 2(N−1)/N·K 趋近于 2K。但步数 2(N−1) 线性增长，延迟项 α 变大；跨机链路更慢；最慢 rank 的拖尾更明显。所以大规模时会用分层 / 树形算法、更大的 bucket，并把 DP 放在 TP、PP 之外的维度上。</p>
+    <p class="en">Not the bandwidth term: per-GPU data 2(N−1)/N·K approaches 2K. But the step count 2(N−1) grows linearly, so the latency term α grows; cross-node links are slower; and the slowest-rank tail gets worse. At scale you use hierarchical / tree algorithms, larger buckets, and keep DP as the outer dimension around TP and PP.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">数据并行 = 开 N 个一模一样的分厂各做一批订单，返修单沿环形物流求平均（All-Reduce），图纸永远一致；代价是每个分厂都得存整套图纸。</p>
+  <p class="en">Data parallelism = N identical plants each work a batch of orders, average their correction notes around a ring (All-Reduce) so the blueprints never drift; the price is a full blueprint in every plant.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="collectives,ring-tree,comm-overlap,zero,fsdp,hybrid-parallel,nccl"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/2006.15704">PyTorch Distributed: Experiences on Accelerating Data Parallel Training</a> — S. Li et al., VLDB 2020</li><li><a href="https://docs.pytorch.org/docs/stable/notes/ddp.html">Distributed Data Parallel (design notes)</a> — PyTorch docs</li><li><a href="https://arxiv.org/abs/1802.05799">Horovod: fast and easy distributed deep learning in TensorFlow</a> — A. Sergeev, M. Del Balso, 2018</li><li><a href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/">NCCL User Guide</a> — NVIDIA</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const cols = ['#1d5fd6', '#0f8a8a', '#7a3fd1', '#c2410c'];
+  const plantsG = document.getElementById('plants'), cratesG = document.getElementById('crates');
+  const ringG = document.getElementById('ring'), st = document.getElementById('st');
+  const PX = i => 18 + i * 222, PY = 86;
+  // local gradients (3 "parameters" per plant) and their average
+  const g = [[.9, .35, .6], [.45, .8, .3], [.7, .55, .95], [.3, .5, .55]];
+  const avg = [0, 1, 2].map(k => g.reduce((s, r) => s + r[k], 0) / 4);
+  const losses = ['2.41', '2.17', '2.56', '2.33'];
+  const P = [];
+  for (let i = 0; i < 4; i++) {
+    const x = PX(i), y = PY, p = {};
+    S('rect', { x, y, width: 200, height: 250, rx: 12, fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-dasharray': '6 5', opacity: .5 }, plantsG);
+    S('text', { x: x + 10, y: y + 20, 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: 'GPU ' + i }, plantsG);
+    // blueprint
+    p.bp = S('rect', { class: 'bp', x: x + 12, y: y + 30, width: 92, height: 70, rx: 4, fill: '#dbe7fb', stroke: '#1d5fd6', 'stroke-width': 1.5 }, plantsG);
+    for (let k = 1; k < 4; k++) S('line', { x1: x + 12 + k * 23, y1: y + 30, x2: x + 12 + k * 23, y2: y + 100, stroke: '#1d5fd6', opacity: .25 }, plantsG);
+    for (let k = 1; k < 3; k++) S('line', { x1: x + 12, y1: y + 30 + k * 23, x2: x + 104, y2: y + 30 + k * 23, stroke: '#1d5fd6', opacity: .25 }, plantsG);
+    p.ver = S('text', { x: x + 58, y: y + 71, 'text-anchor': 'middle', 'font-size': 16, 'font-weight': 700, fill: '#1b2026', text: 'W v1' }, plantsG);
+    // forward progress
+    S('text', { x: x + 12, y: y + 124, 'font-size': 12, fill: 'currentColor', text: 'fwd' }, plantsG);
+    S('rect', { x: x + 44, y: y + 114, width: 144, height: 12, rx: 3, fill: '#9aa6b2', opacity: .3 }, plantsG);
+    p.prog = S('rect', { class: 'prog', x: x + 44, y: y + 114, width: 144, height: 12, rx: 3, fill: cols[i] }, plantsG);
+    p.loss = S('text', { class: 'fade', x: x + 12, y: y + 148, 'font-size': 13, fill: 'currentColor', text: 'loss = ' + losses[i] }, plantsG);
+    // gradient bars
+    p.glab = S('text', { class: 'fade', x: x + 12, y: y + 176, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'g' + i }, plantsG);
+    S('line', { x1: x + 40, y1: y + 236, x2: x + 188, y2: y + 236, stroke: 'currentColor', opacity: .4 }, plantsG);
+    p.bars = [0, 1, 2].map(k => S('rect', { class: 'bar', x: x + 52 + k * 44, y: y + 166, width: 28, height: 70, rx: 2, fill: cols[i] }, plantsG));
+    P.push(p);
+  }
+  // crates of 4 orders each
+  const crates = [];
+  for (let i = 0; i < 4; i++) {
+    const c = S('g', { class: 'crate' }, cratesG);
+    S('rect', { x: 0, y: 0, width: 84, height: 30, rx: 4, fill: '#c9a46a', stroke: '#7a5a2a' }, c);
+    for (let k = 0; k < 4; k++) S('rect', { x: 6 + k * 19, y: 7, width: 15, height: 16, rx: 2, fill: cols[i] }, c);
+    S('text', { x: 42, y: 46, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: 'shard ' + i }, c);
+    crates.push(c);
+  }
+  // ring arrows between plants and the return path
+  const arrows = [];
+  for (let i = 0; i < 3; i++) {
+    const x1 = PX(i) + 150, x2 = PX(i + 1) + 50;
+    arrows.push(S('path', { class: 'flow', d: `M${x1} 340 C ${x1} 372, ${x2} 372, ${x2} 342`, stroke: '#15803d', 'stroke-width': 3, fill: 'none', 'marker-end': 'url(#dpah)' }, ringG));
+  }
+  arrows.push(S('path', { class: 'flow', d: `M${PX(3) + 150} 340 L ${PX(3) + 150} 424 L ${PX(0) + 50} 424 L ${PX(0) + 50} 344`, stroke: '#15803d', 'stroke-width': 3, fill: 'none', 'marker-end': 'url(#dpah)' }, ringG));
+  S('text', { x: 450, y: 380, 'text-anchor': 'middle', 'font-size': 14, 'font-weight': 700, fill: '#15803d', text: 'NCCL Ring All-Reduce' }, ringG);
+
+  const steps = [
+    { zh: 'torchrun 启动 4 个进程（4 个分厂）。DDP 初始化时把 rank0 的参数广播给所有人：4 份图纸 W v1 完全相同。订单还在总仓库里。', en: 'torchrun starts 4 processes (4 plants). At init DDP broadcasts rank 0\'s parameters, so all 4 blueprints W v1 are identical. The orders are still in the central store.' },
+    { zh: 'DistributedSampler 把 16 条样本切成 4 箱，每个分厂一箱，互不重复。DDP 自己不会切数据。', en: 'DistributedSampler cuts the 16 samples into 4 non-overlapping crates, one per plant. DDP itself does not split data.' },
+    { zh: '前向：各厂用自己的图纸试做自己的订单，算出各自的 loss。完全独立，没有任何通信。', en: 'Forward: each plant runs its own orders through its blueprint and gets its own loss. Fully independent, no communication.' },
+    { zh: '反向：各厂写出返修单（梯度 g0…g3）。订单不同，返修单也不同（柱子高度各异）。', en: 'Backward: each plant writes its correction notes (gradients g0…g3). Different orders give different notes (bar heights differ).' },
+    { zh: 'All-Reduce：物流公司让返修单沿环流动。先 Reduce-Scatter 边传边累加 N−1 步，再 All-Gather 把结果传遍 N−1 步。实际中按 bucket 分批、边反向边发。', en: 'All-Reduce: the notes flow around the ring. Reduce-Scatter adds as it passes for N−1 steps, then All-Gather spreads the result for N−1 steps. In practice it runs bucket by bucket during backward.' },
+    { zh: '结果：每厂都拿到同一份平均返修单 ḡ = (g0+g1+g2+g3)/4。四家的柱子现在一模一样。', en: 'Result: every plant holds the same averaged note ḡ = (g0+g1+g2+g3)/4. All four sets of bars are now identical.' },
+    { zh: '优化器：各厂按同一份 ḡ 改图纸 W ← W − lr·ḡ，得到 W v2。输入相同、规则相同，所以图纸依旧一致，不需要再传参数。', en: 'Optimizer: each plant applies the same ḡ, W ← W − lr·ḡ, giving W v2. Same input, same rule, so the blueprints stay identical with no parameter transfer.' },
+    { zh: '代价：4 个分厂各存一整份图纸 + 梯度 + 工艺账本（每卡 16Φ 字节）。卡越多吞吐越高，但单卡显存一点没省，这正是 ZeRO 要解决的。', en: 'The price: all 4 plants store a full blueprint + gradients + ledgers (16Φ bytes per GPU). More GPUs give more throughput but no per-GPU memory saving, which is what ZeRO fixes.' }
+  ];
+  const render = i => {
+    for (let k = 0; k < 4; k++) {
+      const p = P[k];
+      const [hx, hy] = [350 + k * 78, 22], [tx, ty] = [PX(k) + 112, PY + 40];
+      crates[k].style.transform = i >= 1 ? `translate(${tx}px,${ty}px) scale(.95)` : `translate(${hx}px,${hy}px) scale(.85)`;
+      crates[k].querySelector('text').classList.toggle('hide', i < 1);
+      p.prog.style.transform = `scaleX(${i >= 2 ? 1 : 0})`;
+      p.loss.classList.toggle('hide', i < 2);
+      p.glab.classList.toggle('hide', i < 3);
+      p.glab.textContent = i >= 5 ? 'avg' : 'g' + k;
+      p.bars.forEach((b, j) => {
+        const v = i < 3 ? 0 : (i >= 5 ? avg[j] : g[k][j]);
+        b.style.transform = `scaleY(${v})`;
+        b.setAttribute('fill', i >= 5 ? '#15803d' : cols[k]);
+      });
+      const v2 = i >= 6;
+      p.bp.setAttribute('fill', v2 ? '#d5f0de' : '#dbe7fb');
+      p.bp.setAttribute('stroke', i === 7 ? '#d93a1f' : (v2 ? '#15803d' : '#1d5fd6'));
+      p.bp.setAttribute('stroke-width', i === 7 ? 4 : 1.5);
+      p.ver.textContent = v2 ? 'W v2' : 'W v1';
+    }
+    ringG.classList.toggle('hide', i !== 4);
+    st.textContent = [
+      '', 'DistributedSampler: 16 → 4 × 4', 'forward: no communication', 'local gradients differ',
+      '', 'ḡ = (g0 + g1 + g2 + g3) / 4', 'W ← W − lr · ḡ   (identical everywhere)', '4 × full model state = 4 × 16Φ bytes'][i];
+    st.setAttribute('y', i === 4 ? 402 : 380);
+  };
+  FA.player('#a1', { steps, render, interval: 3000 });
+}
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const tl = document.getElementById('tl'), tlt = document.getElementById('tlt');
+  const X = t => 110 + t * 0.88;
+  const FWD = 200, BWD = 300, PAY = 240, A = 12, OPT = 60;
+  const plan = nb => {
+    // nb = 0 means no overlap: one message after backward
+    const segs = [], end0 = FWD + BWD;
+    if (nb === 0) { segs.push([end0, A, PAY]); }
+    else {
+      let t = 0;
+      for (let k = 1; k <= nb; k++) {
+        const ready = FWD + BWD * k / nb;
+        const s = Math.max(ready, t);
+        segs.push([s, A, PAY / nb]); t = s + A + PAY / nb;
+      }
+    }
+    const last = segs[segs.length - 1];
+    return { segs, opt: last[0] + last[1] + last[2] };
+  };
+  const cases = [
+    { nb: 0, zh: '不重叠：反向全部算完才发一条大消息', en: 'No overlap: one big message after backward ends' },
+    { nb: 4, zh: '4 个 bucket：写满一摞就寄，通信藏进反向', en: '4 buckets: ship each full stack, comm hides in backward' },
+    { nb: 1, zh: 'bucket 过大：唯一的桶要等反向结束，等于没重叠', en: 'Bucket too large: the only bucket waits for backward to end' },
+    { nb: 20, zh: 'bucket 过小：20 条小消息，每条都付一次 α', en: 'Bucket too small: 20 tiny messages each pay α' }
+  ];
+  const steps = cases.map(c => ({ zh: c.zh, en: c.en }));
+  const render = i => {
+    while (tl.firstChild) tl.removeChild(tl.firstChild);
+    const c = cases[i], p = plan(c.nb);
+    S('rect', { class: 'seg', x: X(0), y: 60, width: FWD * .88, height: 28, fill: '#9aa6b2' }, tl);
+    S('text', { x: X(FWD / 2), y: 79, 'text-anchor': 'middle', 'font-size': 13, fill: '#1b2026', text: 'forward' }, tl);
+    S('rect', { class: 'seg', x: X(FWD), y: 60, width: BWD * .88, height: 28, fill: '#5b6570' }, tl);
+    S('text', { x: X(FWD + BWD / 2), y: 79, 'text-anchor': 'middle', 'font-size': 13, fill: '#fff', text: 'backward' }, tl);
+    if (c.nb > 1) for (let k = 1; k < c.nb; k++) S('line', { x1: X(FWD + BWD * k / c.nb), y1: 88, x2: X(FWD + BWD * k / c.nb), y2: 98, stroke: 'currentColor', 'stroke-width': 1.5 }, tl);
+    p.segs.forEach(([s, a, d], k) => {
+      const g = S('g', { class: 'seg', style: `animation-delay:${.15 + k * (c.nb > 8 ? .04 : .2)}s` }, tl);
+      S('rect', { x: X(s), y: 120, width: a * .88, height: 28, fill: '#d93a1f' }, g);
+      S('rect', { x: X(s + a), y: 120, width: d * .88, height: 28, fill: '#15803d', stroke: '#fff', 'stroke-width': .5 }, g);
+    });
+    S('rect', { class: 'seg', x: X(p.opt), y: 60, width: OPT * .88, height: 28, fill: '#ffc400', style: 'animation-delay:.6s' }, tl);
+    S('text', { x: X(p.opt + OPT / 2), y: 79, 'text-anchor': 'middle', 'font-size': 13, fill: '#1b2026', text: 'opt' }, tl);
+    const end = p.opt + OPT;
+    S('line', { x1: X(end), y1: 50, x2: X(end), y2: 176, stroke: '#d93a1f', 'stroke-width': 2, 'stroke-dasharray': '4 3' }, tl);
+    S('text', { x: X(end) - 4, y: 196, 'text-anchor': 'end', 'font-size': 14, 'font-weight': 700, fill: '#d93a1f', text: 'step = ' + Math.round(end) }, tl);
+    S('text', { x: 110, y: 232, 'font-size': 13, fill: 'currentColor', text: 'illustrative units: payload 240 · α = 12 per message · buckets = ' + (c.nb || 1) }, tl);
+    tlt.textContent = FA.L(c);
+  };
+  FA.player('#a2', { steps, render, interval: 3200 });
+}
+</script>
+</body>
+</html>

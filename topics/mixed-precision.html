@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>混合精度与 Loss Scaling · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .fade{transition:opacity .5s}
+#a1 .hide{opacity:0}
+#a1 .mk{transition:transform .9s cubic-bezier(.4,.1,.2,1)}
+#a1 .col{transition:fill .4s,stroke .4s}
+</style>
+</head>
+<body data-topic="mixed-precision">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh"><b>问题：一台便宜的小量程秤。</b>工厂称零件用的是一台便宜电子秤，这就是 FP16。它省地方（2 字节）、称得快（Tensor Core），但量程很窄：轻于约 0.00006 g 时读数越来越粗，轻于约 0.00000003 g 就直接显示 0（<b>下溢</b>）；重于 65,504 g 就显示 ERROR（<b>上溢</b>，inf/NaN）。</p>
+    <p class="zh">偏偏质检员要称的“返修量”（梯度）像一颗颗小螺丝，每颗约 0.00000002 g。放上去，秤显示 0，返修单上写着“无需修改”，模型什么也学不到。</p>
+    <p class="zh"><b>办法：批量称重，再除回去。</b>一次放 65,536 颗（loss × S），秤读出 0.00131 g，稳稳在量程里；记账时在<b>精确的 FP32 账本</b>上再除以 65,536，就得到每颗的真实重量。动态的部分：连续很久都没报 ERROR，就试着把一批加倍（S × 2）；一旦报 ERROR，这一批作废、不记账（跳过这步更新），批量减半（S ÷ 2）。</p>
+    <p class="zh">后来厂里换了一台 <b>BF16 秤</b>：量程和 FP32 大秤一样宽，小螺丝直接能称，不用批量；代价是刻度更粗（只有 7 位尾数），1.000 g 加 0.001 g 还是显示 1.000 g。所以无论用哪台秤，正式账本始终用 FP32 记。</p>
+    <p class="en"><b>The problem: a cheap scale with a small range.</b> The factory weighs parts on a cheap electronic scale. That's FP16. It saves space (2 bytes) and runs fast (Tensor Cores), but its range is narrow: below about 0.00006 g the readings get coarser and coarser, below about 0.00000003 g it shows 0 (<b>underflow</b>), and above 65,504 g it shows ERROR (<b>overflow</b>, inf/NaN).</p>
+    <p class="en">Gradients are like tiny screws, about 0.00000002 g each. On the scale one reads 0, the correction note says “no change”, and the model learns nothing.</p>
+    <p class="en"><b>The fix: weigh in bulk, then divide.</b> Put 65,536 screws on at once (loss × S). The scale reads 0.00131 g, safely in range. When booking it, divide by 65,536 in the <b>precise FP32 ledger</b> to get the true weight per screw. The dynamic part: if nothing has overflowed for a long time, try doubling the batch (S × 2). The moment the scale shows ERROR, throw that batch away without booking it (skip the update) and halve the batch (S ÷ 2).</p>
+    <p class="en">Later the factory buys a <b>BF16 scale</b>: the same range as the big FP32 scale, so single screws read fine with no bulk trick. The price is coarser markings (only 7 mantissa bits): 1.000 g plus 0.001 g still reads 1.000 g. That's why the official ledger stays in FP32 whichever scale you use.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">混合精度</span><span class="en">Mixed precision</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">便宜的小量程秤</span><span class="en">Cheap small-range scale</span></td><td>FP16 (1+5+10 bit)</td><td><span class="zh">快、省，范围约 6×10⁻⁵ ~ 65504</span><span class="en">Fast, small; range about 6×10⁻⁵ to 65504</span></td></tr>
+      <tr><td><span class="zh">太轻显示 0</span><span class="en">Too light reads 0</span></td><td><span class="zh">下溢 underflow</span><span class="en">Underflow</span></td><td><span class="zh">小梯度变 0，参数不更新</span><span class="en">Small gradients become 0; no update</span></td></tr>
+      <tr><td><span class="zh">太重显示 ERROR</span><span class="en">Too heavy shows ERROR</span></td><td><span class="zh">上溢 overflow → inf/NaN</span><span class="en">Overflow → inf/NaN</span></td><td><span class="zh">这一步梯度作废</span><span class="en">This step's gradients are garbage</span></td></tr>
+      <tr><td><span class="zh">批量称重的“批量”</span><span class="en">The bulk count</span></td><td>loss scale S (<span class="zh">如</span><span class="en">e.g.</span> 2¹⁶)</td><td><span class="zh">反向前 loss × S，所有梯度同比放大</span><span class="en">loss × S before backward scales every gradient</span></td></tr>
+      <tr><td><span class="zh">在账本上除回去</span><span class="en">Divide back in the ledger</span></td><td>unscale: g = g_scaled / S</td><td><span class="zh">在 FP32 里做，不再下溢</span><span class="en">Done in FP32, no underflow</span></td></tr>
+      <tr><td><span class="zh">报 ERROR 就作废、批量减半；稳定就加倍</span><span class="en">ERROR: discard and halve; stable: double</span></td><td>Dynamic loss scaling (GradScaler)</td><td><span class="zh">自动找到合适的 S</span><span class="en">Finds a good S automatically</span></td></tr>
+      <tr><td><span class="zh">精确的正式账本</span><span class="en">Precise official ledger</span></td><td>FP32 master weights</td><td><span class="zh">小步更新不被舍入吃掉</span><span class="en">Tiny updates aren't rounded away</span></td></tr>
+      <tr><td><span class="zh">量程大、刻度粗的秤</span><span class="en">Wide-range, coarse-marked scale</span></td><td>BF16 (1+8+7 bit)</td><td><span class="zh">范围同 FP32，不用 loss scaling</span><span class="en">FP32 range; no loss scaling needed</span></td></tr>
+      <tr><td><span class="zh">精密秤只给敏感工序</span><span class="en">Precision scale for touchy stations</span></td><td><span class="zh">softmax、LayerNorm、loss、优化器保持 FP32</span><span class="en">softmax, LayerNorm, loss, optimizer stay FP32</span></td><td><span class="zh">autocast 自动挑选</span><span class="en">autocast picks them for you</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：工厂的秤</span><span class="en">Animation: the factory scale</span></h2>
+  <p class="zh">下方数轴是对数刻度：绿色是 FP16 的正常量程，浅绿是精度很差的次正规数区，紫色是 BF16/FP32 的量程。</p>
+  <p class="en">The axis below is logarithmic: green is FP16's normal range, pale green its low-precision subnormal zone, purple the BF16/FP32 range.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 420" role="img" aria-label="Loss scaling as weighing in bulk">
+      <!-- scale -->
+      <g>
+        <rect x="70" y="150" width="220" height="16" rx="4" fill="#9aa6b2"/>
+        <rect x="170" y="166" width="20" height="40" fill="#9aa6b2"/>
+        <rect id="body" class="col" x="50" y="206" width="260" height="60" rx="10" fill="#22313f"/>
+        <rect x="140" y="216" width="160" height="40" rx="5" fill="#0f1a12"/>
+        <text id="disp" class="col" x="290" y="244" text-anchor="end" font-size="19" font-family="monospace" font-weight="700" fill="#4ade80"></text>
+        <text id="sname" x="66" y="243" font-size="16" font-weight="800" fill="#ffc400"></text>
+        <text id="sunit" x="180" y="34" text-anchor="middle" font-size="13" fill="currentColor"></text>
+      </g>
+      <g id="pile"></g>
+      <text id="pileT" class="fade" x="180" y="62" text-anchor="middle" font-size="15" font-weight="700" fill="#b45309"></text>
+      <!-- GradScaler panel -->
+      <g>
+        <rect x="370" y="28" width="230" height="140" rx="10" fill="#b45309" opacity=".1" stroke="#b45309"/>
+        <text x="385" y="52" font-size="14" font-weight="800" fill="#b45309">GradScaler</text>
+        <text id="sv" x="385" y="84" font-size="20" font-family="monospace" font-weight="700" fill="currentColor"></text>
+        <text id="sc" x="385" y="112" font-size="13" fill="currentColor"></text>
+        <text id="ss" class="col" x="385" y="146" font-size="14" font-weight="700" fill="#15803d"></text>
+      </g>
+      <!-- FP32 ledger -->
+      <g>
+        <rect x="625" y="28" width="250" height="140" rx="6" fill="#fff8d6" stroke="#1b2026"/>
+        <line x1="645" y1="28" x2="645" y2="168" stroke="#d93a1f" opacity=".5"/>
+        <text x="655" y="52" font-size="14" font-weight="800" fill="#1b2026">FP32 master ledger</text>
+        <text id="l1" x="655" y="84" font-size="14" font-family="monospace" fill="#1b2026"></text>
+        <text id="l2" x="655" y="112" font-size="14" font-family="monospace" fill="#1b2026"></text>
+        <text id="l3" class="col" x="655" y="146" font-size="13" font-weight="700" fill="#15803d"></text>
+      </g>
+      <!-- number line -->
+      <g id="nl"></g>
+      <g id="mk" class="mk"><path d="M0 0l-7 -12h14z" fill="#d93a1f"/><line x1="0" y1="0" x2="0" y2="64" stroke="#d93a1f" stroke-width="2"/><text id="mkT" x="0" y="-16" text-anchor="middle" font-size="13" font-weight="700" fill="#d93a1f"></text></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>混合精度训练</b>：矩阵乘、卷积等用 FP16/BF16 跑在 Tensor Core 上（快、激活省一半、带宽省一半），对数值敏感的部分（权重更新、归约、softmax、LayerNorm、loss）保留 FP32。浮点数 = 符号 + 指数 + 尾数：<b>指数位决定量程，尾数位决定刻度精细度</b>。</p>
+  <p class="en"><b>Mixed-precision training</b>: matmuls and convolutions run in FP16/BF16 on Tensor Cores (faster, half the activation memory and bandwidth), while numerically sensitive parts (weight update, reductions, softmax, LayerNorm, loss) stay in FP32. A float is sign + exponent + mantissa: <b>exponent bits set the range, mantissa bits set how fine the markings are</b>.</p>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">格式</span><span class="en">Format</span></th><th><span class="zh">符号+指数+尾数</span><span class="en">Sign+exp+mantissa</span></th><th><span class="zh">量程</span><span class="en">Range</span></th><th><span class="zh">1 附近刻度</span><span class="en">Step near 1</span></th><th>Loss scaling</th><th><span class="zh">用途</span><span class="en">Use</span></th></tr></thead>
+    <tbody>
+      <tr><td>FP32</td><td>1+8+23</td><td>±3.4×10³⁸</td><td>1.2×10⁻⁷</td><td><span class="zh">不需要</span><span class="en">no</span></td><td><span class="zh">主权重、优化器、基线</span><span class="en">master weights, optimizer, baseline</span></td></tr>
+      <tr><td>TF32</td><td>1+8+10</td><td>±3.4×10³⁸</td><td>9.8×10⁻⁴</td><td><span class="zh">不需要</span><span class="en">no</span></td><td><span class="zh">A100 起 Tensor Core 内部格式，存储仍是 FP32，不省显存</span><span class="en">Tensor Core internal format since A100; stored as FP32, saves no memory</span></td></tr>
+      <tr><td>FP16</td><td>1+5+10</td><td>6.1×10⁻⁵ ~ 65504</td><td>9.8×10⁻⁴</td><td><b><span class="zh">必须</span><span class="en">required</span></b></td><td>Volta/Turing AMP</td></tr>
+      <tr><td>BF16</td><td>1+8+7</td><td>±3.4×10³⁸</td><td>7.8×10⁻³</td><td><span class="zh">不需要</span><span class="en">no</span></td><td><span class="zh">A100/H100 上 LLM 训练首选</span><span class="en">default for LLM training on A100/H100</span></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">FP16 在 6.1×10⁻⁵ 以下还有“次正规数”，最小到约 6×10⁻⁸，但有效位越来越少；小于它一半（约 3×10⁻⁸）的数会舍入成 0。</p>
+  <p class="en">Below 6.1×10⁻⁵ FP16 still has subnormal numbers down to about 6×10⁻⁸, but with fewer and fewer significant bits; anything below half of that (about 3×10⁻⁸) rounds to 0.</p>
+  <h3><span class="zh">Loss Scaling 五步</span><span class="en">Loss scaling in five steps</span></h3>
+  <ol class="zh"><li>前向正常算 loss；</li><li><code>scaled_loss = loss × S</code>（S 取 2 的幂，乘除无精度损失）；</li><li>反向：链式法则让每个梯度都 × S，中间结果也一起被抬进量程；</li><li>反缩放：<code>g = g_scaled / S</code>，并检查有没有 inf/NaN；</li><li>用 g 在 FP32 主权重上更新。</li></ol>
+  <ol class="en"><li>Forward computes the loss normally.</li><li><code>scaled_loss = loss × S</code> (S is a power of 2, so multiplying and dividing lose nothing).</li><li>Backward: the chain rule multiplies every gradient, and every intermediate, by S, lifting them into range.</li><li>Unscale: <code>g = g_scaled / S</code>, and check for inf/NaN.</li><li>Update the FP32 master weights with g.</li></ol>
+  <h3><span class="zh">动态调整规则</span><span class="en">The dynamic rule</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">事件</span><span class="en">Event</span></th><th><span class="zh">动作</span><span class="en">Action</span></th><th>PyTorch GradScaler</th><th>DeepSpeed fp16</th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">初始</span><span class="en">Start</span></td><td><span class="zh">从大 S 开始</span><span class="en">Start with a large S</span></td><td><code>init_scale=2**16</code></td><td><code>initial_scale_power: 16</code></td></tr>
+      <tr><td><span class="zh">出现 inf/NaN</span><span class="en">inf/NaN found</span></td><td><span class="zh">跳过本步更新，S 减半</span><span class="en">Skip this update, halve S</span></td><td><code>backoff_factor=0.5</code></td><td><code>hysteresis: 2</code><span class="zh">（连续溢出几次才降）</span><span class="en"> (overflows tolerated before lowering)</span></td></tr>
+      <tr><td><span class="zh">连续若干步无溢出</span><span class="en">No overflow for a while</span></td><td><span class="zh">S 翻倍</span><span class="en">Double S</span></td><td><code>growth_interval=2000</code>, <code>growth_factor=2</code></td><td><code>loss_scale_window: 1000</code></td></tr>
+      <tr><td><span class="zh">下限</span><span class="en">Floor</span></td><td>—</td><td>—</td><td><code>min_loss_scale: 1</code>; <code>loss_scale: 0</code> = <span class="zh">动态</span><span class="en">dynamic</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">为什么还要 FP32 主权重</span><span class="en">Why FP32 master weights are still needed</span></h3>
+  <p class="zh">更新量 <code>lr × g</code> 常在 10⁻⁶ ~ 10⁻⁸，而权重本身约 10⁻²~1。FP16 在 1 附近的刻度是 2⁻¹⁰ ≈ 0.001，BF16 是 2⁻⁷ ≈ 0.008：<code>1 + 0.0001</code> 在两者里都还是 1，更新被“吃掉”（swamping）。所以权重更新在 FP32 账本里做，每步再拷一份 FP16/BF16 给车间用。这也是模型状态仍是 16Φ 的原因。</p>
+  <p class="en">An update <code>lr × g</code> is often 10⁻⁶ to 10⁻⁸ while weights are around 10⁻² to 1. Near 1, FP16's step is 2⁻¹⁰ ≈ 0.001 and BF16's is 2⁻⁷ ≈ 0.008, so <code>1 + 0.0001</code> is still 1 in both: the update is swallowed (swamping). So the update happens in the FP32 ledger and a fresh FP16/BF16 copy goes to the workshop each step. That's also why model states remain 16Φ.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：算一算，再写代码</span><span class="en">Example: do the numbers, then the code</span></h2>
+  <ul class="zh">
+    <li>梯度 g = 2×10⁻⁸：不到 FP16 最小次正规数 5.96×10⁻⁸ 的一半 → 舍入后<b>存成 0</b>。</li>
+    <li>S = 2¹⁶ = 65,536：g × S = 1.31×10⁻³ ≥ 6.1×10⁻⁵ → 正常数，10 位尾数都有效。</li>
+    <li>反缩放在 FP32 里：1.31×10⁻³ / 65,536 = 2.0×10⁻⁸ ✓。</li>
+    <li>上溢：若某层梯度为 0.8，S 已涨到 2¹⁷ = 131,072，0.8 × 131,072 = 104,858 &gt; 65,504 → inf → 这一步跳过，S 回到 65,536。</li>
+    <li>健康状态：开头几步 S 会从 2¹⁶ 往下试探、跳过几步是正常的；稳定后跳步应很少。如果持续频繁跳步，说明某些梯度本身就在爆炸，单靠 loss scaling 解决不了。</li>
+  </ul>
+  <ul class="en">
+    <li>Gradient g = 2×10⁻⁸: less than half of FP16's smallest subnormal 5.96×10⁻⁸ → rounds to <b>0</b>.</li>
+    <li>S = 2¹⁶ = 65,536: g × S = 1.31×10⁻³ ≥ 6.1×10⁻⁵ → a normal number with all 10 mantissa bits.</li>
+    <li>Unscale in FP32: 1.31×10⁻³ / 65,536 = 2.0×10⁻⁸ ✓.</li>
+    <li>Overflow: a layer gradient of 0.8 with S grown to 2¹⁷ = 131,072 gives 104,858 &gt; 65,504 → inf → skip the step, S back to 65,536.</li>
+    <li>Health check: in the first few steps S probes downward from 2¹⁶ and a few skipped steps are normal; once settled, skips should be rare. If skips stay frequent, some gradients are genuinely blowing up and loss scaling alone won't fix it.</li>
+  </ul>
+  <pre><code>from torch.amp import autocast, GradScaler
+
+scaler = GradScaler("cuda")               # FP16 only; BF16 does not need it
+for x, y in loader:
+    optimizer.zero_grad(set_to_none=True)
+    with autocast("cuda", dtype=torch.float16):   # matmuls in FP16, softmax/norm kept FP32
+        logits = model(x)
+    loss = criterion(logits.float(), y)    # compute the loss in FP32
+    scaler.scale(loss).backward()          # weigh in bulk: loss * S
+    scaler.unscale_(optimizer)             # divide back BEFORE clipping
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    scaler.step(optimizer)                 # skips the step if inf/NaN was found
+    scaler.update()                        # halve S on overflow, double after 2000 clean steps
+
+# BF16 version: no scaler at all
+with autocast("cuda", dtype=torch.bfloat16):
+    loss = criterion(model(x).float(), y)
+loss.backward(); optimizer.step()</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>先裁剪再反缩放。</b>对放大了 S 倍的梯度做 clip，阈值等于被放大了；必须先 <code>unscale_</code> 再 <code>clip_grad_norm_</code>。</li>
+    <li><b>以为混合精度把模型状态减半。</b>多了 FP32 主权重，模型状态仍是 16Φ；省的是激活和带宽。</li>
+    <li><b>BF16 还套 GradScaler。</b>不需要；BF16 的问题是刻度粗，不是量程窄。</li>
+    <li><b>以为 TF32 省显存。</b>TF32 只是 Tensor Core 内部算法，数据仍按 FP32 存。</li>
+    <li><b>loss 突然 NaN 只调学习率。</b>先看 GradScaler 跳步比例、逐层梯度范数，敏感算子是否被放进了 FP16。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Clipping before unscaling.</b> Clipping gradients that are S times too big effectively scales the threshold; always <code>unscale_</code> first, then <code>clip_grad_norm_</code>.</li>
+    <li><b>Thinking mixed precision halves model states.</b> The FP32 master copy keeps them at 16Φ; what you save is activations and bandwidth.</li>
+    <li><b>Using GradScaler with BF16.</b> Not needed; BF16's issue is coarse markings, not a narrow range.</li>
+    <li><b>Thinking TF32 saves memory.</b> TF32 is only the Tensor Core's internal math; data is still stored as FP32.</li>
+    <li><b>Loss goes NaN and you only tweak the learning rate.</b> First check the skipped-step rate, per-layer gradient norms, and whether a sensitive op ended up in FP16.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：为什么 FP16 需要 loss scaling 而 BF16 不需要？</span><span class="en">Interview: why does FP16 need loss scaling but BF16 doesn't?</span></summary><div>
+    <p class="zh">FP16 只有 5 位指数，最小正规数约 6.1×10⁻⁵，小梯度会下溢成 0；BF16 有 8 位指数，量程和 FP32 一样（约 10⁻³⁸ ~ 3.4×10³⁸），梯度不会下溢。BF16 的代价是只有 7 位尾数，精度低，所以累加和更新仍用 FP32。训练里量程比精度更重要，这是大模型普遍用 BF16 的原因。</p>
+    <p class="en">FP16 has 5 exponent bits; its smallest normal number is about 6.1×10⁻⁵, so small gradients underflow to 0. BF16 has 8 exponent bits, the same range as FP32 (about 10⁻³⁸ to 3.4×10³⁸), so gradients don't underflow. BF16 pays with only 7 mantissa bits, so accumulation and updates still use FP32. In training, range matters more than precision, which is why large models mostly use BF16.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：动态 loss scaling 遇到溢出时做什么？为什么可以直接跳过一步？</span><span class="en">Interview: what does dynamic loss scaling do on overflow, and why is skipping a step OK?</span></summary><div>
+    <p class="zh">检测到任一梯度为 inf/NaN，就不调用 optimizer.step（跳过本步），把 S 减半；连续 N 步（PyTorch 默认 2000）无溢出就把 S 翻倍。偶尔跳过一个 batch 相当于少看一份数据，对收敛几乎无影响；而用坏掉的梯度更新会直接把权重污染成 NaN。</p>
+    <p class="en">If any gradient is inf/NaN, it skips optimizer.step for this batch and halves S; after N clean steps (2000 by default in PyTorch) it doubles S. Occasionally skipping a batch is like seeing one less sample and barely affects convergence, while updating with broken gradients would poison the weights with NaN.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：既然用 FP16 计算，为什么还要保留 FP32 主权重？</span><span class="en">Interview: if compute is FP16, why keep FP32 master weights?</span></summary><div>
+    <p class="zh">更新量 lr×g 远小于权重在 FP16 中的最小刻度（1 附近约 0.001），直接在 FP16 里加会被舍入成 0，长期累积就是训练停滞。FP32 刻度约 10⁻⁷，能把这些小更新记下来。</p>
+    <p class="en">The update lr×g is far smaller than FP16's step size near the weight (about 0.001 near 1), so adding it in FP16 rounds it away, and training stalls over time. FP32's step is about 10⁻⁷, fine enough to record those small updates.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">小量程秤称不出螺丝：批量称、在 FP32 账本里除回去；报 ERROR 就作废减半，稳了再加倍。BF16 量程大但刻度粗。</p>
+  <p class="en">A small-range scale can't weigh a screw: weigh in bulk and divide back in the FP32 ledger; on ERROR discard and halve, when stable double. BF16 has the range but coarse markings.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="memory-breakdown,low-precision,tensor-core,training-stability,zero,fsdp"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/1710.03740">Mixed Precision Training</a> — Micikevicius et al. (NVIDIA, Baidu), 2017</li><li><a href="https://docs.pytorch.org/docs/stable/amp.html">Automatic Mixed Precision package (torch.amp)</a> — PyTorch docs</li><li><a href="https://docs.nvidia.com/deeplearning/performance/mixed-precision-training/index.html">Train With Mixed Precision</a> — NVIDIA Deep Learning Performance docs</li><li>A Study of BFLOAT16 for Deep Learning Training — Kalamkar et al. (Intel, Facebook), 2019</li><li>IEEE 754-2019 Standard for Floating-Point Arithmetic — IEEE, 2019</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const L = (zh, en) => FA.lang() === 'en' ? en : zh;
+  const $ = id => document.getElementById(id);
+  const X = lg => 60 + (lg + 10) / 20 * 800;          // log10 value -> x, axis 1e-10 .. 1e10
+  const nl = $('nl');
+  // bands
+  S('rect', { x: X(-7.22), y: 318, width: X(-4.21) - X(-7.22), height: 18, fill: '#15803d', opacity: .25 }, nl);
+  S('rect', { x: X(-4.21), y: 318, width: X(4.816) - X(-4.21), height: 18, fill: '#15803d', opacity: .8 }, nl);
+  S('text', { x: 52, y: 332, 'text-anchor': 'end', 'font-size': 13, 'font-weight': 700, fill: '#15803d', text: 'FP16' }, nl);
+  S('rect', { x: 60, y: 344, width: 800, height: 18, fill: '#7a3fd1', opacity: .7 }, nl);
+  S('text', { x: 52, y: 358, 'text-anchor': 'end', 'font-size': 13, 'font-weight': 700, fill: '#7a3fd1', text: 'BF16' }, nl);
+  S('text', { x: 560, y: 358, 'text-anchor': 'middle', 'font-size': 12, fill: '#fff', text: 'range = FP32' }, nl);
+  S('text', { x: 66, y: 358, 'font-size': 12, fill: '#fff', text: '← 1.2e-38' }, nl);
+  S('text', { x: 854, y: 358, 'text-anchor': 'end', 'font-size': 12, fill: '#fff', text: '3.4e38 →' }, nl);
+  S('text', { x: X(-4.21) + 4, y: 331, 'font-size': 11, fill: '#fff', text: '6.1e-5' }, nl);
+  S('text', { x: X(4.816) - 4, y: 331, 'text-anchor': 'end', 'font-size': 11, fill: '#fff', text: '65504' }, nl);
+  for (let e = -10; e <= 10; e += 2) {
+    S('line', { x1: X(e), y1: 366, x2: X(e), y2: 373, stroke: 'currentColor', opacity: .6 }, nl);
+    S('text', { x: X(e), y: 390, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', opacity: .8, text: e === 0 ? '1' : '1e' + e }, nl);
+  }
+  S('text', { x: 860, y: 410, 'text-anchor': 'end', 'font-size': 12, fill: 'currentColor', opacity: .7, text: 'g (log)' }, nl);
+  // screws pile
+  const pile = $('pile'), screws = [];
+  for (let k = 0; k < 40; k++) {
+    const row = Math.floor(k / 10), col = k % 10;
+    const cx = 105 + col * 16 + (row % 2) * 8, cy = 140 - row * 12;
+    screws.push(S('circle', { class: 'fade', cx, cy, r: 6, fill: '#9aa6b2', stroke: '#22313f', 'stroke-width': 1.5 }, pile));
+  }
+  const mk = $('mk');
+  const setMk = (lg, label, col) => {
+    mk.style.transform = `translate(${X(lg)}px, 300px)`;
+    mk.querySelector('path').setAttribute('fill', col); mk.querySelector('line').setAttribute('stroke', col);
+    $('mkT').setAttribute('fill', col); $('mkT').textContent = label;
+  };
+  mk.style.transformOrigin = '0 0';
+  const steps = [
+    { zh: '便宜的小量程秤 = FP16：2 字节、Tensor Core 上很快，正常刻度约 0.00006 ~ 65,504（更小的值精度逐渐丢失）。数轴上绿色就是它的量程。', en: 'The cheap small-range scale = FP16: 2 bytes and fast on Tensor Cores, with a normal range of about 0.00006 to 65,504 (smaller values lose precision). The green band on the axis is its range.' },
+    { zh: '称一颗小螺丝：梯度 2×10⁻⁸，比量程下限还小，秤显示 0（下溢）。返修单写“无需修改”，模型什么也学不到。', en: 'Weigh one tiny screw: a gradient of 2×10⁻⁸ is below the bottom of the range, so the scale reads 0 (underflow). The note says “no change” and the model learns nothing.' },
+    { zh: '批量称重：反向之前 loss × S（S = 2¹⁶ = 65,536），所有梯度同比放大。读数 1.31×10⁻³，稳稳落在量程里。', en: 'Weigh in bulk: multiply the loss by S (S = 2¹⁶ = 65,536) before backward; every gradient grows with it. The reading, 1.31×10⁻³, sits safely in range.' },
+    { zh: '除回去：在 FP32 账本里 g = 1.31×10⁻³ / 65,536 = 2×10⁻⁸，检查无 inf/NaN，再用它更新 FP32 主权重。', en: 'Divide back: in the FP32 ledger, g = 1.31×10⁻³ / 65,536 = 2×10⁻⁸. Check for inf/NaN, then update the FP32 master weights with it.' },
+    { zh: '动态加码：连续 2000 步都没报 ERROR，GradScaler 把 S 翻倍到 131,072，给更小的梯度更多保护。', en: 'Scale up when stable: after 2000 clean steps GradScaler doubles S to 131,072, protecting even smaller gradients.' },
+    { zh: '超重报警：某层梯度 0.8 × 131,072 = 104,858 > 65,504，秤显示 ERROR（inf）。这一批作废：跳过本步更新，S 减半回 65,536。', en: 'Overload: a layer gradient of 0.8 × 131,072 = 104,858 > 65,504 and the scale shows ERROR (inf). Discard the batch: skip this update and halve S back to 65,536.' },
+    { zh: '换 BF16 秤：量程与 FP32 相同，单颗螺丝直接读出 2×10⁻⁸，不需要批量称重；但刻度粗（7 位尾数），1.000 + 0.001 仍显示 1.000。', en: 'Switch to a BF16 scale: the same range as FP32, so one screw reads 2×10⁻⁸ directly with no bulk trick. But markings are coarse (7 mantissa bits): 1.000 + 0.001 still reads 1.000.' },
+    { zh: '整条流程：FP32 账本 → 拷一份 FP16/BF16 给车间做前向/反向 →（FP16 时）放大、反缩放、查溢出 → 回到 FP32 账本更新。', en: 'The whole loop: FP32 ledger → cast an FP16/BF16 copy for forward/backward → (with FP16) scale, unscale, check overflow → update back in the FP32 ledger.' }
+  ];
+  const render = i => {
+    const bf = i === 6;
+    $('sname').textContent = bf ? 'BF16' : (i === 7 ? 'FP16/BF16' : 'FP16');
+    $('body').setAttribute('fill', bf ? '#7a3fd1' : '#22313f');
+    $('sunit').textContent = bf ? L('量程大 · 刻度粗', 'wide range · coarse marks') : L('量程 6e-5 ~ 65504', 'range 6e-5 to 65504');
+    const bulk = i === 2 || i === 3 || i === 4 || i === 5 || i === 7;
+    screws.forEach((c, k) => c.classList.toggle('hide', !(i >= 1 && (bulk ? true : k === 0))));
+    $('pileT').textContent = i === 1 || bf ? L('1 颗 ≈ 2e-8 g', '1 screw ≈ 2e-8 g') : bulk ? (i >= 4 && i <= 5 ? '× 131,072' : '× 65,536') : '';
+    $('pileT').classList.toggle('hide', i === 0);
+    const D = [['  --.----', '#4ade80'], ['0.000000', '#ff6b4f'], ['0.001311', '#4ade80'], ['0.001311', '#4ade80'], ['0.002621', '#4ade80'], ['ERROR inf', '#ff6b4f'], ['2.0e-08', '#c4b5fd'], ['OK', '#4ade80']][i];
+    $('disp').textContent = D[0]; $('disp').setAttribute('fill', D[1]);
+    const sval = i === 4 ? 131072 : (i === 5 ? '131072 → 65536' : (i === 6 ? '—' : 65536));
+    $('sv').textContent = i <= 1 ? 'S = 1' : 'S = ' + sval;
+    $('sc').textContent = i === 4 ? L('无溢出 2000/2000 步', 'clean steps 2000/2000') : i === 5 ? L('发现 inf → 减半', 'inf found → halve') : i === 6 ? L('BF16 不需要 scaler', 'BF16 needs no scaler') : (i >= 2 ? L('无溢出计数中…', 'counting clean steps…') : L('未启用缩放', 'no scaling yet'));
+    const ss = [['', '#15803d'], [L('梯度全是 0', 'all gradients 0'), '#d93a1f'], [L('读数在量程内', 'reading in range'), '#15803d'], [L('反缩放 ✓', 'unscaled ✓'), '#15803d'], [L('S × 2', 'S × 2'), '#15803d'], [L('跳过本步！', 'step skipped!'), '#d93a1f'], ['', '#15803d'], [L('自动管理', 'automatic'), '#15803d']][i];
+    $('ss').textContent = ss[0]; $('ss').setAttribute('fill', ss[1]);
+    const LG = [
+      ['w (FP32) = 0.5132871', '', ''],
+      ['g = 0  (lost)', 'w unchanged', L('学不到东西', 'nothing learned')],
+      ['g·S = 1.311e-3', '', ''],
+      ['g = 1.311e-3 / S', '  = 2.0e-08 ✓', L('更新主权重', 'update master w')],
+      ['g = 2.621e-3 / S', '  = 2.0e-08 ✓', L('更新主权重', 'update master w')],
+      ['g·S = inf', L('不记账', 'not booked'), L('跳过 optimizer.step', 'skip optimizer.step')],
+      ['1.000 + 0.001', '  → 1.000 (BF16)', L('所以账本仍用 FP32', 'so ledger stays FP32')],
+      ['w32 → w16 copy', 'fwd/bwd → g', L('FP32 里更新', 'update in FP32')]
+    ][i];
+    $('l1').textContent = LG[0]; $('l2').textContent = LG[1]; $('l3').textContent = LG[2];
+    $('l3').setAttribute('fill', i === 1 || i === 5 ? '#d93a1f' : '#15803d');
+    const MK = [[0, '1', '#22313f'], [-7.70, 'g = 2e-8', '#d93a1f'], [-2.88, 'g·S = 1.3e-3', '#15803d'], [-2.88, 'g·S = 1.3e-3', '#15803d'], [-2.58, 'g·S = 2.6e-3', '#15803d'], [5.02, '1.05e5 > 65504', '#d93a1f'], [-7.70, 'g = 2e-8 (BF16 ok)', '#7a3fd1'], [-2.88, 'g·S', '#15803d']][i];
+    setMk(MK[0], MK[1], MK[2]);
+    mk.classList.toggle('hide', i === 0);
+  };
+  FA.player('#a1', { steps, render, interval: 3200 });
+}
+</script>
+</body>
+</html>

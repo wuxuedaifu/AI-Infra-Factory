@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GPU 存储层次 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .fork{transform-origin:0 0;transition:transform 1s cubic-bezier(.4,.1,.2,1),opacity .4s}
+#a1 .crate{transform-origin:0 0;transition:transform 1s cubic-bezier(.4,.1,.2,1),opacity .4s}
+#a1 .bar{transform-box:fill-box;transform-origin:left center;transition:transform .9s cubic-bezier(.4,.1,.2,1),opacity .4s}
+#a1 .st{transition:stroke .4s,stroke-width .4s}
+#a1 .fade{transition:opacity .5s}
+#a1 .hide{opacity:0}
+</style>
+</head>
+<body data-topic="memory-hierarchy">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">工人小李拧螺丝。螺丝<b>攥在手里</b>（寄存器），伸手就用，一拍搞定；手就那么大，攥多了掉一地。<b>车间工作台</b>（Shared Memory / L1）就在身后，转身拿，几十拍；整个班组共用，但台面只有一两百 KB。再远是厂区的<b>中转仓</b>（L2），所有车间共用，几十 MB，要走一两百拍。</p>
+    <p class="zh">真正的货都在远处的<b>大仓库</b>（HBM）：80 GB，传送带每秒能运 3 TB 多，可叉车一来一回要 400–600 拍。厂外还有<b>租来的仓库</b>（主机内存），要经过 PCIe 这条窄路，慢一两个数量级。</p>
+    <p class="zh">所以车间的规矩是：<b>能少跑仓库就少跑</b>。叉车一次把一整箱料（Tile）拉到工作台，全班组反复用十几次再还回去；每个人手里只攥正要用的几颗。如果一个人非要攥太多，攥不下的就被偷偷放回远处仓库（register spill 到 Local Memory），每次要用都得再跑一趟，反而更慢。</p>
+    <p class="en">Worker Li is driving screws. The screws <b>in his hand</b> (registers) are ready in one beat, but a hand only holds so much. The <b>workshop bench</b> (shared memory / L1) is right behind him: a turn and a reach, tens of beats; the whole crew shares it, but it holds only a hundred-odd KB. Farther away is the site's <b>transfer depot</b> (L2): shared by all workshops, tens of MB, a hundred or two beats away.</p>
+    <p class="en">The real stock lives in the distant <b>central warehouse</b> (HBM): 80 GB, a conveyor moving over 3 TB per second, yet a forklift round trip takes 400–600 beats. Outside the gate there is a <b>rented warehouse</b> (host memory), reached over the narrow PCIe road, one or two orders of magnitude slower again.</p>
+    <p class="en">So the workshop rule is: <b>visit the warehouse as little as possible</b>. A forklift brings a whole crate of parts (a tile) to the bench, the crew reuses it a dozen times, then sends it back; each worker holds only the few screws needed now. If someone insists on holding too much, the overflow is quietly sent back to the warehouse (a register spill to local memory) and every use costs another trip.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">存储层级</span><span class="en">Memory level</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">工人的手</span><span class="en">Worker's hands</span></td><td>Register</td><td><span class="zh">约 1 拍；每 SM 256 KB，每线程最多 255 个</span><span class="en">~1 cycle; 256 KB per SM, ≤255 per thread</span></td></tr>
+      <tr><td><span class="zh">放回远处仓库的“私人柜子”</span><span class="en">A “private locker” back in the warehouse</span></td><td>Local Memory (spill)</td><td><span class="zh">名字叫 local，物理上在显存</span><span class="en">Called local, physically in device memory</span></td></tr>
+      <tr><td><span class="zh">车间工作台（32 个抽屉）</span><span class="en">Workshop bench (32 drawers)</span></td><td>Shared Memory / L1</td><td><span class="zh">约 30 拍；班组共享，程序员可控</span><span class="en">~30 cycles; crew-shared, programmer-managed</span></td></tr>
+      <tr><td><span class="zh">厂区中转仓</span><span class="en">Site transfer depot</span></td><td>L2 Cache</td><td><span class="zh">全卡 SM 共享，硬件管理</span><span class="en">Shared by all SMs, hardware-managed</span></td></tr>
+      <tr><td><span class="zh">远处的大仓库</span><span class="en">Central warehouse</span></td><td>HBM / GDDR (global memory)</td><td><span class="zh">容量大带宽高，但延迟 400–600 拍</span><span class="en">Big and fast in bulk, but 400–600 cycles away</span></td></tr>
+      <tr><td><span class="zh">厂外租的仓库 + 窄路</span><span class="en">Rented warehouse + narrow road</span></td><td>Host DRAM via PCIe</td><td><span class="zh">PCIe 5.0 x16 每方向约 64 GB/s</span><span class="en">PCIe 5.0 x16: about 64 GB/s each way</span></td></tr>
+      <tr><td><span class="zh">固定车位的装卸区</span><span class="en">A reserved loading dock</span></td><td>Pinned (page-locked) memory</td><td><span class="zh">DMA 直接搬，能异步；但占系统资源</span><span class="en">Direct DMA, enables async copies; costs system RAM</span></td></tr>
+      <tr><td><span class="zh">一整箱料拉到工作台反复用</span><span class="en">Bring a crate to the bench, reuse it</span></td><td>Tiling / data reuse</td><td><span class="zh">提高算术强度，减少 HBM 流量</span><span class="en">Raises arithmetic intensity, cuts HBM traffic</span></td></tr>
+      <tr><td><span class="zh">叉车一次拉满一车</span><span class="en">A forklift carrying a full load</span></td><td>Coalesced access</td><td><span class="zh">32 人取相邻料 → 少量 32B 事务</span><span class="en">32 adjacent reads → a few 32-byte transactions</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：取一次料要走多远</span><span class="en">Animation: how far is one fetch?</span></h2>
+  <p class="zh">上半部分是距离，下半部分是延迟（对数刻度，数字以 H100 为例，均为约数）。</p>
+  <p class="en">Top: distance. Bottom: latency (log scale; H100 figures, all approximate).</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 450" role="img" aria-label="GPU memory hierarchy animation">
+      <defs><marker id="mh" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#d93a1f"/></marker></defs>
+      <g id="road"></g>
+      <g id="stations"></g>
+      <g id="extra"></g>
+      <g id="chart"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh">算术单元只有拿到数据才能干活。很多 AI Kernel 的瓶颈不是“算得不够快”，而是数据<b>从错误的位置、以错误的布局、在错误的时间</b>到达。Memory 优化包含四个不同的问题：<b>容量</b>（放不放得下）、<b>带宽</b>（每秒搬多少）、<b>延迟</b>（一次要等多久、能否被隐藏）、<b>流量</b>（算法到底需要搬多少字节）。</p>
+  <p class="en">Math units can only work once data arrives. Many AI kernels are slow not because they compute too slowly, but because data comes <b>from the wrong place, in the wrong layout, at the wrong time</b>. Memory work is four separate problems: <b>capacity</b> (does it fit), <b>bandwidth</b> (bytes per second), <b>latency</b> (how long one access waits, and can it be hidden) and <b>traffic</b> (how many bytes the algorithm truly needs to move).</p>
+  <h3><span class="zh">层级一览（H100 SXM，约数）</span><span class="en">The levels at a glance (H100 SXM, approximate)</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">层级</span><span class="en">Level</span></th><th><span class="zh">作用域</span><span class="en">Scope</span></th><th><span class="zh">容量</span><span class="en">Capacity</span></th><th><span class="zh">延迟</span><span class="en">Latency</span></th><th><span class="zh">谁管理</span><span class="en">Managed by</span></th></tr></thead>
+    <tbody>
+      <tr><td>Register</td><td><span class="zh">单线程</span><span class="en">One thread</span></td><td>256 KB / SM</td><td>~1 cycle</td><td><span class="zh">编译器</span><span class="en">Compiler</span></td></tr>
+      <tr><td>Shared / L1</td><td><span class="zh">单 Block / 单 SM</span><span class="en">One block / SM</span></td><td><span class="zh">合计 256 KB / SM，Shared 最多 228 KB</span><span class="en">256 KB / SM combined, up to 228 KB shared</span></td><td>~30 cycles</td><td><span class="zh">程序员（Shared）/ 硬件（L1）</span><span class="en">Programmer (shared) / hardware (L1)</span></td></tr>
+      <tr><td>L2</td><td><span class="zh">全 GPU</span><span class="en">Whole GPU</span></td><td><span class="zh">50 MB（完整芯片 60 MB）</span><span class="en">50 MB (60 MB full die)</span></td><td><span class="zh">约 200 cycles</span><span class="en">~200 cycles</span></td><td><span class="zh">硬件</span><span class="en">Hardware</span></td></tr>
+      <tr><td>HBM3</td><td><span class="zh">全 GPU</span><span class="en">Whole GPU</span></td><td>80 GB · 3.35 TB/s</td><td>400–600 cycles</td><td><span class="zh">程序员分配</span><span class="en">Programmer allocates</span></td></tr>
+      <tr><td>Host DRAM</td><td><span class="zh">CPU 侧</span><span class="en">CPU side</span></td><td><span class="zh">数百 GB–TB</span><span class="en">Hundreds of GB to TB</span></td><td><span class="zh">微秒级（经 PCIe）</span><span class="en">Microseconds (over PCIe)</span></td><td><span class="zh">OS / 程序员</span><span class="en">OS / programmer</span></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">消费卡（RTX 3090/4090/5090）用 GDDR，数据中心卡（A100/H100/B200）用 HBM。HBM 位宽极宽，适合大带宽，但“HBM 一定比所有 GDDR 快”并不严谨，要比较具体产品。</p>
+  <p class="en">Consumer cards (RTX 3090/4090/5090) use GDDR; datacenter cards (A100/H100/B200) use HBM. HBM's very wide bus suits bulk bandwidth, but “HBM always beats GDDR” is not rigorous: compare actual products.</p>
+
+  <h3><span class="zh">三个工程指标</span><span class="en">Three engineering metrics</span></h3>
+  <div class="formula">BW_effective = (R + W) / t</div>
+  <div class="formula">η_memory = Q_requested / Q_actual</div>
+  <div class="formula">AI = FLOPs / Bytes (at a named memory level)</div>
+  <ul class="zh">
+    <li><b>有效带宽</b>按算法逻辑字节算，不等于硬件计数器看到的 DRAM 字节。</li>
+    <li><b>事务效率</b>：一个 Warp 的访问被合并成若干 32 字节段。地址越散，搬了却没用的字节越多。</li>
+    <li><b>算术强度</b>必须说明“相对哪一层”：对 HBM 复用很高的 Kernel，仍可能被 Shared Memory 带宽卡住。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Effective bandwidth</b> counts the algorithm's logical bytes, not the DRAM bytes a hardware counter sees.</li>
+    <li><b>Transaction efficiency</b>: a warp's accesses are merged into 32-byte sectors. The more scattered the addresses, the more bytes are moved but unused.</li>
+    <li><b>Arithmetic intensity</b> must name its level: a kernel with great HBM reuse can still be limited by shared-memory bandwidth.</li>
+  </ul>
+
+  <h3><span class="zh">容易踩的几个点</span><span class="en">Things that trip people up</span></h3>
+  <ul class="zh">
+    <li><b>Local Memory</b> 的 local 指作用域，物理在显存。寄存器从 96 压到 64 可能提高 Occupancy，但 spill 可能让 Kernel 更慢。</li>
+    <li><b>Shared Memory 有 32 个 Bank</b>，相邻 32 位字落在相邻 Bank。<code>tile[32][32]</code> 按列读是 32 路冲突，改成 <code>tile[32][33]</code> 就错开了。</li>
+    <li><b>Pinned Memory</b> 让 H2D 拷贝可以 DMA、可以异步；但锁页是稀缺资源，临时 <code>.pin_memory()</code> 再拷贝可能更慢。</li>
+    <li><b>Unified Memory</b> 是容量安全网，不是自动加速：缺页迁移会带来不可预测的延迟。</li>
+    <li><b>拷贝与计算重叠</b>：串行一步是 T_copy + T_compute，理想双缓冲是 max(T_copy, T_compute)。<code>non_blocking=True</code> 只是不在调用点同步，不等于真的重叠。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Local memory</b> is “local” in scope only; it lives in device memory. Cutting registers from 96 to 64 may raise occupancy, yet spills can make the kernel slower.</li>
+    <li><b>Shared memory has 32 banks</b>; consecutive 32-bit words go to consecutive banks. Reading <code>tile[32][32]</code> by column is a 32-way conflict; <code>tile[32][33]</code> staggers it away.</li>
+    <li><b>Pinned memory</b> lets H2D copies use DMA and run async, but page-locking is scarce; pinning a tensor just before copying it can be slower.</li>
+    <li><b>Unified memory</b> is a capacity safety net, not a speed-up: page-fault migration adds unpredictable latency.</li>
+    <li><b>Copy/compute overlap</b>: a serial step costs T_copy + T_compute; ideal double buffering costs max(T_copy, T_compute). <code>non_blocking=True</code> only skips the sync at the call site; it doesn't guarantee overlap.</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：三道算术题</span><span class="en">Example: three pieces of arithmetic</span></h2>
+  <h3><span class="zh">1. 合并 vs 跨步</span><span class="en">1. Coalesced vs strided</span></h3>
+  <p class="zh">一个 Warp 读 32 个 FP32，共请求 32 × 4 = 128 字节。地址连续时，正好 4 个 32 字节段，效率 128 / 128 = <b>100%</b>。若每个 lane 间隔 32 字节（stride = 8 个 float），32 个 lane 落在 32 个不同段，搬运 32 × 32 = 1024 字节，效率 128 / 1024 = <b>12.5%</b>：同样的活，叉车多跑了 8 倍。</p>
+  <p class="en">A warp reads 32 FP32 values: 32 × 4 = 128 bytes requested. Contiguous addresses fit exactly 4 sectors of 32 bytes: 128 / 128 = <b>100%</b>. If lanes are 32 bytes apart (stride 8 floats), the 32 lanes hit 32 sectors: 32 × 32 = 1024 bytes moved, 128 / 1024 = <b>12.5%</b>. Same work, 8× the forklift trips.</p>
+  <h3><span class="zh">2. 向量加法要多久</span><span class="en">2. How long does a vector add take?</span></h3>
+  <p class="zh">C = A + B，N = 10<sup>8</sup> 个 FP32：读 2 × 4N、写 4N，共 12N = 1.2 GB。H100 HBM3 约 3.35 TB/s，理想时间 ≈ 1.2 / 3350 s ≈ <b>0.36 ms</b>。它每个元素只做 1 次加法、搬 12 字节，算术强度 1/12 FLOP/Byte，远低于拐点，是典型的带宽受限算子。</p>
+  <p class="en">C = A + B with N = 10<sup>8</sup> FP32 values: read 2 × 4N, write 4N, total 12N = 1.2 GB. At about 3.35 TB/s on H100, the ideal time is 1.2 / 3350 s ≈ <b>0.36 ms</b>. One add per 12 bytes is an intensity of 1/12 FLOP/byte, far below the ridge: a textbook bandwidth-bound op.</p>
+  <h3><span class="zh">3. 7B 模型训练要多少显存（混合精度 + Adam）</span><span class="en">3. Memory to train a 7B model (mixed precision + Adam)</span></h3>
+  <p class="zh">按 ZeRO 论文的经典拆法，混合精度 Adam 每个参数要 16 字节（16Φ）：</p>
+  <p class="en">Using the classic breakdown from the ZeRO paper, mixed-precision Adam needs 16 bytes per parameter (16Φ):</p>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">项</span><span class="en">Item</span></th><th><span class="zh">每参数字节</span><span class="en">Bytes / param</span></th><th><span class="zh">7B 时</span><span class="en">At 7B</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">参数（BF16/FP16）</span><span class="en">Params (BF16/FP16)</span></td><td>2</td><td>14 GB</td></tr>
+      <tr><td><span class="zh">梯度（BF16/FP16）</span><span class="en">Gradients (BF16/FP16)</span></td><td>2</td><td>14 GB</td></tr>
+      <tr><td><span class="zh">FP32 主权重 + Adam m + v</span><span class="en">FP32 master weights + Adam m + v</span></td><td>4 + 4 + 4 = 12</td><td>84 GB</td></tr>
+      <tr><td><span class="zh">合计（不含激活、Workspace、碎片）</span><span class="en">Total (excluding activations, workspace, fragmentation)</span></td><td>16</td><td>7e9 × 16 = <b>112 GB</b> ≈ 104 GiB</td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">权重本身只有 14 GB，可光是模型状态就已超过一张 80 GB 的卡，还没算激活。这就是为什么要学 ZeRO、FSDP、重计算和 Offload。</p>
+  <p class="en">The weights alone are 14 GB, yet the model states already exceed one 80 GB card before counting activations. That's why ZeRO, FSDP, recomputation and offload exist.</p>
+  <pre><code>import torch
+x = [torch.empty(16 * 2**20 // 4, device="cuda") for _ in range(8)]  # 8 x 16 MiB
+print(torch.cuda.memory_allocated() / 2**20, torch.cuda.memory_reserved() / 2**20)
+del x[::2]                      # allocated drops ~64 MiB, reserved stays (cache)
+torch.cuda.empty_cache()        # returns unused cached blocks; live tensors stay
+# allocated &lt;= reserved &lt;= what nvidia-smi shows (context, workspaces, other libs)</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>显存占用高 = 带宽跑满。</b>容量和单位时间搬运量是两回事。</li>
+    <li><b>nvidia-smi 和 memory_allocated() 不相等就是泄漏。</b>口径不同；看 allocated 是否随迭代持续增长。</li>
+    <li><b>OOM 后反复调 empty_cache()。</b>它释放不了仍被引用的 Tensor，也降不了真实峰值。</li>
+    <li><b>Shared Memory 一定比 L1 快。</b>显式搬运、同步、Bank 冲突和 Occupancy 损失都有成本。</li>
+    <li><b>把 .contiguous() 当免费优化。</b>它是一次完整复制，还会抬高峰值显存。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>High memory usage = bandwidth saturated.</b> Capacity and bytes-per-second are different things.</li>
+    <li><b>nvidia-smi ≠ memory_allocated() means a leak.</b> They measure different things; check whether allocated keeps growing per iteration.</li>
+    <li><b>Calling empty_cache() after every OOM.</b> It can't free referenced tensors or lower the real peak.</li>
+    <li><b>Shared memory is always faster than L1.</b> Explicit copies, syncs, bank conflicts and lost occupancy all cost.</li>
+    <li><b>Treating .contiguous() as free.</b> It's a full copy and raises peak memory.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：为什么 [32][33] 能消除转置 Tile 的 Bank 冲突？</span><span class="en">Interview: why does [32][33] fix bank conflicts in a transpose tile?</span></summary><div>
+    <p class="zh">32 列时按列访问的相邻线程地址相差 32 个 word，对 32 取模后都落在同一个 Bank，产生 32 路冲突。加一列让步长变成 33，Bank 索引每次前进 1，32 个线程分散到 32 个 Bank。代价是多占一点 Shared Memory。</p>
+    <p class="en">With 32 columns, adjacent threads reading a column are 32 words apart, so modulo 32 they all hit one bank: a 32-way conflict. One extra column makes the stride 33, so the bank index advances by 1 per thread and the 32 threads spread over 32 banks. The cost is a little more shared memory.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：如何判断是容量、带宽还是延迟问题？</span><span class="en">Interview: how do you tell capacity, bandwidth and latency problems apart?</span></summary><div>
+    <p class="zh">容量问题表现为峰值接近上限或 OOM；带宽问题看有效字节与 DRAM/L2 吞吐是否接近上限；延迟问题常表现为吞吐没满、Warp 因 long scoreboard 等依赖在等。最终要用模型和 Nsight Compute 计数器交叉验证。</p>
+    <p class="en">Capacity problems show as peaks near the limit or OOM. Bandwidth problems show effective bytes and DRAM/L2 throughput near their ceilings. Latency problems show unsaturated throughput with warps stalled on dependencies such as long scoreboard. Confirm with both the model and Nsight Compute counters.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：memory_allocated 和 memory_reserved 有什么区别？</span><span class="en">Interview: memory_allocated vs memory_reserved?</span></summary><div>
+    <p class="zh">allocated 是当前存活 Tensor 占用的显存；reserved 是 PyTorch caching allocator 从 CUDA 拿来的显存池。删 Tensor 后 allocated 下降，reserved 可能保留以便复用。</p>
+    <p class="en">allocated is memory held by live tensors; reserved is the pool the PyTorch caching allocator got from CUDA. Deleting tensors lowers allocated, while reserved may stay for reuse.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">手里 1 拍，工作台几十拍，大仓库几百拍：叉车一次拉一整箱到工作台反复用，就是所有 Memory 优化的核心。</p>
+  <p class="en">Hands take 1 beat, the bench tens, the warehouse hundreds: bring a whole crate to the bench once and reuse it. That is the heart of every memory optimisation.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="gpu-arch,coalescing,shared-memory,occupancy,roofline,memory-breakdown"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/">CUDA C++ Programming Guide</a> — NVIDIA (memory hierarchy, shared memory banks)</li><li><a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/">CUDA C++ Best Practices Guide</a> — NVIDIA (coalescing, pinned memory)</li><li><a href="https://docs.pytorch.org/docs/stable/notes/cuda.html">CUDA semantics (caching allocator)</a> — PyTorch docs</li><li><a href="https://arxiv.org/abs/1910.02054">ZeRO: Memory Optimizations Toward Training Trillion Parameter Models</a> — Rajbhandari et al., 2019</li><li>NVIDIA H100 Tensor Core GPU Architecture (whitepaper) — NVIDIA, 2022</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const $ = id => document.getElementById(id);
+  const L = (zh, en) => FA.lang() === 'en' ? en : zh;
+  const BLUE = '#1d5fd6', RED = '#d93a1f', YEL = '#ffc400', STEEL = '#22313f', GREEN = '#15803d', GREY = '#9aa6b2';
+  const road = $('road'), stG = $('stations'), ex = $('extra'), ch = $('chart');
+  // road + factory gate
+  S('rect', { x: 40, y: 182, width: 840, height: 18, rx: 4, fill: GREY, opacity: .3 }, road);
+  S('line', { x1: 40, y1: 191, x2: 880, y2: 191, stroke: GREY, 'stroke-dasharray': '10 8' }, road);
+  S('line', { x1: 712, y1: 24, x2: 712, y2: 214, stroke: RED, 'stroke-width': 2, 'stroke-dasharray': '6 5' }, road);
+  const gateT = S('text', { x: 718, y: 40, 'font-size': 12, fill: RED, text: '' }, road);
+  const pcieT = S('text', { x: 796, y: 216, 'text-anchor': 'middle', 'font-size': 12, fill: RED, text: 'PCIe' }, road);
+  // worker
+  S('circle', { cx: 60, cy: 120, r: 16, fill: YEL, stroke: '#1b2026', 'stroke-width': 2 }, stG);
+  S('rect', { x: 46, y: 138, width: 28, height: 34, rx: 8, fill: YEL, stroke: '#1b2026' }, stG);
+  // stations: [x, w, h, name, color]
+  const st = [
+    { x: 86, w: 70, h: 54, n: 'Register', c: GREEN, zh: '手', en: 'hands' },
+    { x: 176, w: 106, h: 68, n: 'Shared / L1', c: '#0f8a8a', zh: '工作台', en: 'bench' },
+    { x: 318, w: 124, h: 86, n: 'L2', c: '#7a3fd1', zh: '中转仓', en: 'depot' },
+    { x: 506, w: 164, h: 120, n: 'HBM', c: BLUE, zh: '大仓库', en: 'warehouse' },
+    { x: 740, w: 140, h: 120, n: 'Host DRAM', c: STEEL, zh: '厂外仓库', en: 'rented' }
+  ];
+  st.forEach(s => {
+    const y = 180 - s.h;
+    s.rect = S('rect', { class: 'st', x: s.x, y: y, width: s.w, height: s.h, rx: 6, fill: s.c, 'fill-opacity': .18, stroke: s.c, 'stroke-width': 2 }, stG);
+    S('text', { x: s.x + s.w / 2, y: y + 18, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: s.c, text: s.n }, stG);
+    s.t = S('text', { x: s.x + s.w / 2, y: y + 36, 'text-anchor': 'middle', 'font-size': 11, fill: 'currentColor', text: '' }, stG);
+  });
+  // bank drawers on the bench
+  for (let k = 0; k < 10; k++) S('rect', { x: 184 + k * 9.4, y: 162, width: 7, height: 11, fill: '#0f8a8a', opacity: .5 }, stG);
+  // forklift
+  const fork = S('g', { class: 'fork' }, ex);
+  S('rect', { x: 0, y: 0, width: 34, height: 18, rx: 3, fill: YEL, stroke: '#1b2026' }, fork);
+  S('rect', { x: 34, y: -10, width: 4, height: 28, fill: '#1b2026' }, fork);
+  S('circle', { cx: 8, cy: 21, r: 5, fill: '#1b2026' }, fork);
+  S('circle', { cx: 26, cy: 21, r: 5, fill: '#1b2026' }, fork);
+  // crate (tile) and reuse counter
+  const crate = S('g', { class: 'crate' }, ex);
+  S('rect', { x: 0, y: 0, width: 30, height: 22, rx: 2, fill: '#c08a3e', stroke: '#6b4a1e' }, crate);
+  S('text', { x: 15, y: 15, 'text-anchor': 'middle', 'font-size': 10, fill: '#1b2026', text: 'tile' }, crate);
+  const note = S('text', { x: 40, y: 236, 'font-size': 14, 'font-weight': 700, fill: RED, text: '' }, ex);
+  const spill = S('path', { class: 'fade', d: 'M121 124 C 220 40, 480 30, 570 70', stroke: RED, 'stroke-width': 2.5, fill: 'none', 'stroke-dasharray': '7 5', 'marker-end': 'url(#mh)' }, ex);
+  const trip = S('path', { class: 'fade', d: '', stroke: RED, 'stroke-width': 2, fill: 'none', 'marker-end': 'url(#mh)' }, ex);
+  // latency chart (log10 of cycles)
+  const rows = [['Register', 1, '~1'], ['Shared / L1', 30, '~30'], ['L2', 200, '~200'], ['HBM', 500, '400–600'], ['Host (PCIe)', 9000, '~µs']];
+  const chartT = S('text', { x: 20, y: 270, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: '' }, ch);
+  const bars = rows.map((r, k) => {
+    const y = 284 + k * 31;
+    S('text', { x: 20, y: y + 16, 'font-size': 13, fill: 'currentColor', text: r[0] }, ch);
+    const w = 30 + 130 * Math.log10(r[1]);
+    const b = S('rect', { class: 'bar', x: 140, y: y, width: w, height: 22, rx: 3, fill: st[k].c }, ch);
+    const t = S('text', { class: 'fade', x: 150 + w, y: y + 16, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: r[2] }, ch);
+    return { b, t };
+  });
+  const unitT = S('text', { x: 880, y: 440, 'text-anchor': 'end', 'font-size': 12, fill: 'currentColor', text: '' }, ch);
+  const forkAt = x => { fork.style.transform = `translate(${x}px,158px)`; };
+  const steps = [
+    { zh: '工人（线程）站在左边。料可能在手里、工作台、中转仓、大仓库，甚至厂外仓库。越远越大，也越慢。', en: 'The worker (a thread) stands on the left. Parts may be in hand, on the bench, in the depot, in the warehouse, or even outside the gate. Farther means bigger and slower.' },
+    { zh: '手里（寄存器）：约 1 个时钟周期。每 SM 只有 256 KB，每线程最多 255 个寄存器。', en: 'In hand (registers): about 1 cycle. Only 256 KB per SM, at most 255 registers per thread.' },
+    { zh: '车间工作台（Shared Memory / L1）：约 30 个周期，班组共享；分成 32 个抽屉（Bank），H100 每 SM 最多 228 KB。', en: 'Workshop bench (shared memory / L1): about 30 cycles, shared by the crew; 32 drawers (banks), up to 228 KB per SM on H100.' },
+    { zh: '厂区中转仓（L2）：所有车间共用，H100 为 50 MB，约 200 个周期。', en: 'Site depot (L2): shared by all workshops, 50 MB on H100, roughly 200 cycles.' },
+    { zh: '大仓库（HBM3）：80 GB，带宽约 3.35 TB/s，但一次访问要 400–600 个周期。叉车一来一回，够工人在手里干几百次活。', en: 'Central warehouse (HBM3): 80 GB at about 3.35 TB/s, but one access takes 400–600 cycles. One forklift round trip is worth hundreds of in-hand operations.' },
+    { zh: '出了厂门：主机内存经 PCIe 5.0 x16，每方向约 64 GB/s，延迟到微秒级，比 HBM 慢一个数量级以上。', en: 'Out of the gate: host memory over PCIe 5.0 x16, about 64 GB/s each way, with microsecond latency; over an order of magnitude slower than HBM.' },
+    { zh: '诀窍：叉车一次把一整箱料（Tile）拉到工作台，班组复用 K 次。HBM 往返从 K 趟变 1 趟，算术强度提高 K 倍。', en: 'The trick: the forklift brings a whole crate (a tile) to the bench and the crew reuses it K times. HBM trips drop from K to 1; arithmetic intensity rises K-fold.' },
+    { zh: '反面：手里攥太多（寄存器超额）会 spill 到 Local Memory，而它物理上就在大仓库里。每次用都要再跑一趟。', en: 'The flip side: holding too much (too many registers) spills to local memory, which physically lives in the warehouse. Every use is another trip.' }
+  ];
+  const render = i => {
+    gateT.textContent = L('厂门', 'gate');
+    chartT.textContent = L('访问延迟（时钟周期，对数刻度）', 'Access latency (cycles, log scale)');
+    unitT.textContent = L('数字为 H100 约数', 'H100, approximate');
+    const caps = [['256 KB/SM', '256 KB/SM'], ['228 KB/SM', '228 KB/SM'], ['50 MB', '50 MB'], ['80 GB · 3.35 TB/s', '80 GB · 3.35 TB/s'], ['~64 GB/s', '~64 GB/s']];
+    st.forEach((s, k) => {
+      s.t.textContent = (i >= 1 && i >= k + 1 && i <= 5) || i >= 6 ? caps[k][0] : L(s.zh, s.en);
+      const on = (i === k + 1) || (i === 6 && (k === 1 || k === 3)) || (i === 7 && (k === 0 || k === 3));
+      s.rect.setAttribute('stroke', on ? RED : s.c); s.rect.setAttribute('stroke-width', on ? 4 : 2);
+    });
+    bars.forEach((b, k) => {
+      const vis = i >= k + 1;
+      b.b.style.transform = `scaleX(${vis ? 1 : 0.001})`;
+      b.t.classList.toggle('hide', !vis);
+    });
+    const fx = [80, 90, 186, 350, 560, 760, 560, 560][i];
+    forkAt(i === 6 ? 284 : fx);
+    fork.classList.toggle('hide', i === 0 || i === 1 || i === 7);
+    crate.style.transform = i === 6 ? 'translate(214px,86px)' : 'translate(575px,124px)';
+    crate.classList.toggle('hide', i !== 6 && i !== 4);
+    trip.setAttribute('d', i >= 2 && i <= 5 ? `M76 160 Q ${(76 + fx) / 2} ${110 - i * 14} ${fx - 4} 150` : '');
+    trip.classList.toggle('hide', !(i >= 2 && i <= 5));
+    spill.classList.toggle('hide', i !== 7);
+    note.textContent = i === 6 ? L('HBM 往返：K 趟 → 1 趟；工作台上复用 K 次', 'HBM trips: K → 1; reused K times on the bench')
+      : i === 7 ? L('register spill → Local Memory（实际在 HBM）', 'register spill → local memory (really in HBM)') : '';
+  };
+  FA.player('#a1', { steps, render, interval: 3000 });
+}
+</script>
+</body>
+</html>

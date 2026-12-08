@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>训练可观测性 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .lamp{transition:opacity .4s}
+#a1 .tile{transition:fill .5s}
+#a1 .pipe{transition:stroke .4s,stroke-width .4s}
+#a1 .hide{opacity:0}
+</style>
+</head>
+<body data-topic="observability">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">一次大训练像一座要连续开工几周的工厂。秒表和体检（Profiler）只是抽查；真正让厂长睡得着觉的，是车间墙上的<b>监控大屏和报警灯</b>：产品合格率曲线（loss）、每小时产量（吞吐）、每台机器的负荷和温度（GPU 利用率、温度、ECC），还有一盏会响的红灯。</p>
+    <p class="zh">大屏的意义在于<b>在出事前或刚出事时就知道</b>：产量突然掉了一截，所有机器负荷一起锯齿——是原料没跟上；只有 5 号机器发烫降速，整条线都跟着慢——因为流水线要等最慢的一台；5 号机器报内存校验错误，红灯亮、值班电话响；合格率曲线突然往上一跳、返修单数量暴涨十倍——赶紧停线，回到上一个存档点，换掉坏机器、跳过那批坏料再开工。</p>
+    <p class="zh">大屏也要讲究：数据每做完一道工序就上报一次（每 step），延迟要在秒级以内；如果五分钟才刷新一次，等你看到，几百个 step 已经白跑了。</p>
+    <p class="en">A big training run is a factory that must run for weeks. The stopwatch and check-ups (profilers) are spot checks. What lets the manager sleep is the <b>wall screen and alarm lights</b>: the quality curve (loss), hourly output (throughput), each machine's load and temperature (GPU util, temperature, ECC), and a red light that rings.</p>
+    <p class="en">The point of the screen is to <b>know before, or right when, something breaks</b>. Output drops and every machine's load turns into a sawtooth: material isn't keeping up. Only machine 5 runs hot and throttles, yet the whole line slows: the line waits for its slowest machine. Machine 5 reports memory parity errors: red light, the on-call phone rings. The quality curve jumps and correction notes spike tenfold: stop the line, go back to the last save point, replace the bad machine, skip the bad batch, restart.</p>
+    <p class="en">The screen itself needs care: report after every step, with second-level latency. If it refreshes every five minutes, hundreds of steps are wasted before anyone notices.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">训练可观测性</span><span class="en">Training observability</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">合格率曲线</span><span class="en">Quality curve</span></td><td><span class="zh">Loss（实时、滑动平均、趋势），训练 vs 验证</span><span class="en">Loss (live, moving avg, trend), train vs val</span></td><td><span class="zh">明显高于滑动平均就报警</span><span class="en">Alert when far above the moving average</span></td></tr>
+      <tr><td><span class="zh">返修单数量</span><span class="en">Number of correction notes</span></td><td><span class="zh">梯度范数 grad norm</span><span class="en">Gradient norm</span></td><td><span class="zh">突增 10× 预警梯度爆炸，近 0 是梯度消失</span><span class="en">10× jump warns of explosion; near 0 means vanishing</span></td></tr>
+      <tr><td><span class="zh">油门刻度</span><span class="en">Throttle position</span></td><td><span class="zh">学习率实际值 vs 调度计划</span><span class="en">Actual LR vs schedule</span></td><td><span class="zh">warmup、衰减是否按计划</span><span class="en">Warmup and decay on plan?</span></td></tr>
+      <tr><td><span class="zh">每小时产量</span><span class="en">Hourly output</span></td><td><span class="zh">tokens/s、step time、MFU</span><span class="en">tokens/s, step time, MFU</span></td><td><span class="zh">效率问题 loss 看不出来</span><span class="en">Loss can't reveal efficiency loss</span></td></tr>
+      <tr><td><span class="zh">机器负荷、温度、内存校验</span><span class="en">Machine load, temperature, memory parity</span></td><td><span class="zh">GPU util、显存、功耗、时钟、ECC、Xid（DCGM）</span><span class="en">GPU util, memory, power, clocks, ECC, Xid (DCGM)</span></td><td><span class="zh">坏卡和降频会拖慢全局</span><span class="en">Bad or throttled GPUs slow everyone</span></td></tr>
+      <tr><td><span class="zh">物流月台计时</span><span class="en">Shipping-bay timers</span></td><td><span class="zh">集合通信带宽 / 时长（NCCL Inspector）、RDMA 网络</span><span class="en">Collective bandwidth / duration (NCCL Inspector), RDMA</span></td><td><span class="zh">区分算得慢还是网络慢</span><span class="en">Compute slow or network slow?</span></td></tr>
+      <tr><td><span class="zh">传感器 → 记录仪 → 大屏 → 报警灯</span><span class="en">Sensors → recorder → screen → alarm</span></td><td>exporter / DCGM → Prometheus → Grafana → Alertmanager</td><td><span class="zh">采集、存储、可视化、告警四件套</span><span class="en">Collect, store, visualize, alert</span></td></tr>
+      <tr><td><span class="zh">生产日志本</span><span class="en">Production logbook</span></td><td>TensorBoard / W&amp;B / MLflow</td><td><span class="zh">实验对比、协作、版本追踪</span><span class="en">Compare runs, collaborate, track versions</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：监控大屏上的一次报警</span><span class="en">Animation: one alarm on the wall screen</span></h2>
+  <p class="zh">8 卡训练任务的大屏。曲线、事件和告警阈值都是示意（例如 GPU 利用率 10 分钟平均 &lt;70%、grad norm 超过平时 10 倍），实际阈值要按自己的任务校准。</p>
+  <p class="en">The wall screen of an 8-GPU job. Curves, events and alert thresholds are illustrative (e.g. GPU util averaged over 10 min &lt;70%, grad norm 10× its usual value); calibrate real thresholds for your own job.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 450" role="img" aria-label="Training dashboard and alarm animation">
+      <g id="ob-screen"></g>
+      <g id="ob-pipe"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>可观测性</b>是让一个长时间运行的分布式训练任务“从外面就能看清里面”：用<b>指标（metrics）</b>看趋势和阈值，用<b>日志（logs）</b>看具体事件（OOM、NCCL timeout、Xid），用 <b>trace / profile</b> 看单个 step 的时间结构。可以分成两块看：<b>训练指标</b>回答“模型学得怎么样”，<b>资源监控</b>回答“硬件用得怎么样”，缺一不可。</p>
+  <p class="en"><b>Observability</b> means a long-running distributed training job can be understood from outside. <b>Metrics</b> show trends and thresholds, <b>logs</b> show concrete events (OOM, NCCL timeout, Xid), and <b>traces / profiles</b> show the time structure of a single step. It splits into two parts: <b>training metrics</b> answer “is the model learning?”, <b>resource monitoring</b> answers “is the hardware well used?”. You need both.</p>
+  <h3><span class="zh">训练指标</span><span class="en">Training metrics</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">指标</span><span class="en">Metric</span></th><th><span class="zh">看什么</span><span class="en">What to watch</span></th><th><span class="zh">异常信号</span><span class="en">Alarm signal</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">Loss 实时值</span><span class="en">Loss, live</span></td><td><span class="zh">当前 step</span><span class="en">Current step</span></td><td><span class="zh">比滑动平均高出数个标准差 → 报警</span><span class="en">Several std devs above the moving average → alert</span></td></tr>
+      <tr><td><span class="zh">Loss 滑动平均</span><span class="en">Loss, moving average</span></td><td><span class="zh">一个滑动窗口（如几百步）</span><span class="en">A sliding window (e.g. a few hundred steps)</span></td><td><span class="zh">持续上升 → 训练不稳定</span><span class="en">Keeps rising → unstable</span></td></tr>
+      <tr><td><span class="zh">Loss 趋势</span><span class="en">Loss trend</span></td><td><span class="zh">每 N 千步的下降幅度</span><span class="en">Drop per few thousand steps</span></td><td><span class="zh">放缓或停滞</span><span class="en">Slows or stalls</span></td></tr>
+      <tr><td><span class="zh">训练 vs 验证 loss</span><span class="en">Train vs val loss</span></td><td><span class="zh">二者走向</span><span class="en">Their directions</span></td><td><span class="zh">训练降、验证升 → 过拟合</span><span class="en">Train down, val up → overfitting</span></td></tr>
+      <tr><td>Grad norm</td><td><span class="zh">每步参数变化幅度</span><span class="en">Update size per step</span></td><td><span class="zh">突然暴涨（数量级跳变）/ 持续接近 0 / 与 loss 同步跳变（常指向坏数据）</span><span class="en">Sudden spike (order-of-magnitude jump) / stuck near 0 / jumps together with loss (often bad data)</span></td></tr>
+      <tr><td><span class="zh">学习率</span><span class="en">Learning rate</span></td><td><span class="zh">实际值 vs 调度器计划</span><span class="en">Actual vs scheduler plan</span></td><td><span class="zh">warmup / 衰减不符合预期</span><span class="en">Warmup / decay off plan</span></td></tr>
+    </tbody>
+  </table></div>
+  <ul class="zh">
+    <li><b>Loss 飙升时的一种排查顺序：</b>是否伴随硬件事件（ECC/Xid、某卡 NaN）→ 当前 batch 数据是否异常 → 学习率是否按计划 → 必要时从 checkpoint 重启、跳过坏 batch。</li>
+    <li><b>动态阈值：</b>grad norm 在不同阶段、不同规模下正常范围差异很大，固定阈值容易误报；可以跟踪滑动均值和标准差，用 z-score 做自适应检测（也有工作用同样思路做自适应梯度裁剪，如 ZClip）。</li>
+    <li><b>采集频率：</b>大模型训练一步常在亚秒到数秒之间，训练指标应按 step（或每 N 步）采集、秒级可见；几分钟才刷新一次的通用监控，等看到问题已经白跑了几百步。</li>
+  </ul>
+  <ul class="en">
+    <li><b>One triage order for a loss spike:</b> any hardware event (ECC/Xid, NaN on one GPU)? → is the current batch abnormal? → is the learning rate on plan? → if needed, restart from a checkpoint and skip the bad batch.</li>
+    <li><b>Dynamic thresholds:</b> the normal range of grad norm differs by phase and model size, so fixed thresholds misfire; track a moving mean and standard deviation and use a z-score instead (the same idea also drives adaptive gradient clipping, e.g. ZClip).</li>
+    <li><b>Collection rate:</b> an LLM training step takes from under a second to a few seconds, so collect training metrics per step (or every N steps) and make them visible within seconds; generic monitoring that refreshes every few minutes means hundreds of wasted steps before anyone notices.</li>
+  </ul>
+  <h3><span class="zh">资源与健康监控</span><span class="en">Resource and health monitoring</span></h3>
+  <ul class="zh">
+    <li><b>GPU 利用率：</b>长期明显偏低（比如低于 70%）要查：数据加载慢、通信等待（AllReduce）、大量小 kernel。这种浪费 loss 曲线完全看不出来。算一笔示意账：64 张 GPU 跑 7 天 = 64 × 168 ≈ 10,750 GPU·小时；若其中 30% 的时间 GPU 在空等，就是约 3,200 GPU·小时；按假设的 2 美元/GPU·小时，约 6,400 美元白花。</li>
+    <li><b>但 GPU Util ≠ MFU：</b><code>nvidia-smi</code> 的 Util 只表示采样窗口内有 kernel 在跑；它适合发现“长时间完全空闲、显存异常增长、温度降频”，不能证明效率高。效率用 tokens/s 和 MFU 衡量。</li>
+    <li><b>显存：</b>容量（占用、碎片）和带宽两个维度。利用率高而带宽打满，说明访存密集，方向是融合、FlashAttention。</li>
+    <li><b>网络：</b>集合通信带宽、时长、跨节点延迟。NCCL 提供 profiler 插件接口，NVIDIA 的 NCCL Inspector 等工具基于它做常开、低开销的统计，按 rank 记录每个集合操作的带宽与时长。</li>
+    <li><b>GPU 健康（DCGM）：</b>温度、功耗、SM 时钟（降频）、ECC 错误、Xid 事件、NVLink 错误。一张卡降频或出错会让所有 rank 在 collective 上等它。注意 DCGM 的 profiling 计数器会与 Nsight 争用硬件计数器。</li>
+  </ul>
+  <ul class="en">
+    <li><b>GPU utilization:</b> long stretches clearly low (say below 70%) need a look: slow data loading, communication waits (AllReduce), many tiny kernels. The loss curve shows none of this waste. An illustrative bill: 64 GPUs for 7 days = 64 × 168 ≈ 10,750 GPU-hours; if the GPUs sit waiting 30% of the time, that is about 3,200 GPU-hours, or roughly $6,400 at an assumed $2 per GPU-hour.</li>
+    <li><b>But GPU util ≠ MFU:</b> <code>nvidia-smi</code> util only says some kernel ran during the sample window. It's good for spotting long idle periods, memory growth and thermal throttling, not for proving efficiency. Measure efficiency with tokens/s and MFU.</li>
+    <li><b>Memory:</b> capacity (usage, fragmentation) and bandwidth. High util with saturated bandwidth means memory-bound work; fix with fusion, FlashAttention.</li>
+    <li><b>Network:</b> collective bandwidth, duration, cross-node latency. NCCL exposes a profiler-plugin interface; tools such as NVIDIA's NCCL Inspector build on it for always-on, low-overhead statistics, recording per-rank bandwidth and duration of each collective.</li>
+    <li><b>GPU health (DCGM):</b> temperature, power, SM clocks (throttling), ECC errors, Xid events, NVLink errors. One throttled or faulty GPU makes every rank wait at the collective. Note that DCGM profiling counters compete with Nsight for hardware counters.</li>
+  </ul>
+  <h3><span class="zh">技术栈与工具选型</span><span class="en">Stack and tool choice</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">组件</span><span class="en">Component</span></th><th><span class="zh">作用</span><span class="en">Role</span></th><th><span class="zh">常用方案</span><span class="en">Typical choice</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">采集</span><span class="en">Collect</span></td><td><span class="zh">从硬件和软件栈取指标</span><span class="en">Pull metrics from hardware and software</span></td><td>DCGM exporter, nvidia_gpu_exporter, NCCL Inspector</td></tr>
+      <tr><td><span class="zh">时序存储</span><span class="en">Store</span></td><td><span class="zh">保存历史</span><span class="en">Keep history</span></td><td>Prometheus</td></tr>
+      <tr><td><span class="zh">可视化</span><span class="en">Visualize</span></td><td><span class="zh">仪表盘</span><span class="en">Dashboards</span></td><td>Grafana</td></tr>
+      <tr><td><span class="zh">告警</span><span class="en">Alert</span></td><td><span class="zh">异常通知</span><span class="en">Notify on anomalies</span></td><td><span class="zh">Alertmanager + Slack / 钉钉</span><span class="en">Alertmanager + Slack / DingTalk</span></td></tr>
+      <tr><td><span class="zh">实验跟踪</span><span class="en">Experiment tracking</span></td><td><span class="zh">个人快速看 / 团队协作 / 全生命周期</span><span class="en">Quick local / team collaboration / full lifecycle</span></td><td><span class="zh">TensorBoard（开源轻量）/ W&amp;B（协作强、商业）/ MLflow（开源、Model Registry）</span><span class="en">TensorBoard (open, light) / W&amp;B (strong collaboration, commercial) / MLflow (open, Model Registry)</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：每步上报 + 一条告警规则</span><span class="en">Example: per-step reporting + one alert rule</span></h2>
+  <pre><code>import time, torch, wandb
+wandb.init(project="llm-training", config={"lr": 1e-4, "batch_size": 32})
+N_PARAMS, PEAK = 7e9, 312e12     # 7B model; A100 BF16 dense peak per GPU (FLOP/s)
+LOG_EVERY = 10                   # .item() / synchronize cost a sync: not every step
+
+torch.cuda.synchronize(); t_last, tokens = time.perf_counter(), 0
+for step, batch in enumerate(loader):
+    loss = model(**batch).loss
+    loss.backward()
+    gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)  # before step()
+    opt.step(); opt.zero_grad(set_to_none=True)
+    tokens += batch["input_ids"].numel()          # tokens processed by this GPU
+    if step % LOG_EVERY == 0:
+        torch.cuda.synchronize()
+        now = time.perf_counter()
+        tok_s = tokens / (now - t_last)
+        t_last, tokens = now, 0
+        wandb.log({"loss": loss.item(), "grad_norm": gnorm.item(),
+                   "lr": opt.param_groups[0]["lr"], "tokens_per_s_gpu": tok_s,
+                   "mfu": 6 * N_PARAMS * tok_s / PEAK},   # 6N ignores attention FLOPs
+                  step=step)</code></pre>
+  <pre><code># Prometheus rule on DCGM exporter metrics (standard DCGM field names)
+- alert: GpuDoubleBitEcc
+  expr: increase(DCGM_FI_DEV_ECC_DBE_VOL_TOTAL[5m]) &gt; 0
+  labels: {severity: critical}
+- alert: GpuLowUtil
+  expr: avg_over_time(DCGM_FI_DEV_GPU_UTIL[10m]) &lt; 70
+  labels: {severity: warning}</code></pre>
+  <p class="zh"><b>算 MFU：</b>7B 模型，假设每张 A100 跑到 2,600 tokens/s。每 token 训练约 6N FLOPs（前向 2 + 反向 4）：6 × 7×10⁹ × 2,600 ≈ 1.09×10¹⁴ FLOP/s，除以 BF16 峰值 312×10¹² ≈ <b>35%</b>，作为参照，PaLM 论文报告 540B 模型训练的 MFU 为 46.2%。如果此时 GPU Util 显示 95%，说明“忙”不等于“有效”。</p>
+  <p class="en"><b>Compute MFU:</b> 7B model, assume 2,600 tokens/s per A100. Training costs about 6N FLOPs per token (forward 2 + backward 4): 6 × 7×10⁹ × 2,600 ≈ 1.09×10¹⁴ FLOP/s; divided by the BF16 peak of 312×10¹² that is ≈ <b>35%</b>, for reference, the PaLM paper reports 46.2% MFU for training its 540B model. If GPU util shows 95% at the same time, “busy” clearly isn't “useful”.</p>
+  <p class="zh"><b>动态阈值：</b>过去 1000 步 grad norm 均值 μ = 1.2、标准差 σ = 0.15。某步 grad norm = 12：z = (12 − 1.2) / 0.15 = 72，远超比如 z &gt; 6 的阈值，且是均值的 10 倍 → 报警。固定阈值“&gt;5”在训练早期（正常就可能到 5）会误报。</p>
+  <p class="en"><b>Dynamic threshold:</b> over the last 1000 steps grad norm has mean μ = 1.2 and std σ = 0.15. A step shows 12: z = (12 − 1.2) / 0.15 = 72, far above a threshold like z &gt; 6, and 10× the mean → alert. A fixed “&gt; 5” threshold would misfire early in training, when 5 can be normal.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>只盯 loss。</b>loss 正常下降时，GPU 利用率 50% 的浪费完全看不见。</li>
+    <li><b>把 GPU Util 当效率指标。</b>100% 也可能在等内存或做无用功；看 tokens/s 和 MFU。</li>
+    <li><b>监控 5 分钟采一次。</b>出问题时已经跑了几百步；训练指标要按 step 采集。</li>
+    <li><b>只看 rank 0 或全体平均。</b>一张降频的卡被平均掉，却拖慢了整个 collective；要看每卡和最慢 rank。</li>
+    <li><b>在训练热路径每步 <code>.item()</code> 上报。</b>监控本身制造同步，把吞吐拖下来；隔 N 步或异步汇总。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Watching only loss.</b> When loss falls normally, 50% GPU-util waste is invisible.</li>
+    <li><b>Treating GPU util as efficiency.</b> 100% can still mean waiting on memory or useless work; watch tokens/s and MFU.</li>
+    <li><b>Sampling every 5 minutes.</b> Hundreds of steps pass before anyone sees a problem; collect training metrics per step.</li>
+    <li><b>Looking only at rank 0 or the fleet average.</b> One throttled GPU disappears in the average yet slows every collective; watch per-GPU values and the slowest rank.</li>
+    <li><b>Calling <code>.item()</code> every step to report.</b> Monitoring itself adds syncs and lowers throughput; report every N steps or aggregate asynchronously.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：训练中 loss 突然飙升，你怎么处理？</span><span class="en">Interview: the loss suddenly spikes. What do you do?</span></summary><div>
+    <p class="zh">先看是否伴随 grad norm 暴涨（梯度爆炸）或硬件事件（ECC/Xid、某卡 NaN）。再依次排查：当前 batch 数据质量 → 学习率是否按计划 → 必要时从最近 checkpoint 重启，跳过坏 batch、调低学习率或加强梯度裁剪；硬件问题则隔离坏卡后恢复。事后加动态阈值告警，缩短发现时间。</p>
+    <p class="en">First check whether grad norm spiked too (explosion) or a hardware event occurred (ECC/Xid, NaN on one GPU). Then check in turn: data quality of the current batch → learning rate on plan → if needed restart from the latest checkpoint, skip the bad batch, lower LR or tighten gradient clipping; for hardware faults, isolate the bad GPU and resume. Afterwards add dynamic-threshold alerts to detect faster.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：GPU 利用率长期低于 70%，可能是什么原因？</span><span class="en">Interview: GPU util stays below 70%. Possible causes?</span></summary><div>
+    <p class="zh">数据加载慢（GPU 等数据）、通信开销大（等 AllReduce）、大量小 kernel（launch-bound）、频繁 CPU↔GPU 同步、日志/指标计算过于频繁、周期性 checkpoint、某个慢 rank。利用率只是症状，用 PyTorch Profiler / Nsight Systems 看时间线定位。</p>
+    <p class="en">Slow data loading (GPU waits for data), heavy communication (waiting on AllReduce), many tiny kernels (launch-bound), frequent CPU↔GPU syncs, too much logging/metric work, periodic checkpoints, a slow rank. Utilization is only a symptom; locate it on a timeline with PyTorch Profiler / Nsight Systems.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">训练可观测性是车间墙上的大屏和报警灯：合格率、产量、每台机器的体温每道工序都上报，红灯一亮就能回到存档点换机器再开工。</p>
+  <p class="en">Training observability is the shop-floor wall screen and alarm lights: quality, output and every machine's temperature reported each step, so when the red light rings you can go back to the save point, swap the machine and restart.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="metrics,mfu,training-stability,high-availability,checkpoint,pytorch-profiler"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://docs.nvidia.com/datacenter/dcgm/latest/">NVIDIA DCGM documentation</a> — NVIDIA</li><li><a href="https://github.com/NVIDIA/dcgm-exporter">dcgm-exporter (Prometheus exporter for DCGM)</a> — NVIDIA</li><li><a href="https://docs.nvidia.com/deploy/xid-errors/index.html">Xid Errors</a> — NVIDIA</li><li><a href="https://prometheus.io/docs/">Prometheus documentation</a> — Prometheus Authors</li><li><a href="https://arxiv.org/abs/2204.02311">PaLM: Scaling Language Modeling with Pathways (MFU definition)</a> — Chowdhery et al., 2022</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const scr = document.getElementById('ob-screen'), pipe = document.getElementById('ob-pipe');
+  const BG = '#16212c', PANEL = '#203040', INK = '#e8edf2', MUTE = '#8fa0b2';
+  const RED = '#d93a1f', YEL = '#ffc400', GRN = '#22c55e', BLUE = '#4f8ff7', DEPT = '#c2410c';
+  S('rect', { x: 8, y: 6, width: 884, height: 334, rx: 12, fill: BG }, scr);
+  // ---------- deterministic data, t = 0..100 ----------
+  const N = 100;
+  const gap = t => t > 80 && t < 87;            // job restarting
+  const loss = t => 2.0 + 1.6 * Math.exp(-t / 25) + 0.03 * Math.sin(t * 1.7) + (t >= 77 && t <= 80 ? 0.9 * Math.exp(-(t - 77) / 3) : 0);
+  const thr = t => { let v = 100 + 2 * Math.sin(t * 1.3); if (t >= 28 && t <= 42) v = 62 + 12 * ((t % 3) / 2); if (t >= 50 && t <= 80) v = 88 + 1.5 * Math.sin(t); return v; };
+  const gn = t => 1.2 + 0.12 * Math.sin(t * 2.1) + (t >= 77 && t <= 79 ? 10.8 - (t - 77) * 3 : 0);
+  // chart helper
+  const chart = (x, y, w, h, title, ymin, ymax, color, unit) => {
+    S('rect', { x, y, width: w, height: h, rx: 8, fill: PANEL }, scr);
+    S('text', { x: x + 10, y: y + 18, 'font-size': 12.5, 'font-weight': 700, fill: INK, text: title }, scr);
+    const val = S('text', { x: x + w - 10, y: y + 18, 'text-anchor': 'end', 'font-size': 12.5, 'font-weight': 700, fill: color }, scr);
+    const px = t => x + 12 + (w - 24) * t / N, py = v => y + h - 10 - (h - 36) * (v - ymin) / (ymax - ymin);
+    S('line', { x1: x + 12, x2: x + w - 12, y1: y + h - 10, y2: y + h - 10, stroke: MUTE, 'stroke-width': .8 }, scr);
+    const th = S('line', { class: 'hide', x1: x + 12, x2: x + w - 12, y1: 0, y2: 0, stroke: RED, 'stroke-dasharray': '4 3' }, scr);
+    const path = S('path', { d: '', stroke: color, 'stroke-width': 2, fill: 'none' }, scr);
+    return { px, py, path, val, th, unit };
+  };
+  const C1 = chart(20, 16, 280, 150, 'loss', 1.8, 4.0, BLUE);
+  const C2 = chart(310, 16, 280, 150, 'tokens/s (%)', 40, 110, GRN);
+  const C3 = chart(600, 16, 280, 150, 'grad norm', 0, 13, '#c084fc');
+  C3.th.setAttribute('y1', C3.py(12)); C3.th.setAttribute('y2', C3.py(12));
+  const draw = (C, f, T, fmt) => {
+    let d = '', pen = false;
+    for (let t = 0; t <= T; t++) { if (gap(t)) { pen = false; continue; } d += (pen ? 'L' : 'M') + C.px(t).toFixed(1) + ' ' + C.py(f(t)).toFixed(1) + ' '; pen = true; }
+    C.path.setAttribute('d', d);
+    C.val.textContent = T > 0 && !gap(T) ? fmt(f(T)) : (gap(T) ? 'restart' : '');
+  };
+  // ---------- GPU tiles ----------
+  S('rect', { x: 20, y: 176, width: 470, height: 154, rx: 8, fill: PANEL }, scr);
+  S('text', { x: 30, y: 194, 'font-size': 12.5, 'font-weight': 700, fill: INK, text: 'DCGM · per-GPU util / temp' }, scr);
+  const tiles = [];
+  for (let k = 0; k < 8; k++) {
+    const x = 30 + (k % 4) * 114, y = 204 + Math.floor(k / 4) * 62;
+    const r = S('rect', { class: 'tile', x, y, width: 106, height: 54, rx: 6, fill: '#15803d' }, scr);
+    S('text', { x: x + 8, y: y + 17, 'font-size': 12, 'font-weight': 700, fill: '#ffffff', text: 'GPU ' + k }, scr);
+    const u = S('text', { x: x + 8, y: y + 36, 'font-size': 12, fill: '#ffffff' }, scr);
+    const tp = S('text', { x: x + 8, y: y + 50, 'font-size': 11.5, fill: '#ffffff' }, scr);
+    tiles.push({ r, u, tp });
+  }
+  // ---------- alarm panel ----------
+  S('rect', { x: 500, y: 176, width: 380, height: 154, rx: 8, fill: PANEL }, scr);
+  S('text', { x: 510, y: 194, 'font-size': 12.5, 'font-weight': 700, fill: INK, text: 'Alertmanager' }, scr);
+  const lamps = [GRN, YEL, RED].map((c, k) => {
+    S('circle', { cx: 530 + k * 40, cy: 224, r: 14, fill: '#0e151c', stroke: '#3a4a5a' }, scr);
+    const glow = S('circle', { class: 'lamp', cx: 530 + k * 40, cy: 224, r: 18, fill: c, opacity: .25 }, scr);
+    const l = S('circle', { class: 'lamp', cx: 530 + k * 40, cy: 224, r: 12, fill: c }, scr);
+    return [l, glow];
+  });
+  const status = S('text', { x: 660, y: 229, 'font-size': 13, 'font-weight': 700, fill: INK }, scr);
+  const logs = [0, 1, 2, 3].map(k => S('text', { x: 510, y: 262 + k * 19, 'font-size': 11.5, fill: INK, style: 'font-family:ui-monospace,Menlo,monospace;white-space:pre' }, scr));
+  // ---------- pipeline ----------
+  const PB = [['DCGM / exporters', 'logger (per step)'], ['Prometheus'], ['Grafana'], ['Alertmanager'], ['on-call']];
+  const pipeBoxes = PB.map((n, k) => {
+    const x = 14 + k * 178, w = 150;
+    const r = S('rect', { class: 'pipe', x, y: 362, width: w, height: 56, rx: 8, fill: 'none', stroke: '#9aa6b2', 'stroke-width': 1.5 }, pipe);
+    n.forEach((s, j) => S('text', { x: x + w / 2, y: 385 + j * 18 + (n.length === 1 ? 8 : 0), 'text-anchor': 'middle', 'font-size': 12.5, 'font-weight': j ? 400 : 700, fill: 'currentColor', text: s }, pipe));
+    if (k < 4) S('path', { d: `M${x + w + 4} 390 h20 m-6 -5 l6 5 l-6 5`, stroke: 'currentColor', 'stroke-width': 1.6, fill: 'none' }, pipe);
+    return r;
+  });
+  const pipeNote = S('text', { x: 450, y: 440, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor' }, pipe);
+  // ---------- states ----------
+  const TT = [0, 28, 42, 62, 68, 79, 100];
+  const LOG = {
+    zh: ['t=35  WARN  GPU util 10 min 均值 < 70% → 查输入', 't=58  WARN  GPU5 88°C 降频, 慢 rank', 't=66  CRIT  GPU5 ECC DBE / Xid 48 → 呼叫值班', 't=78  CRIT  loss +35%, grad norm 10× → 停止'],
+    en: ['t=35  WARN  GPU util 10-min avg < 70% → check input', 't=58  WARN  GPU5 88°C throttling, slow rank', 't=66  CRIT  GPU5 ECC DBE / Xid 48 → page on-call', 't=78  CRIT  loss +35%, grad norm 10× → stop']
+  };
+  const nLog = [0, 0, 1, 2, 3, 4, 4];
+  const lampOf = [-1, 0, 1, 1, 2, 2, 0];
+  const STAT = [{ zh: '待接入', en: 'not wired yet' }, { zh: '一切正常', en: 'all normal' }, { zh: '警告：吞吐下降', en: 'warning: throughput dip' }, { zh: '警告：慢 rank', en: 'warning: slow rank' }, { zh: '严重：硬件错误', en: 'critical: hardware error' }, { zh: '严重：loss 尖峰', en: 'critical: loss spike' }, { zh: '已恢复', en: 'recovered' }];
+  const PN = [{ zh: '先把管道接通：采集 → 存储 → 大屏 → 告警 → 值班', en: 'Wire it first: collect → store → screen → alert → on-call' }, { zh: '训练指标每 step 上报，秒级可见', en: 'Training metrics every step, visible within seconds' }, { zh: '规则：avg GPU util 10 min < 70%', en: 'Rule: avg GPU util over 10 min < 70%' }, { zh: '逐卡看温度与时钟，不要只看平均', en: 'Look per GPU at temp and clocks, not just the average' }, { zh: 'Alertmanager 按 severity 路由到 Slack / 钉钉 / 电话', en: 'Alertmanager routes by severity to Slack / DingTalk / phone' }, { zh: '训练指标告警同样走这条管道', en: 'Training-metric alerts use the same pipe' }, { zh: '恢复后保留事件时间线，复盘并调整阈值', en: 'Keep the incident timeline; review and tune thresholds' }];
+  const pipeHL = [[0, 1, 2, 3, 4], [0, 1, 2], [0, 1, 2, 3], [0, 1, 2, 3], [3, 4], [3, 4], [0, 1, 2]];
+  const steps = [
+    { zh: '大屏上墙之前先接管道：DCGM / exporter 和训练日志采集 → Prometheus 存储 → Grafana 显示 → Alertmanager 报警 → 值班的人。', en: 'Before the screen goes up, wire the pipe: DCGM / exporters and the training logger → Prometheus → Grafana → Alertmanager → the on-call person.' },
+    { zh: '正常生产：loss 平稳下降，吞吐稳定，8 张卡利用率 95% 左右，绿灯。', en: 'Normal production: loss falls smoothly, throughput is steady, all 8 GPUs near 95% util. Green light.' },
+    { zh: '原料没跟上：吞吐掉到六成多，所有卡利用率一起锯齿——是数据管线问题，不是某张卡。黄灯。', en: 'Material can’t keep up: throughput drops to the 60s and every GPU’s util turns into a sawtooth. A data-pipeline issue, not one GPU. Yellow light.' },
+    { zh: '只有 GPU 5 发烫到 88°C 并降频，其他卡也被拖到 88% 吞吐——集合通信要等最慢的 rank。黄灯。', en: 'Only GPU 5 heats to 88°C and throttles, yet the whole job drops to 88% throughput: collectives wait for the slowest rank. Yellow light.' },
+    { zh: 'GPU 5 报 ECC 双比特错误 / Xid：红灯亮，Alertmanager 呼叫值班。', en: 'GPU 5 reports a double-bit ECC error / Xid: red light, Alertmanager pages the on-call engineer.' },
+    { zh: 'loss 突然比滑动平均高 35%，grad norm 冲到平时的 10 倍：越过阈值，红灯，停止训练。', en: 'Loss jumps 35% above its moving average and grad norm hits 10× normal: thresholds crossed, red light, stop training.' },
+    { zh: '处置：隔离 GPU 5 所在节点、从最近 checkpoint 恢复并跳过坏 batch。曲线回到正轨，绿灯。', en: 'Response: cordon GPU 5’s node, resume from the latest checkpoint, skip the bad batch. Curves back on track; green light.' }
+  ];
+  const render = i => {
+    const L = FA.lang(), T = TT[i];
+    draw(C1, loss, T, v => v.toFixed(2));
+    draw(C2, thr, T, v => Math.round(v) + '%');
+    draw(C3, gn, T, v => v.toFixed(1));
+    C3.th.classList.toggle('hide', i < 5);
+    tiles.forEach((tl, k) => {
+      let u = 95 - (k % 3), tp = 66 + (k % 4), c = '#15803d';
+      if (i === 0) { u = '—'; tp = '—'; c = '#3a4a5a'; }
+      if (i === 2) { u = 48 + (k * 7) % 20; c = '#a16207'; }
+      if (i === 3 || i === 4 || i === 5) { u = k === 5 ? 99 : 86 - (k % 3); if (k === 5) { tp = 88; c = '#a16207'; } }
+      if ((i === 4 || i === 5) && k === 5) c = RED;
+      if (i === 6 && k === 5) { c = '#3a4a5a'; u = '—'; tp = '—'; }
+      tl.r.setAttribute('fill', c);
+      tl.u.textContent = i === 6 && k === 5 ? (L === 'zh' ? '已隔离' : 'cordoned') : 'util ' + u + (u === '—' ? '' : '%');
+      tl.tp.textContent = i === 6 && k === 5 ? (L === 'zh' ? '换新节点' : 'replaced') : (i >= 4 && i <= 5 && k === 5 ? 'ECC DBE · Xid 48' : 'temp ' + tp + (tp === '—' ? '' : '°C'));
+    });
+    lamps.forEach(([l, g], k) => { const on = k === lampOf[i]; l.setAttribute('opacity', on ? 1 : .18); g.setAttribute('opacity', on ? .35 : 0); });
+    status.textContent = STAT[i][L];
+    status.setAttribute('fill', [MUTE, GRN, YEL, YEL, RED, RED, GRN][i]);
+    logs.forEach((t, k) => { t.textContent = k < nLog[i] ? LOG[L][k] : ''; t.setAttribute('fill', LOG.en[k] && LOG.en[k].includes('CRIT') ? '#ff8a75' : '#ffd866'); });
+    pipeBoxes.forEach((r, k) => { const on = pipeHL[i].includes(k); r.setAttribute('stroke', on ? DEPT : '#9aa6b2'); r.setAttribute('stroke-width', on ? 3 : 1.5); });
+    pipeNote.textContent = PN[i][L];
+  };
+  FA.player('#a1', { steps, render, interval: 3400 });
+}
+</script>
+</body>
+</html>

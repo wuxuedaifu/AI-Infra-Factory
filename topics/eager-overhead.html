@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PyTorch 执行模型与调度开销 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .bar{transition:opacity .35s}
+#a1 .slip{transform-origin:0 0;transition:transform 2.2s cubic-bezier(.4,.1,.2,1)}
+#a1 .desk{transition:fill .4s,stroke .4s}
+#a1 .hide{opacity:0}
+</style>
+</head>
+<body data-topic="eager-overhead">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">工长（Python 主线程）手里有一份工艺：先切、再乘 2、再过 tanh、再加……一共 12 道小工序。按 eager 规矩，他<b>每道工序都要单独写一张工单</b>：先在办公室查清这道工序归谁管（Dispatcher），找出对应的标准作业（ATen 算子），再到发单窗口盖章投递（CUDA Runtime / Driver launch）。写一张单大约要 5～10 微秒。</p>
+    <p class="zh">问题来了：如果每道工序只是给一小筐零件抹点油，车间 <b>3 微秒就干完</b>了。工人干完就站着等下一张单——工厂再快也没用，<b>瓶颈在写单的工长</b>。这就是 <b>CPU launch-bound</b>。反过来，如果每道工序是给一大卡车零件加工（大 batch、大矩阵），车间一干就是几十微秒，工长早把后面的单塞满了窗口，车间从不停工。</p>
+    <p class="zh">更糟的是工长中途打电话问“刚才那筐合格了吗？”（<code>.item()</code>、打印 CUDA 张量）：他必须<b>停笔等车间把前面的活全部干完</b>，回答完再继续写单，车间这时又空了一段。解决办法有三类：少写单（融合、<code>torch.compile</code>）、一张单干大活（batching）、把整套单录下来一键重放（CUDA Graph）。</p>
+    <p class="en">The foreman (the Python main thread) has a recipe of 12 tiny steps: slice, multiply by 2, tanh, add, and so on. Under eager rules he <b>writes a separate work order for every step</b>: the office looks up who handles it (the Dispatcher), finds the standard job (an ATen operator), then the order is stamped and dropped at the order window (CUDA runtime / driver launch). Each order takes roughly 5–10 µs to write.</p>
+    <p class="en">Here is the catch: if a step only oils a small basket of parts, the workshop is <b>done in 3 µs</b>. Then the workers stand around waiting for the next order. A faster factory doesn't help; <b>the bottleneck is the foreman's pen</b>. That is being <b>CPU launch-bound</b>. If instead each step processes a truckload (big batch, big matrices), the workshop is busy for tens of microseconds per order, the foreman fills the window far ahead, and the shop never stops.</p>
+    <p class="en">Worse, if the foreman phones mid-way to ask “did that basket pass?” (<code>.item()</code>, printing a CUDA tensor), he must <b>stop writing until the shop has finished everything before it</b>, and the shop goes idle again while he resumes. There are three cures: write fewer orders (fusion, <code>torch.compile</code>), make each order bigger (batching), or record the whole routine and replay it with one button (CUDA Graphs).</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>PyTorch / CUDA</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">工长按工艺逐步下单</span><span class="en">Foreman ordering step by step</span></td><td>Eager mode, Python thread</td><td><span class="zh">灵活好调试，但每个算子都走一遍全流程</span><span class="en">Flexible and debuggable, but every op pays the full trip</span></td></tr>
+      <tr><td><span class="zh">办公室查归属</span><span class="en">Office looks up who handles it</span></td><td>Dispatcher (dtype / device / autograd keys)</td><td><span class="zh">每次调用都有固定 CPU 成本</span><span class="en">Fixed CPU cost on every call</span></td></tr>
+      <tr><td><span class="zh">标准作业</span><span class="en">Standard job</span></td><td>ATen operator</td><td><span class="zh">Profiler 里看到的 <code>aten::add</code> 等</span><span class="en">What the profiler shows as <code>aten::add</code> etc.</span></td></tr>
+      <tr><td><span class="zh">发单窗口投递</span><span class="en">Dropping the order at the window</span></td><td>Kernel launch (CUDA Runtime / Driver)</td><td><span class="zh">对 CPU 异步，但不免费</span><span class="en">Async for the CPU, but not free</span></td></tr>
+      <tr><td><span class="zh">窗口里排队的工单</span><span class="en">Orders queued at the window</span></td><td>CUDA stream queue</td><td><span class="zh">排得越满，GPU 越不会空等</span><span class="en">The fuller it is, the less the GPU waits</span></td></tr>
+      <tr><td><span class="zh">工人干完站着等</span><span class="en">Workers idle between orders</span></td><td>GPU bubble / launch gap</td><td><span class="zh">时间线上“短 kernel + 空洞”</span><span class="en">“Short kernel + gap” on the timeline</span></td></tr>
+      <tr><td><span class="zh">工长打电话问结果</span><span class="en">Foreman phoning for a result</span></td><td><code>.item()</code>, <code>print(cuda_tensor)</code>, <code>.cpu()</code>, <code>synchronize()</code></td><td><span class="zh">隐式同步，切断 CPU/GPU 流水</span><span class="en">Implicit sync that breaks the CPU/GPU pipeline</span></td></tr>
+      <tr><td><span class="zh">点单次数</span><span class="en">Number of orders</span></td><td>Profiler “Count”</td><td><span class="zh">单次 5 µs × 1 万次 = 50 ms</span><span class="en">5 µs × 10,000 calls = 50 ms</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：写单的工长 vs 干活的车间</span><span class="en">Animation: the foreman's pen vs the workshop</span></h2>
+  <p class="zh">上面是一张工单要穿过的办公室；下面是 CPU 和 GPU 两条时间线（0～100 µs）。数字是示意量级，不是某块卡的实测。</p>
+  <p class="en">Top: the offices every order passes through. Bottom: CPU and GPU timelines (0–100 µs). The numbers are illustrative orders of magnitude, not measurements of one specific GPU.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 430" role="img" aria-label="CPU launch vs GPU timeline animation">
+      <g id="chain"></g>
+      <g class="slip" id="slip"><rect x="0" y="0" width="34" height="22" rx="3" fill="#ffc400" stroke="#1b2026"/><text x="17" y="15" text-anchor="middle" font-size="11" fill="#1b2026">op</text></g>
+      <text id="title" x="450" y="112" text-anchor="middle" font-size="15" font-weight="700" fill="currentColor"></text>
+      <g id="lanes"></g>
+      <g id="bars"></g>
+      <g id="info"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh">PyTorch 默认是 <b>eager 模式</b>：Python 每执行一行张量运算，就立刻把它变成一个或几个 GPU kernel 提交出去。一行 <code>y = model(x)</code> 大致穿过：Python → Module / Autograd → Dispatcher → ATen 算子 → 后端库或生成的 kernel → CUDA Runtime launch → GPU Stream → 硬件。kernel 提交对 CPU 是<b>异步</b>的：CPU 投递完立刻返回，GPU 稍后执行。</p>
+  <p class="en">PyTorch runs in <b>eager mode</b> by default: each tensor line in Python is turned into one or more GPU kernels and submitted right away. One <code>y = model(x)</code> roughly crosses Python → Module / Autograd → Dispatcher → ATen operator → backend library or generated kernel → CUDA runtime launch → GPU stream → hardware. Submission is <b>asynchronous</b> for the CPU: it drops the work and returns, and the GPU runs it later.</p>
+  <h3><span class="zh">两条时间线的模型</span><span class="en">A two-timeline model</span></h3>
+  <div class="formula">T_host = T_python + T_framework + Σ T_launch,i + T_sync</div>
+  <div class="formula">T_gpu = Σ T_kernel,i + T_memory + T_dependency</div>
+  <div class="formula">T_step ≈ max(T_host_submit, T_gpu) + T_unhidden_sync</div>
+  <p class="zh">当 <b>T_host_submit &gt; T_gpu</b> 时，GPU 要等 CPU，系统就是 launch-bound。这时把 kernel 写得再快也没用，因为 GPU 本来就在空等。</p>
+  <p class="en">When <b>T_host_submit &gt; T_gpu</b>, the GPU waits for the CPU: the system is launch-bound. Making kernels faster won't help, because the GPU is already idle.</p>
+  <h3><span class="zh">怎么认出它：三种常见性能形态</span><span class="en">How to recognise it: three common patterns</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">形态</span><span class="en">Pattern</span></th><th><span class="zh">时间线现象</span><span class="en">What the timeline shows</span></th><th><span class="zh">候选手段</span><span class="en">Candidate fixes</span></th></tr></thead>
+    <tbody>
+      <tr><td>CPU launch-bound</td><td><span class="zh">大量短 kernel，中间有空洞；CPU 线程一直忙在 Python/Dispatcher；GPU 利用率锯齿</span><span class="en">Many short kernels with gaps; the CPU thread is always busy in Python/Dispatcher; GPU utilisation is saw-toothed</span></td><td><span class="zh">向量化、融合、<code>torch.compile</code>、CUDA Graph、减少 Python 控制流</span><span class="en">Vectorise, fuse, <code>torch.compile</code>, CUDA Graphs, less Python control flow</span></td></tr>
+      <tr><td><span class="zh">隐式同步</span><span class="en">Implicit sync</span></td><td><span class="zh">CUDA Runtime 线程出现同步调用，CPU 等 GPU，流水被切断</span><span class="en">Sync calls on the runtime thread; the CPU waits for the GPU; the pipeline breaks</span></td><td><span class="zh">热路径去掉 <code>.item()</code>、打印、转 NumPy</span><span class="en">Remove <code>.item()</code>, prints and NumPy conversions from the hot path</span></td></tr>
+      <tr><td><span class="zh">算子碎片化</span><span class="en">Operator fragmentation</span></td><td><span class="zh">大量 <code>aten::add/mul/copy_</code>，单个很快，Count 极高</span><span class="en">Lots of <code>aten::add/mul/copy_</code>; each is fast, the Count is huge</span></td><td><span class="zh">融合、in-place（先确认 Autograd 正确）、编译器捕获</span><span class="en">Fusion, in-place (check autograd first), compiler capture</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">关键事实</span><span class="en">Key facts</span></h3>
+  <ul class="zh">
+    <li><b>CPU 时间 ≠ GPU 时间。</b>CPU 可能只花几十微秒提交一个运行几毫秒的 kernel。不在边界同步就用 <code>time.perf_counter()</code> 计时，量到的主要是“下单时间”。</li>
+    <li><b>Count 是重要信号。</b>单次 5 µs、每 step 调用 1 万次就是 50 ms。高 Count 往往意味着 Python 循环没向量化、pointwise 没融合、输入被切成小块，或 <code>.item()</code>、日志太频繁。</li>
+    <li><b>Self vs Total：</b>找叶子热点看 Self CPU / Self Device，理解模块整体成本看 Total。Profiler 表的列不能直接相加得到 step 时间。</li>
+    <li><b>小 batch、深而窄的网络、LLM decode</b> 最容易 launch-bound：每步几十到几百个短 kernel。</li>
+    <li><b>先用 Amdahl 定律算上限：</b>Speedup = 1 / ((1−p) + p/s)。launch 开销只占 10% 时，就算消灭它，整体也最多快约 1.11 倍。</li>
+  </ul>
+  <ul class="en">
+    <li><b>CPU time ≠ GPU time.</b> The CPU may spend tens of microseconds submitting a kernel that runs for milliseconds. Timing with <code>time.perf_counter()</code> without a sync at the boundaries mostly measures “placing the order”.</li>
+    <li><b>Count is a strong signal.</b> 5 µs per call × 10,000 calls per step = 50 ms. A high Count usually means an unvectorised Python loop, unfused pointwise ops, input split into small chunks, or frequent <code>.item()</code> and logging.</li>
+    <li><b>Self vs Total:</b> use Self CPU / Self Device to find leaf hotspots, Total to understand a whole module. Profiler columns cannot simply be added up to get the step time.</li>
+    <li><b>Small batches, deep narrow nets and LLM decode</b> are the classic launch-bound cases: tens to hundreds of short kernels per step.</li>
+    <li><b>Bound the win with Amdahl first:</b> Speedup = 1 / ((1−p) + p/s). If launch overhead is 10% of the step, removing it entirely gives at most about 1.11×.</li>
+  </ul>
+  <h3><span class="zh">修复顺序（低风险 → 高约束）</span><span class="en">Fix order (low risk → more constraints)</span></h3>
+  <ol class="zh"><li>删除不必要的同步和 Python 标量往返；</li><li><code>inference_mode</code>、批处理、预分配；</li><li>算子融合，减少 launch 数和中间显存流量；</li><li>异步 H2D、Pinned Memory、多 Stream 重叠；</li><li><code>torch.compile</code> 自动捕获与融合；</li><li>稳定热路径用 CUDA Graph；</li><li>必要时 persistent kernel 或自定义 Runtime。</li></ol>
+  <ol class="en"><li>Remove needless syncs and Python scalar round trips;</li><li><code>inference_mode</code>, batching, pre-allocation;</li><li>Kernel fusion to cut launches and intermediate memory traffic;</li><li>Async H2D, pinned memory, overlapping streams;</li><li><code>torch.compile</code> for automatic capture and fusion;</li><li>CUDA Graphs for stable hot paths;</li><li>Persistent kernels or a custom runtime if really needed.</li></ol>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：同一串 pointwise，小 batch 和大 batch</span><span class="en">Example: the same pointwise chain at small and large batch</span></h2>
+  <p class="zh">示意：一个 12 个 pointwise 算子的链（乘、加、clamp、激活之类），输入 fp32、宽 4096。假设 A100 80GB 上可达到约 1.5 TB/s 的 HBM 带宽（规格峰值约 2.0 TB/s），每个 eager 算子的 CPU 侧开销约 8 µs（Python + Dispatcher + launch，粗略量级，随 CPU 和版本变化）。</p>
+  <p class="en">Illustrative: a chain of 12 pointwise ops (multiply, add, clamp, activations…), fp32 input of width 4096. Assume an A100 80GB achieves about 1.5 TB/s of HBM bandwidth (spec peak ≈ 2.0 TB/s), and each eager op costs about 8 µs on the CPU side (Python + Dispatcher + launch; a rough order of magnitude that varies with CPU and version).</p>
+  <div class="scroll"><table>
+    <thead><tr><th>batch</th><th><span class="zh">张量大小</span><span class="en">Tensor size</span></th><th><span class="zh">每算子读+写</span><span class="en">Read + write per op</span></th><th><span class="zh">GPU 时间/算子</span><span class="en">GPU time per op</span></th><th><span class="zh">CPU 时间/算子</span><span class="en">CPU time per op</span></th><th><span class="zh">结论</span><span class="en">Verdict</span></th></tr></thead>
+    <tbody>
+      <tr><td>32</td><td>32×4096×4 B = 512 KiB</td><td>1 MiB ≈ 1.05 MB</td><td><span class="zh">约 0.7 µs，实际受 kernel 最小时长限制约 2–3 µs</span><span class="en">≈ 0.7 µs, in practice a floor of ~2–3 µs per kernel</span></td><td>≈ 8 µs</td><td><b>launch-bound</b></td></tr>
+      <tr><td>4096</td><td>4096×4096×4 B = 64 MiB</td><td>128 MiB ≈ 134 MB</td><td>134 MB ÷ 1.5 TB/s ≈ 90 µs</td><td>≈ 8 µs</td><td><b>GPU-bound</b></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">batch 32 时一步 12 个算子：CPU ≈ 12 × 8 = 96 µs，GPU ≈ 12 × 3 = 36 µs，GPU 约 1 − 36/96 ≈ 63% 的时间在空等（与动画第 4 步一致）。这时 kernel 优化毫无意义；把 12 个算子融合成 1 个（或用 CUDA Graph 一次提交）才是正解。batch 4096 时 CPU 远远领先，launch 开销被完全隐藏。</p>
+  <p class="en">At batch 32 the 12 ops cost the CPU ≈ 12 × 8 = 96 µs but the GPU only ≈ 12 × 3 = 36 µs, so the GPU is idle about 1 − 36/96 ≈ 63% of the time (as in step 4 of the animation). Tuning kernels is pointless here; fusing the 12 ops into one (or submitting them as one CUDA Graph) is the fix. At batch 4096 the CPU runs far ahead and launch cost is completely hidden.</p>
+  <pre><code># A per-row Python loop vs one batched expression
+def scale_clip(x, mode):
+    if mode == "loop":
+        # mul + add + clamp_ per row, then one stack -&gt; B*3 + 1 tiny kernels
+        return torch.stack([(row * 0.5 + 1.0).clamp_(0, 6) for row in x])
+    # the whole batch: 3 kernels
+    return (x * 0.5 + 1.0).clamp_(0, 6)
+
+# Correct GPU timing: sync at both boundaries
+torch.cuda.synchronize()
+t0 = time.perf_counter()
+run()
+torch.cuda.synchronize()
+elapsed = time.perf_counter() - t0</code></pre>
+  <p class="zh">batch 64 时循环版发出 64 × 3 + 1 = 193 个小 kernel，批量版只有 3 个；Profiler 的 Count 列一眼就能看出差别。</p>
+  <p class="en">At batch 64 the loop issues 64 × 3 + 1 = 193 tiny kernels while the batched version issues 3. The profiler's Count column shows the difference at a glance.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>“GPU 利用率低，就把 kernel 优化得更快。”</b>如果 GPU 在等 CPU，kernel 再快空洞也不会变小。先看时间线。</li>
+    <li><b>只用 <code>perf_counter</code> 计时不同步。</b>量到的是提交时间，结论会完全错。用 CUDA Event 或边界 <code>synchronize()</code>，并先预热。</li>
+    <li><b>在训练循环里每步 <code>loss.item()</code> 打日志。</b>每次都是一次全流水同步；改为每 N 步取一次，或累积在 GPU 上。</li>
+    <li><b>以为 launch 异步就免费。</b>异步只是 CPU 不等 GPU，CPU 自己的 Python/Dispatcher/launch 成本一分不少。</li>
+    <li><b>带着全功能 Profiler 的时间当基准。</b>Profiler 本身有开销（shape、stack、memory），结论必须回到无 Profiler 的基准复验。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>“GPU utilisation is low, so make the kernels faster.”</b> If the GPU is waiting on the CPU, faster kernels don't shrink the gaps. Look at the timeline first.</li>
+    <li><b>Timing with <code>perf_counter</code> and no sync.</b> You measure submission time and draw the wrong conclusion. Use CUDA Events or a <code>synchronize()</code> at the boundaries, after warm-up.</li>
+    <li><b>Logging <code>loss.item()</code> every step.</b> Each call drains the whole pipeline. Fetch it every N steps or accumulate on the GPU.</li>
+    <li><b>Thinking async launch is free.</b> Async only means the CPU doesn't wait for the GPU. Its own Python, Dispatcher and launch cost is still paid.</li>
+    <li><b>Benchmarking with the full profiler on.</b> Shapes, stacks and memory tracking add overhead. Confirm every conclusion on an un-profiled run.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：怎么证明一个程序是 launch-bound？</span><span class="en">Interview: how do you prove a program is launch-bound?</span></summary><div>
+    <p class="zh">用 Nsight Systems 或 PyTorch Profiler 看时间线：GPU 上大量短 kernel 之间有可见空洞；CPU 的 CUDA API 调用持续占满一个核；GPU 经常在等下一次提交。再做一个对照：用 CUDA Graph 或 <code>torch.compile(mode="reduce-overhead")</code> 降低提交开销后，CPU submit time 大幅下降、端到端变快，证据才完整。</p>
+    <p class="en">On the Nsight Systems or PyTorch Profiler timeline: many short kernels separated by visible gaps, CUDA API calls keeping one CPU core busy, the GPU waiting for the next submission. Then confirm with an intervention: after a CUDA Graph or <code>torch.compile(mode="reduce-overhead")</code>, CPU submit time drops sharply and end-to-end time improves.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：为什么普通 Python 计时会低估 CUDA 耗时？</span><span class="en">Interview: why does plain Python timing underestimate CUDA time?</span></summary><div>
+    <p class="zh">CUDA kernel 异步提交，CPU 计时可能在 GPU 完成之前就结束了。需要在边界同步、用 CUDA Event，或用 <code>torch.utils.benchmark.Timer</code> 这类能处理设备异步的工具，并排除首次迭代的初始化开销。</p>
+    <p class="en">Kernels are submitted asynchronously, so the CPU timer can stop before the GPU has finished. Sync at the boundaries, use CUDA Events, or use a tool like <code>torch.utils.benchmark.Timer</code> that handles device asynchrony, and exclude the first-iteration warm-up.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：GPU 利用率低的常见原因？</span><span class="en">Interview: common causes of low GPU utilisation?</span></summary><div>
+    <p class="zh">输入饥饿、Python launch-bound、小算子碎片、同步、通信等待、batch 太小、CPU/磁盘慢、动态 shape、周期性 checkpoint。利用率只是症状，要用时间线区分。</p>
+    <p class="en">Input starvation, Python launch-bound, fragmented small ops, syncs, communication waits, batch too small, slow CPU or disk, dynamic shapes, periodic checkpoints. Utilisation is only a symptom; the timeline tells them apart.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">活越小、单越多，工厂越是在等工长写单：eager 的每个算子都是一张单，launch-bound 时要少写单、写大单，或者录下来一键重放。</p>
+  <p class="en">The smaller the jobs and the more orders there are, the more the factory waits on the foreman's pen: in eager mode every op is an order, so when launch-bound, write fewer, bigger orders, or record them and replay with one button.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="torch-compile,cuda-graph,kernel-fusion,pytorch-profiler,nsight-systems,streams-async"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://docs.pytorch.org/docs/stable/profiler.html">torch.profiler documentation</a> — PyTorch</li><li><a href="https://docs.pytorch.org/docs/stable/notes/cuda.html">CUDA semantics (asynchronous execution, streams, CUDA Graphs)</a> — PyTorch</li><li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/">CUDA C++ Programming Guide</a> — NVIDIA</li><li>PyTorch 2: Faster Machine Learning Through Dynamic Python Bytecode Transformation and Graph Compilation — Ansel et al., ASPLOS 2024</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const svg = document.querySelector('#a1 svg');
+  const chain = document.getElementById('chain'), lanes = document.getElementById('lanes');
+  const barsG = document.getElementById('bars'), info = document.getElementById('info');
+  const slip = document.getElementById('slip'), title = document.getElementById('title');
+  const C = '#4338ca';
+  // office chain
+  const desks = ['Python', 'Module / Autograd', 'Dispatcher', 'ATen op', 'Runtime / Driver', 'GPU stream'];
+  const deskEls = desks.map((d, k) => {
+    const x = 14 + k * 147;
+    const r = S('rect', { class: 'desk', x, y: 22, width: 130, height: 46, rx: 8, fill: 'none', stroke: k === 5 ? '#1d5fd6' : C, 'stroke-width': 2 }, chain);
+    S('text', { x: x + 65, y: 50, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: d }, chain);
+    if (k < 5) S('path', { d: `M${x + 131} 45 h14`, stroke: '#9aa6b2', 'stroke-width': 2 }, chain);
+    return r;
+  });
+  // lanes
+  const X0 = 150, K = 7.2, x = t => X0 + t * K;
+  [['CPU', 140, 'Python + launch'], ['GPU', 218, 'kernels']].forEach(([n, y, sub]) => {
+    S('rect', { x: X0, y, width: 720, height: 40, rx: 4, fill: '#9aa6b2', opacity: .12 }, lanes);
+    S('text', { x: 20, y: y + 18, 'font-size': 15, 'font-weight': 700, fill: 'currentColor', text: n }, lanes);
+    S('text', { x: 20, y: y + 34, 'font-size': 12, fill: '#9aa6b2', text: sub }, lanes);
+  });
+  S('path', { d: `M${X0} 272 H${x(100)}`, stroke: '#9aa6b2' }, lanes);
+  for (let t = 0; t <= 100; t += 20) {
+    S('path', { d: `M${x(t)} 268 v8`, stroke: '#9aa6b2' }, lanes);
+    S('text', { x: x(t), y: 292, 'text-anchor': 'middle', 'font-size': 12, fill: '#9aa6b2', text: t + ' µs' }, lanes);
+  }
+  // legend
+  const leg = [['#a5b4fc', 'Python + Dispatcher'], [C, 'launch'], ['#1d5fd6', 'GPU kernel'], ['#d93a1f', 'GPU idle / CPU wait']];
+  leg.forEach(([c, t], k) => {
+    S('rect', { x: 20 + k * 200, y: 312, width: 18, height: 14, rx: 2, fill: c, opacity: k === 3 ? .45 : 1 }, info);
+    S('text', { x: 44 + k * 200, y: 324, 'font-size': 13, fill: 'currentColor', text: t }, info);
+  });
+  const st1 = S('text', { x: 20, y: 362, 'font-size': 15, 'font-weight': 700, fill: 'currentColor' }, info);
+  const st2 = S('text', { x: 20, y: 390, 'font-size': 15, fill: 'currentColor' }, info);
+  const st3 = S('text', { x: 20, y: 416, 'font-size': 15, 'font-weight': 700, fill: '#d93a1f' }, info);
+  // bar pool
+  const pool = [];
+  const bar = (x1, x2, y, h, fill, op) => {
+    let r = pool.find(p => !p.used);
+    if (!r) { r = { el: S('rect', { class: 'bar hide', rx: 2 }, barsG) }; pool.push(r); }
+    r.used = true;
+    const a = Math.min(x1, 100), b = Math.min(x2, 100);
+    Object.entries({ x: x(a), y, width: Math.max(0, (b - a) * K - 1), height: h, fill, opacity: op == null ? 1 : op }).forEach(([k, v]) => r.el.setAttribute(k, v));
+    return r.el;
+  };
+  const labels = [];
+  const label = (t, xx, y, col) => { const e = S('text', { x: xx, y, 'font-size': 12, 'font-weight': 700, fill: col || 'currentColor', 'text-anchor': 'middle', class: 'bar hide', text: t }, barsG); labels.push(e); return e; };
+  // simulate a list of events
+  function sim(ev) {
+    let tc = 0, tg = 0; const cpu = [], gpu = [], wait = [];
+    ev.forEach(e => {
+      if (e.t === 'op') { cpu.push([tc, tc + 5, tc + 8]); const s = Math.max(tc + 8, tg); gpu.push([s, s + e.g]); tg = s + e.g; tc += 8; }
+      else if (e.t === 'graph') { cpu.push([tc, tc + 2, tc + 8, 'graph.replay()']); let s = tc + 8; for (let i = 0; i < e.n; i++) { gpu.push([s, s + e.g]); s += e.g; } tg = s; tc += 8; }
+      else if (e.t === 'sync') { const end = Math.max(tc, tg); wait.push([tc, end]); tc = end + 2; }
+    });
+    return { cpu, gpu, wait, T: Math.max(tc, tg) };
+  }
+  const ops = (n, g) => Array.from({ length: n }, () => ({ t: 'op', g }));
+  const sc = {
+    big: sim(ops(8, 30)),
+    small: sim(ops(12, 3)),
+    sync: sim([...ops(4, 10), { t: 'sync' }, ...ops(4, 10)]),
+    graph: sim([{ t: 'graph', n: 12, g: 3 }])
+  };
+  const L = () => FA.lang() === 'en';
+  function draw(s, gaps) {
+    let k = 0;
+    s.cpu.forEach(c => {
+      if (c[3]) { const e = bar(c[0], c[2], 146, 28, C); e.style.transitionDelay = '0s'; label(c[3], x(c[0]) + 60, 136); }
+      else { bar(c[0], c[1], 146, 28, '#a5b4fc').style.transitionDelay = (k * .12) + 's'; bar(c[1], c[2], 146, 28, C).style.transitionDelay = (k * .12) + 's'; }
+      k++;
+    });
+    s.gpu.forEach((g, i) => { bar(g[0], g[1], 224, 28, '#1d5fd6').style.transitionDelay = ((s.cpu.length > 1 ? i : 0) * .12 + .1) + 's'; });
+    s.wait.forEach(w => { bar(w[0], w[1], 146, 28, '#d93a1f', .45).style.transitionDelay = '.6s'; label('.item() waits', x((w[0] + w[1]) / 2), 136, '#d93a1f').style.transitionDelay = '.6s'; });
+    if (gaps) {
+      let t = 0; const end = Math.min(s.T, 100);
+      s.gpu.forEach(g => { if (g[0] > t + .5) bar(t, Math.min(g[0], end), 222, 32, '#d93a1f', .3).style.transitionDelay = '1.2s'; t = g[1]; });
+      if (t < end) bar(t, end, 222, 32, '#d93a1f', .3).style.transitionDelay = '1.2s';
+    }
+  }
+  const busy = s => s.gpu.reduce((a, g) => a + g[1] - g[0], 0);
+  const steps = [
+    { zh: '一行 y = model(x) 里的每个算子，都要走一遍：Python → Module/Autograd → Dispatcher → ATen → Runtime/Driver launch → GPU 队列。这一趟就是工长写一张单。', en: 'Every op inside y = model(x) walks the same path: Python → Module/Autograd → Dispatcher → ATen → runtime/driver launch → GPU queue. That trip is the foreman writing one order.' },
+    { zh: '大 batch：每个 kernel 约 30 µs，比写单（约 8 µs）慢得多。工长越写越超前，窗口里排满了单，GPU 从不停工——这是 GPU-bound，健康状态。', en: 'Large batch: each kernel takes ~30 µs, far longer than writing an order (~8 µs). The foreman pulls further ahead, the queue fills, and the GPU never stops. GPU-bound: the healthy state.' },
+    { zh: '小 batch：同样的工艺，每个 kernel 只要约 3 µs。车间干完就要等下一张单，GPU 时间线变成“短 kernel + 空洞”。', en: 'Small batch: the same recipe, but each kernel needs only ~3 µs. The workshop finishes and waits for the next order; the GPU timeline becomes “short kernel + gap”.' },
+    { zh: '把空洞标红：T_host ≈ 96 µs 而 T_gpu ≈ 36 µs，T_step ≈ max(T_host, T_gpu)，GPU 约 64% 时间在空等。这就是 CPU launch-bound，优化 kernel 毫无用处。', en: 'Gaps in red: T_host ≈ 96 µs but T_gpu ≈ 36 µs, and T_step ≈ max(T_host, T_gpu). The GPU idles ~64% of the time. This is CPU launch-bound; faster kernels change nothing.' },
+    { zh: '工长中途打电话问结果（.item()）：他必须停笔等 GPU 把前面所有活干完，再继续写单。这期间 GPU 队列被清空，之后又出现一段空洞。', en: 'The foreman phones for a result mid-way (.item()): he must stop until the GPU finishes everything queued, then resume. The queue drains and another GPU gap opens.' },
+    { zh: '解法：把 12 道工序录成一张总单（CUDA Graph），或者融合成更少的 kernel（torch.compile）。CPU 只投递一次，GPU 连续干完，36 µs 的活 44 µs 交付，而不是 99 µs。', en: 'The fix: record the 12 steps as one master order (CUDA Graph) or fuse them into fewer kernels (torch.compile). The CPU submits once and the GPU runs back-to-back: 36 µs of work delivered at 44 µs instead of 99 µs.' }
+  ];
+  function render(i) {
+    // reset pool instantly
+    pool.forEach(p => { p.used = false; p.el.style.transition = 'none'; p.el.classList.add('hide'); p.el.setAttribute('width', 0); });
+    labels.forEach(l => l.remove()); labels.length = 0;
+    void svg.getBoundingClientRect();
+    pool.forEach(p => p.el.style.transition = '');
+    deskEls.forEach((d, k) => d.setAttribute('fill', i === 0 ? (k === 5 ? '#1d5fd6' : C) : 'none'));
+    deskEls.forEach(d => d.setAttribute('fill-opacity', .12));
+    // slip moves along chain at step 0
+    slip.style.transition = 'none'; slip.style.transform = 'translate(62px,74px)';
+    slip.classList.toggle('hide', i !== 0);
+    if (i === 0) { void svg.getBoundingClientRect(); slip.style.transition = ''; requestAnimationFrame(() => { slip.style.transform = 'translate(797px,74px)'; }); }
+    const en = L();
+    const key = [null, 'big', 'small', 'small', 'sync', 'graph'][i];
+    title.textContent = [en ? 'One order = one trip through every office' : '一张单 = 走一遍所有办公室',
+      en ? 'Large batch: kernel ≈ 30 µs per op' : '大 batch：每个 kernel ≈ 30 µs',
+      en ? 'Batch 32: kernel ≈ 3 µs per op' : 'batch 32：每个 kernel ≈ 3 µs',
+      en ? 'Batch 32: where the GPU waits' : 'batch 32：GPU 在哪里空等',
+      en ? '.item() in the middle: a forced sync' : '中途 .item()：强制同步',
+      en ? 'One launch for 12 kernels' : '12 个 kernel 只投递一次'][i];
+    if (!key) { st1.textContent = en ? '12 tiny ops → 12 orders, each ≈ 5 µs office + 3 µs launch' : '12 个小算子 → 12 张单，每张约 5 µs 办公 + 3 µs 投递'; st2.textContent = ''; st3.textContent = ''; return; }
+    const s = sc[key];
+    draw(s, i >= 3);
+    requestAnimationFrame(() => { pool.forEach(p => { if (p.used) p.el.classList.remove('hide'); }); labels.forEach(l => l.classList.remove('hide')); });
+    const host = s.cpu.length * 8 + s.wait.reduce((a, w) => a + w[1] - w[0] + 2, 0);
+    st1.textContent = `T_host ≈ ${host} µs    T_gpu ≈ ${busy(s)} µs    T_step ≈ ${s.T} µs`;
+    if (key === 'big') { st2.textContent = en ? 'CPU finishes submitting at 64 µs; GPU work keeps going past 100 µs' : 'CPU 在 64 µs 就提交完了；GPU 的活一直排到 100 µs 之后'; st3.textContent = en ? 'GPU-bound: launch cost is hidden' : 'GPU-bound：launch 开销被隐藏'; st3.setAttribute('fill', '#15803d'); return; }
+    st3.setAttribute('fill', key === 'graph' ? '#15803d' : '#d93a1f');
+    const idle = Math.round((1 - busy(s) / s.T) * 100);
+    st2.textContent = key === 'graph' ? (en ? 'graph.replay(): CPU busy 8 µs, GPU runs 12 kernels back-to-back' : 'graph.replay()：CPU 只忙 8 µs，GPU 连续跑 12 个 kernel')
+      : key === 'sync' ? (en ? 'CPU waits 16 µs for the queue to drain; GPU idle from 48 to 58 µs' : 'CPU 等了 16 µs 让队列排空；GPU 在 48～58 µs 空闲')
+      : (en ? 'GPU busy only ' + busy(s) + ' of ' + s.T + ' µs' : 'GPU 在 ' + s.T + ' µs 里只忙了 ' + busy(s) + ' µs');
+    st3.textContent = key === 'graph' ? (en ? 'Done at 44 µs instead of 99 µs (same GPU work)' : '44 µs 完成，而不是 99 µs（GPU 工作量相同）') : (i === 2 ? '' : (en ? 'GPU idle ≈ ' + idle + '%' : 'GPU 空闲 ≈ ' + idle + '%'));
+  }
+  FA.player('#a1', { steps, render, interval: 4200 });
+}
+</script>
+</body>
+</html>

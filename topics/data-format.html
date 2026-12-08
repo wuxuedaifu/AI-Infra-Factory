@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>数据存储与格式 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .f{transform-origin:0 0;transition:transform 1s cubic-bezier(.4,.1,.2,1),opacity .5s}
+#a1 .fade,#a2 .fade{transition:opacity .5s}
+#a1 .pg{transition:fill-opacity .4s}
+#a1 .hide,#a2 .hide{opacity:0}
+</style>
+</head>
+<body data-topic="data-format">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">原料最初是一百万个<b>小纸箱</b>（每个样本一个小文件）。叉车每取一箱都要找货位、开箱、关箱——<b>花在找和开上的时间远多于搬运本身</b>（文件系统元数据和随机寻道）。于是把小箱<b>装进大集装箱</b>（tar / TFRecord / shard），叉车顺着集装箱一路往下搬，顺序读比随机读快好几倍。</p>
+    <p class="zh">更进一步，<b>重活提前做</b>：文本在入库前就切成标准零件——分好词的整数 ID（预分词），紧密地码在一条长货架上（<code>tokens.bin</code>，每个 ID 2 字节），旁边一本<b>目录</b>记下每份文档从第几格开始（<code>tokens.idx</code>）。工厂用 <b>mmap</b> 透过一扇窗看这条货架：要第 i 份料，查目录、直接走到那几格，只有被碰到的那几页才真正从仓库调进来（OS page cache）。</p>
+    <p class="zh">装车时还有一笔浪费：机床每次吃固定长度的料槽（序列长度），短文档要用<b>泡沫填充</b>（padding）。泡沫也要上机床、也占算力。<b>序列打包</b>（packing）把多份文档首尾相接塞满料槽，中间放分隔片（EOS），再告诉机床“分隔片两边互不相干”（文档级 attention mask）。</p>
+    <p class="en">Raw material starts as a million <b>small cartons</b> (one small file per sample). For each one the forklift must find the slot, open it and close it: <b>far more time goes to finding and opening than to moving</b> (filesystem metadata and random seeks). So the cartons are <b>packed into big containers</b> (tar / TFRecord / shards), and the forklift moves down a container in order; sequential reads are several times faster than random ones.</p>
+    <p class="en">Go further and <b>do the heavy work up front</b>: text is cut into standard parts before it enters the warehouse, as tokenised integer IDs (pre-tokenisation), packed tightly on one long shelf (<code>tokens.bin</code>, 2 bytes per ID), with a <b>catalogue</b> saying where each document starts (<code>tokens.idx</code>). The plant looks at that shelf through a window with <b>mmap</b>: to get document i, look it up and walk straight to those slots; only the pages actually touched are brought in from the warehouse (the OS page cache).</p>
+    <p class="en">Loading the machine wastes something too: it takes fixed-length trays (the sequence length), and short documents get <b>foam filler</b> (padding). Foam goes through the machine and costs compute. <b>Sequence packing</b> lays several documents end to end to fill the tray, with separator sheets (EOS) between them, and tells the machine “nothing crosses a separator” (a document-level attention mask).</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">数据工程</span><span class="en">Data engineering</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">一百万个小纸箱</span><span class="en">A million small cartons</span></td><td><span class="zh">海量小文件</span><span class="en">Millions of small files</span></td><td><span class="zh">元数据 + 随机寻道吃掉 I/O</span><span class="en">Metadata + random seeks eat the I/O</span></td></tr>
+      <tr><td><span class="zh">大集装箱</span><span class="en">Big containers</span></td><td>Shards: WebDataset tar, TFRecord, Parquet files</td><td><span class="zh">顺序 I/O，可从 S3 流式读</span><span class="en">Sequential I/O, streamable from S3</span></td></tr>
+      <tr><td><span class="zh">提前切好的标准零件</span><span class="en">Parts pre-cut to standard</span></td><td><span class="zh">预分词 token ID</span><span class="en">Pre-tokenised token IDs</span></td><td><span class="zh">每个 epoch 不再跑 tokenizer</span><span class="en">No tokenizer run every epoch</span></td></tr>
+      <tr><td><span class="zh">长货架 + 目录</span><span class="en">Long shelf + catalogue</span></td><td><code>.bin</code> (uint16/uint32) + <code>.idx</code> offsets</td><td><span class="zh">O(1) 随机访问任意样本</span><span class="en">O(1) random access to any sample</span></td></tr>
+      <tr><td><span class="zh">透过窗看货架</span><span class="en">Looking at the shelf through a window</span></td><td>mmap + OS page cache</td><td><span class="zh">只加载碰到的页，多进程共享</span><span class="en">Only touched pages load; shared across processes</span></td></tr>
+      <tr><td><span class="zh">泡沫填充</span><span class="en">Foam filler</span></td><td>Padding tokens</td><td><span class="zh">白算的 FLOPs</span><span class="en">Wasted FLOPs</span></td></tr>
+      <tr><td><span class="zh">首尾相接 + 分隔片</span><span class="en">End to end + separators</span></td><td>Sequence packing + EOS</td><td><span class="zh">料槽塞满，padding ≈ 0</span><span class="en">Trays full, padding ≈ 0</span></td></tr>
+      <tr><td><span class="zh">“分隔片两边互不相干”</span><span class="en">“Nothing crosses a separator”</span></td><td><span class="zh">文档级（块对角）mask、position id 重置</span><span class="en">Document (block-diagonal) mask, position-id reset</span></td><td><span class="zh">避免跨文档“串味”</span><span class="en">Stops cross-document contamination</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 1：从小纸箱到 mmap 货架</span><span class="en">Animation 1: from small cartons to an mmap shelf</span></h2>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 420" role="img" aria-label="storage format animation">
+      <g id="wh"></g>
+      <g id="files"></g>
+      <g id="bin"></g>
+      <g id="cap1"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 2：padding 浪费 vs 序列打包</span><span class="en">Animation 2: padding waste vs sequence packing</span></h2>
+  <p class="zh">4 篇文档，长度 200 / 700 / 1200 / 400 token，序列长度 2048。灰色斜线是 padding。</p>
+  <p class="en">4 documents of 200 / 700 / 1200 / 400 tokens, sequence length 2048. Grey hatching is padding.</p>
+  <div class="anim" id="a2"><div class="stage">
+    <svg viewBox="0 0 900 340" role="img" aria-label="sequence packing animation">
+      <defs><pattern id="hatch" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="8" height="8" fill="#9aa6b2" fill-opacity=".18"/><path d="M0 0 V8" stroke="#9aa6b2" stroke-width="3"/></pattern></defs>
+      <g id="pk"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh">文件格式和数据布局往往决定 GPU 能不能被喂饱。差别来自三个维度：<b>行式 vs 列式</b>（只读某些字段时列式只碰对应列）；<b>随机 vs 顺序访问</b>（训练要 shuffle，需要随机访问；分析型列存不擅长）；<b>是否可流式</b>（能顺序读的格式可直接从 S3/GCS 训练，无需本地副本）。</p>
+  <p class="en">File format and data layout often decide whether the GPU gets fed at all. The differences come from three axes: <b>row vs column</b> (reading only some fields touches only those columns), <b>random vs sequential access</b> (training shuffles, so it needs random access, which analytic column stores handle poorly), and <b>streamability</b> (sequential formats can train straight from S3/GCS without a local copy).</p>
+  <h3><span class="zh">格式选型</span><span class="en">Choosing a format</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">格式</span><span class="en">Format</span></th><th><span class="zh">存储模型</span><span class="en">Layout</span></th><th><span class="zh">随机访问</span><span class="en">Random access</span></th><th><span class="zh">适合</span><span class="en">Best for</span></th></tr></thead>
+    <tbody>
+      <tr><td>TFRecord</td><td><span class="zh">二进制记录（行式），GZIP/ZSTD</span><span class="en">Binary records (row), GZIP/ZSTD</span></td><td><span class="zh">弱</span><span class="en">Weak</span></td><td><span class="zh">TensorFlow 生态、流式训练</span><span class="en">TensorFlow stack, streaming</span></td></tr>
+      <tr><td>Parquet</td><td><span class="zh">列式，自描述 schema，Snappy/ZSTD/LZ4</span><span class="en">Columnar, self-describing, Snappy/ZSTD/LZ4</span></td><td><span class="zh">差（按 row group 连续读）</span><span class="en">Poor (reads row groups)</span></td><td><span class="zh">数据湖、清洗与中间存储、元数据</span><span class="en">Data lakes, cleaning, intermediate storage, metadata</span></td></tr>
+      <tr><td>Lance</td><td><span class="zh">列式 + 索引 + 版本</span><span class="en">Columnar + index + versions</span></td><td><span class="zh">强（专为快速随机读设计）</span><span class="en">Strong (designed for fast random reads)</span></td><td><span class="zh">多模态、向量检索</span><span class="en">Multimodal, vector search</span></td></tr>
+      <tr><td>WebDataset (tar)</td><td><span class="zh">tar 分片，同名文件聚成一个样本</span><span class="en">tar shards; same-basename files form a sample</span></td><td><span class="zh">分片级（shard 内顺序）</span><span class="en">Per shard (sequential inside)</span></td><td><span class="zh">PyTorch 大规模、S3 流式、海量小文件</span><span class="en">Large PyTorch jobs, S3 streaming, small files</span></td></tr>
+      <tr><td><span class="zh">预分词 .bin + .idx</span><span class="en">Pre-tokenised .bin + .idx</span></td><td><span class="zh">token 平铺数组 + 偏移索引（如 Megatron indexed dataset）</span><span class="en">Flat token array + offset index (e.g. Megatron indexed dataset)</span></td><td><span class="zh">O(1)，mmap</span><span class="en">O(1) via mmap</span></td><td><span class="zh">LLM 预训练</span><span class="en">LLM pre-training</span></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">一个常见组合：训练热路径用 <b>tar 分片（WebDataset）或预分词 bin + idx</b>，样本元数据和清洗中间结果放 Parquet；需要频繁随机读、多模态或向量检索时再考虑 Lance 这类格式。</p>
+  <p class="en">A common combination: <b>tar shards (WebDataset) or pre-tokenised bin + idx</b> on the training hot path, with sample metadata and cleaning intermediates in Parquet; formats like Lance are worth a look when you need frequent random reads, multimodal data or vector search.</p>
+  <h3><span class="zh">离线 vs 在线预处理</span><span class="en">Offline vs online preprocessing</span></h3>
+  <ul class="zh">
+    <li><b>离线做“重”操作：</b>图像解码/缩放/裁到固定尺寸、文本分词、多模态对齐与打包——计算量大、每样本只需做一次、结果可复用。</li>
+    <li><b>在线做“轻”操作：</b>随机翻转、色彩抖动、随机 mask、shuffle——保留随机性，每个 epoch 都不一样。</li>
+    <li><b>数据质量就是效率：</b>重复内容占多少，就有多少算力花在重复学习上。常见去重是精确哈希（MD5/SHA）+ MinHash LSH 近似匹配；质量过滤从启发式规则到分类器打分。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Heavy ops offline:</b> image decode/resize/crop to a fixed size, tokenisation, multimodal alignment and packing: expensive, needed once per sample, reusable.</li>
+    <li><b>Light ops online:</b> random flips, colour jitter, random masking, shuffling, to keep randomness so every epoch differs.</li>
+    <li><b>Data quality is efficiency:</b> whatever fraction is duplicated, that fraction of compute is spent relearning it. Common dedup is exact hashing (MD5/SHA) + MinHash LSH near-duplicate matching; quality filtering ranges from heuristic rules to classifier scores.</li>
+  </ul>
+  <h3><span class="zh">打包的细节</span><span class="en">Packing details</span></h3>
+  <div class="formula">Padding Waste = 1 − Σ L_i / (B · L_pad)　<span class="zh">（L_pad = 批内最大长度或固定 seq_len）</span><span class="en">(L_pad = max length in batch, or fixed seq_len)</span></div>
+  <ul class="zh">
+    <li><b>Concat-and-chunk：</b>预训练常把所有文档用 EOS 串成一条流，按 seq_len 切块；文档会被切断在块边界，padding 几乎为 0。</li>
+    <li><b>文档 mask：</b>若不加，模型会让后一篇文档 attend 到前一篇。用块对角 causal mask，或 FlashAttention 的 varlen 接口（<code>cu_seqlens</code>）只在文档内部算 attention，position id 在每篇文档起点重置。</li>
+    <li><b>SFT 场景：</b>样本不能截断时，用 bin-packing（如 first-fit decreasing）把整条样本装进 seq_len；或按长度分桶，减少 padding。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Concat-and-chunk:</b> pre-training usually joins all documents with EOS into one stream and cuts it into seq_len chunks. Documents get split at chunk boundaries; padding is nearly zero.</li>
+    <li><b>Document mask:</b> without it, a document can attend to the one before it. Use a block-diagonal causal mask, or FlashAttention's varlen API (<code>cu_seqlens</code>) so attention stays inside each document, and reset position ids at each document start.</li>
+    <li><b>SFT:</b> when samples can't be cut, bin-pack whole samples into seq_len (e.g. first-fit decreasing), or bucket by length to reduce padding.</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：1T token 存多大、怎么随机取</span><span class="en">Example: how big is 1T tokens, and how do you sample it?</span></h2>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">存法</span><span class="en">Storage</span></th><th><span class="zh">每 token</span><span class="en">Per token</span></th><th>1T tokens</th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">原始 UTF-8 英文文本（约 4 字符/token，粗略）</span><span class="en">Raw UTF-8 English (~4 chars/token, rough)</span></td><td>≈ 4 B</td><td>≈ 4 TB</td></tr>
+      <tr><td>uint16 token IDs (vocab ≤ 65,536, e.g. 32k/50k)</td><td>2 B</td><td>2 TB</td></tr>
+      <tr><td>uint32 token IDs (vocab &gt; 65,536, e.g. 128k)</td><td>4 B</td><td>4 TB</td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">uint16 比原文还省一半，而且训练时<b>不用再跑 tokenizer</b>。随机取第 i 个样本：读 <code>idx[i]</code> 得到起点和长度，在 mmap 的数组上切片，只有涉及的几页（每页 4 KiB = 2048 个 uint16）会被真正读盘。多个 DataLoader worker 映射同一个文件，共享同一份 page cache，不会各拷一份。</p>
+  <p class="en">uint16 is half the size of the raw text, and <b>no tokenizer runs during training</b>. To fetch sample i, read <code>idx[i]</code> for its offset and length and slice the mmap'd array; only the few pages involved (4 KiB = 2048 uint16 each) are actually read from disk. Several DataLoader workers mapping the same file share one page cache instead of each holding a copy.</p>
+  <pre><code>import numpy as np
+import torch
+tokens = np.memmap("tokens.bin", dtype=np.uint16, mode="r")   # nothing loaded yet
+offsets = np.load("tokens.idx.npy")                            # doc i = [offsets[i], offsets[i+1])
+
+def get_doc(i):
+    a, b = offsets[i], offsets[i + 1]
+    return torch.from_numpy(tokens[a:b].astype(np.int64))      # touches only these pages
+
+# concat-and-chunk view for pre-training: chunk j of length L+1 (input + shifted label)
+def get_chunk(j, L=2048):
+    s = j * L
+    x = torch.from_numpy(tokens[s:s + L + 1].astype(np.int64))
+    return x[:-1], x[1:]</code></pre>
+  <p class="zh">打包收益算一算（示意）：动画里 4 篇文档共 200 + 700 + 1200 + 400 = 2500 token。按批内最大长度 pad：4 × 1200 = 4800 格，浪费 1 − 2500/4800 ≈ 48%；按固定 2048 pad：8192 格，浪费 1 − 2500/8192 ≈ 69%；concat-and-chunk 打包：2 行就装下（第 2 行接着装后续文档），浪费约 0。同样的格子数，有效 token 约是 pad 方案的 4800/2500 ≈ 1.9 倍到 8192/2500 ≈ 3.3 倍。</p>
+  <p class="en">The packing win in numbers (illustrative): the 4 documents in the animation total 200 + 700 + 1200 + 400 = 2500 tokens. Padding to the batch max: 4 × 1200 = 4800 slots, 1 − 2500/4800 ≈ 48% wasted. Padding to a fixed 2048: 8192 slots, 1 − 2500/8192 ≈ 69% wasted. Concat-and-chunk: 2 rows (the second keeps filling with later documents), about 0% wasted. For the same number of slots, that's 4800/2500 ≈ 1.9× to 8192/2500 ≈ 3.3× more useful tokens than padding.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>每个 epoch 在线分词。</b>对万亿 token 是巨大的重复计算；离线预分词一次。</li>
+    <li><b>拿 Parquet 做逐样本随机读取。</b>它按 row group 连续读，随机访问差；训练热路径用 shard 顺序读或 bin+idx。</li>
+    <li><b>打包了却不加文档 mask。</b>不同文档之间互相 attend，position 也连续，悄悄污染训练（对短上下文微调尤其明显）。</li>
+    <li><b>vocab 超过 65,536 还用 uint16。</b>ID 溢出回绕，数据静默损坏。</li>
+    <li><b>shard 太少。</b>分布式下每个 rank × worker 都要分到不同 shard，shard 数应远多于 rank × worker，否则有人闲着或重复读。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Tokenising online every epoch.</b> Massive repeated work at a trillion tokens; pre-tokenise once.</li>
+    <li><b>Per-sample random reads from Parquet.</b> It reads row groups sequentially and handles random access poorly; use sequential shards or bin+idx on the training hot path.</li>
+    <li><b>Packing without a document mask.</b> Documents attend to each other and positions run on, quietly contaminating training (worst for short-context fine-tuning).</li>
+    <li><b>uint16 with a vocab above 65,536.</b> IDs wrap around and the data is silently corrupted.</li>
+    <li><b>Too few shards.</b> Under DDP every rank × worker needs its own shards; have far more shards than rank × worker or some sit idle or read duplicates.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：为什么海量小文件慢，打包后为什么快？</span><span class="en">Interview: why are many small files slow, and why does packing help?</span></summary><div>
+    <p class="zh">每个小文件都要 open/stat/close，伴随元数据查询和随机寻道，在网络文件系统上更贵。打包成大的 tar/shard 后变成顺序 I/O，可大块预读，在 HDD 和网络文件系统上通常比大量小随机读快很多；还能直接从对象存储流式读。</p>
+    <p class="en">Every small file needs open/stat/close with metadata lookups and random seeks, worse on network filesystems. Packed into large tar shards, reads become sequential with big read-ahead, usually far faster than many small random reads on HDDs and network filesystems, and shards can stream straight from object storage.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：序列打包要注意什么？</span><span class="en">Interview: what must you watch for with sequence packing?</span></summary><div>
+    <p class="zh">一是文档边界：用 EOS 分隔、块对角 attention mask 或 varlen（<code>cu_seqlens</code>），并重置 position id；二是 loss：确保 padding 和需要屏蔽的部分不计入 loss；三是统计：按有效 token 而不是按“样本数”算吞吐和学习率调度。</p>
+    <p class="en">First, document boundaries: EOS separators, a block-diagonal mask or varlen (<code>cu_seqlens</code>), and reset position ids. Second, the loss: make sure padding and masked parts don't count. Third, accounting: measure throughput and schedule learning rate by real tokens, not by “samples”.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">小纸箱装进集装箱（shard），零件提前切好码上带目录的货架（预分词 bin + idx，mmap 按需取），料槽塞满别填泡沫（packing + 文档 mask）。</p>
+  <p class="en">Put small cartons into containers (shards), pre-cut parts onto a catalogued shelf (pre-tokenised bin + idx, read on demand with mmap), and fill the trays instead of stuffing foam (packing + document mask).</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="dataloader,checkpoint,llm-training-basics,flash-attention,runtime-ideas"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/1909.08053">Megatron-LM: Training Multi-Billion Parameter Language Models Using Model Parallelism</a> — Shoeybi et al., 2019 (indexed .bin/.idx datasets live in the Megatron-LM repo)</li><li><a href="https://github.com/webdataset/webdataset">WebDataset</a> — WebDataset project</li><li><a href="https://parquet.apache.org/docs/">Apache Parquet documentation</a> — Apache Software Foundation</li><li><a href="https://arxiv.org/abs/2205.14135">FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness</a> — Dao et al., 2022</li><li><a href="https://numpy.org/doc/stable/reference/generated/numpy.memmap.html">numpy.memmap</a> — NumPy</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const $ = id => document.getElementById(id);
+  const D = '#a16207';
+  // ---------- a1 ----------
+  const wh = $('wh'), filesG = $('files'), bin = $('bin'), cap = $('cap1');
+  const whBox = S('rect', { x: 20, y: 40, width: 410, height: 190, rx: 10, fill: 'none', stroke: '#9aa6b2', 'stroke-dasharray': '6 5' }, wh);
+  const whT = S('text', { x: 30, y: 30, 'font-size': 14, 'font-weight': 700, fill: 'currentColor' }, wh);
+  const route = S('path', { class: 'fade', d: '', fill: 'none', stroke: '#d93a1f', 'stroke-width': 1.5, 'stroke-dasharray': '3 3' }, wh);
+  const shards = [];
+  for (let k = 0; k < 4; k++) {
+    const sx = 470 + (k % 2) * 210, sy = 50 + Math.floor(k / 2) * 100;
+    const g = S('g', { class: 'fade' }, wh);
+    S('rect', { x: sx, y: sy, width: 196, height: 76, rx: 6, fill: D, 'fill-opacity': .1, stroke: D, 'stroke-width': 2 }, g);
+    S('text', { x: sx + 8, y: sy - 6, 'font-size': 12, 'font-weight': 700, fill: 'currentColor', text: `shard-000${k}.tar` }, g);
+    shards.push(g);
+  }
+  const seqArrow = S('g', { class: 'fade' }, wh);
+  S('path', { d: 'M470 244 H860', stroke: '#15803d', 'stroke-width': 3 }, seqArrow);
+  S('path', { d: 'M852 238 l10 6 l-10 6', fill: '#15803d' }, seqArrow);
+  const seqT = S('text', { x: 470, y: 264, 'font-size': 12, 'font-weight': 700, fill: '#15803d' }, seqArrow);
+  const files = [];
+  const home = j => [44 + (j % 8) * 48, 62 + Math.floor(j / 8) * 34];
+  const inShard = j => { const k = j % 4, m = Math.floor(j / 4); return [478 + (k % 2) * 210 + (m % 5) * 37, 60 + Math.floor(k / 2) * 100 + Math.floor(m / 5) * 32]; };
+  for (let j = 0; j < 40; j++) {
+    const g = S('g', { class: 'f' }, filesG);
+    S('rect', { x: 0, y: 0, width: 26, height: 20, rx: 2, fill: '#fff8d6', stroke: D }, g);
+    S('path', { d: 'M3 6 h20 M3 11 h14', stroke: '#9aa6b2' }, g);
+    files.push(g);
+  }
+  route.setAttribute('d', 'M30 220 ' + Array.from({ length: 40 }, (_, j) => { const [a, b] = home(j); return `L${a + 13} ${b + 10}`; }).join(' '));
+  // bin strip
+  const docs = [3120, 9010, 15000, 4200, 7600, 6400];
+  const total = docs.reduce((a, b) => a + b, 0), BX = 40, BW = 820, sc = BW / total;
+  const off = [0]; docs.forEach(d => off.push(off[off.length - 1] + d));
+  const binG = S('g', { class: 'fade' }, bin);
+  S('text', { x: BX, y: 292, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'tokens.bin  (uint16, 45,330 tokens)' }, binG);
+  const segs = docs.map((d, k) => {
+    S('rect', { x: BX + off[k] * sc, y: 300, width: d * sc - 1, height: 34, fill: ['#a16207', '#c2410c', '#1d5fd6', '#15803d', '#7a3fd1', '#0f8a8a'][k], 'fill-opacity': .75 }, binG);
+    S('text', { x: BX + off[k] * sc + 6, y: 322, 'font-size': 12, 'font-weight': 700, fill: '#fff', text: 'doc ' + k }, binG);
+  });
+  const idxT = S('text', { x: BX, y: 360, 'font-size': 12, fill: 'currentColor', style: 'font-family:var(--mono)', text: 'tokens.idx: [0, 3120, 12130, 27130, 31330, 38930, 45330]' }, binG);
+  const pagesG = S('g', { class: 'fade' }, bin);
+  const PG = 2048, pages = [];
+  for (let p = 0; p * PG < total; p++) {
+    const w = Math.min(PG, total - p * PG) * sc;
+    pages.push(S('rect', { class: 'pg', x: BX + p * PG * sc, y: 298, width: w, height: 38, fill: '#ffc400', 'fill-opacity': 0, stroke: '#22313f', 'stroke-width': .6 }, pagesG));
+  }
+  const ptr = S('g', { class: 'fade' }, bin);
+  S('path', { d: `M${BX + 178} 366 C ${BX + 178} 392, ${BX + 12130 * sc} 395, ${BX + 12130 * sc + 2} 338`, fill: 'none', stroke: '#d93a1f', 'stroke-width': 2 }, ptr);
+  S('path', { d: `M${BX + 12130 * sc - 4} 344 l6 -8 l6 8`, fill: '#d93a1f' }, ptr);
+  const c1 = S('text', { x: 470, y: 290, 'font-size': 14, 'font-weight': 700, fill: 'currentColor' }, cap);
+  const c2 = S('text', { x: 20, y: 404, 'font-size': 14, 'font-weight': 700, fill: '#d93a1f' }, cap);
+  const steps1 = [
+    { zh: '一百万个小文件：叉车每取一个都要找货位、开箱、关箱（open/stat/seek/close）。时间都花在元数据和随机寻道上，网络文件系统上更糟。', en: 'A million small files: for each one the forklift finds the slot, opens and closes the carton (open/stat/seek/close). Time goes to metadata and random seeks, worse on network filesystems.' },
+    { zh: '装进大集装箱（tar shard）：同一个样本的 jpg/txt/cls 按同名聚在一起，读一个 shard 就是一路顺序读，可大块预读，也能直接从 S3 流式读。', en: 'Pack into big containers (tar shards): a sample’s jpg/txt/cls sit together by basename. Reading a shard is one sequential sweep with big read-ahead, and it can stream straight from S3.' },
+    { zh: '预分词：入库前就把文本切成 token ID（每个 2 字节），首尾相接码进 tokens.bin；tokens.idx 记录每篇文档的起点。训练时不再跑 tokenizer。', en: 'Pre-tokenise: text becomes token IDs (2 bytes each) before storage, laid end to end in tokens.bin; tokens.idx records where each document starts. No tokenizer at training time.' },
+    { zh: 'mmap：把文件映射进地址空间，什么都还没读。格子是 4 KiB 的页（每页 2048 个 uint16）。多个 worker 共享同一份 page cache。', en: 'mmap: the file is mapped into the address space but nothing is read yet. Each cell is a 4 KiB page (2048 uint16 tokens). Many workers share one page cache.' },
+    { zh: '随机取 doc 2：查目录 idx[2] = 12130，到 idx[3] = 27130 结束，切片读取。只有覆盖这一段的 9 页被调入内存，其余原封不动。', en: 'Random access to doc 2: look up idx[2] = 12130, ending at idx[3] = 27130, and slice. Only the 9 pages covering it are brought into memory; the rest stay untouched.' }
+  ];
+  const r1 = i => {
+    const en = FA.lang() === 'en';
+    whT.textContent = en ? 'storage: 1,000,000 small files' : '存储：1,000,000 个小文件';
+    files.forEach((g, j) => { const [a, b] = i >= 1 ? inShard(j) : home(j); g.style.transform = `translate(${a}px,${b}px)`; g.style.opacity = i >= 2 ? .35 : 1; });
+    route.classList.toggle('hide', i !== 0);
+    shards.forEach(g => g.classList.toggle('hide', i < 1));
+    seqArrow.classList.toggle('hide', i !== 1);
+    seqT.textContent = en ? 'sequential read, shard by shard' : '按 shard 顺序读';
+    whBox.setAttribute('stroke', i === 0 ? '#d93a1f' : '#9aa6b2');
+    binG.classList.toggle('hide', i < 2);
+    pagesG.classList.toggle('hide', i < 3);
+    pages.forEach((p, k) => { const on = i === 4 && (k + 1) * PG > 12130 && k * PG < 27130; p.setAttribute('fill-opacity', on ? .3 : 0); p.setAttribute('stroke', on ? '#d93a1f' : '#22313f'); p.setAttribute('stroke-width', on ? 2 : .6); });
+    ptr.classList.toggle('hide', i !== 4);
+    c1.textContent = '';
+    c2.textContent = [en ? 'random small reads: metadata + seek per file' : '随机小读：每个文件都有元数据 + 寻道',
+      en ? 'large sequential reads + read-ahead, few metadata ops' : '大块顺序读 + 预读，元数据操作很少',
+      en ? 'uint16 IDs: 2 bytes/token, about half of raw UTF-8 text' : 'uint16：每 token 2 字节，约为原文的一半',
+      en ? 'mmap: pages load lazily, on first touch' : 'mmap：页在第一次被碰到时才加载',
+      en ? 'read doc 2 → 9 of 23 pages loaded (≈36 KiB), O(1) lookup' : '读 doc 2 → 23 页里只载入 9 页（≈36 KiB），O(1) 定位'][i];
+    c2.setAttribute('fill', i === 0 ? '#d93a1f' : '#15803d');
+  };
+  FA.player('#a1', { steps: steps1, render: r1, interval: 4200 });
+
+  // ---------- a2 ----------
+  const pk = $('pk');
+  const L = [200, 700, 1200, 400], cols = ['#a16207', '#c2410c', '#1d5fd6', '#15803d'];
+  const RX = 130, K2 = 700 / 2048;
+  const title2 = S('text', { x: 20, y: 30, 'font-size': 15, 'font-weight': 800, fill: 'currentColor' }, pk);
+  const rowsG = S('g', {}, pk);
+  const meter = S('text', { x: 20, y: 300, 'font-size': 16, 'font-weight': 800, fill: '#d93a1f' }, pk);
+  const meter2 = S('text', { x: 20, y: 324, 'font-size': 13, fill: '#9aa6b2' }, pk);
+  const box = (x, y, w, h, fill, txt, tc) => {
+    S('rect', { x, y, width: Math.max(1, w), height: h, fill, stroke: '#22313f', 'stroke-width': .5 }, rowsG);
+    if (txt && w > 30) S('text', { x: x + 6, y: y + h / 2 + 5, 'font-size': 12, 'font-weight': 700, fill: tc || '#fff', text: txt }, rowsG);
+  };
+  const steps2 = [
+    { zh: '按批内最大长度 padding：每行都要补到 1200。实际 token 2500，占位 4800，48% 的格子是泡沫，还要照样过 attention 和 MLP。', en: 'Pad to the batch max: every row is padded to 1200. 2500 real tokens occupy 4800 slots; 48% is foam that still runs through attention and the MLP.' },
+    { zh: '按固定 seq_len = 2048 padding（静态 shape 好编译，但更浪费）：8192 个格子只有 2500 个有用，浪费 69%。', en: 'Pad to a fixed seq_len = 2048 (static shapes compile nicely but waste more): only 2500 of 8192 slots are useful, 69% wasted.' },
+    { zh: 'Concat-and-chunk 打包：文档用 EOS 首尾相接，按 2048 切。row 0 塞满（doc 2 被切成两段），row 1 接着装后面的文档。padding ≈ 0。', en: 'Concat-and-chunk packing: documents are joined with EOS and cut every 2048. Row 0 is full (doc 2 is split across rows), and row 1 keeps filling with later documents. Padding ≈ 0.' },
+    { zh: '文档 mask：打包后要让每篇文档只看自己。row 0 的 attention 是块对角的下三角（varlen / cu_seqlens），position id 在每篇文档起点归零。', en: 'Document mask: after packing, each document must only see itself. Row 0’s attention is block-diagonal lower-triangular (varlen / cu_seqlens), and position ids restart at each document.' }
+  ];
+  const r2 = i => {
+    const en = FA.lang() === 'en';
+    while (rowsG.firstChild) rowsG.firstChild.remove();
+    title2.textContent = [en ? 'pad to batch max (1200)' : '按批内最大长度 pad（1200）', en ? 'pad to fixed seq_len (2048)' : '按固定 seq_len pad（2048）', en ? 'packing: concat + chunk to 2048' : '打包：拼接后按 2048 切块', en ? 'packed row 0 + document attention mask' : '打包后的 row 0 + 文档 attention mask'][i];
+    if (i < 2) {
+      const P = i === 0 ? 1200 : 2048;
+      L.forEach((l, k) => {
+        const y = 52 + k * 52;
+        S('text', { x: 20, y: y + 22, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'row ' + k }, rowsG);
+        box(RX, y, l * K2, 34, cols[k], 'doc ' + k + ' · ' + l);
+        box(RX + l * K2, y, (P - l) * K2, 34, 'url(#hatch)', P - l > 150 ? 'pad ' + (P - l) : '', '#5b6570');
+      });
+      const used = 2500, slots = 4 * P;
+      meter.textContent = (en ? 'padding waste = 1 − 2500 / ' : 'padding 浪费 = 1 − 2500 / ') + slots + ' = ' + Math.round((1 - used / slots) * 100) + '%';
+      meter.setAttribute('fill', '#d93a1f');
+      meter2.textContent = en ? 'Every hatched slot still costs FLOPs and memory' : '每个斜线格子照样耗算力和显存';
+    } else if (i === 2) {
+      const stream = [];
+      L.forEach((l, k) => { stream.push([l, cols[k], 'doc ' + k]); stream.push([1, '#d93a1f', '']); });
+      stream.push([1700, '#7a3fd1', en ? 'next docs…' : '后续文档…']);
+      let pos = 0; const eos = [];
+      stream.forEach(([l, c, t]) => {
+        let rem = l;
+        while (rem > 0) {
+          const row = Math.floor(pos / 2048), inRow = pos % 2048, take = Math.min(rem, 2048 - inRow);
+          if (row < 2) { if (c === '#d93a1f') eos.push([RX + inRow * K2 - 2, 56 + row * 70]); else box(RX + inRow * K2, 60 + row * 70, take * K2, 40, c, t); }
+          rem -= take; pos += take;
+        }
+      });
+      eos.forEach(([ex, ey]) => S('rect', { x: ex, y: ey, width: 5, height: 48, rx: 1, fill: '#d93a1f' }, rowsG));
+      [0, 1].forEach(r => S('text', { x: 20, y: 86 + r * 70, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'row ' + r }, rowsG));
+      S('text', { x: RX, y: 212, 'font-size': 12, fill: '#d93a1f', text: en ? 'red slivers = EOS separators' : '红色细条 = EOS 分隔符' }, rowsG);
+      meter.textContent = en ? 'padding waste ≈ 0% (only EOS tokens)' : 'padding 浪费 ≈ 0%（只多了 EOS）';
+      meter.setAttribute('fill', '#15803d');
+      meter2.textContent = en ? 'Same 2500 tokens: 2 rows instead of 4 rows of 1200 or 2048' : '同样 2500 token：2 行，而不是 4 行 1200 或 2048';
+    } else {
+      // row 1 segments: doc0 200, doc1 700, doc2 first 1148 (EOS ignored for simplicity)
+      const segsR = [[200, cols[0]], [700, cols[1]], [1148, cols[2]]];
+      let p = 0;
+      segsR.forEach(([l, c], k) => { box(RX + p * K2, 52, l * K2, 30, c, 'doc ' + k); p += l; });
+      // mask matrix
+      const MX = 300, MY = 100, MS = 170, n = 2048;
+      S('rect', { x: MX, y: MY, width: MS, height: MS, fill: 'none', stroke: '#9aa6b2' }, rowsG);
+      let q = 0;
+      segsR.forEach(([l, c]) => {
+        const a = MX + q / n * MS, b = MY + q / n * MS, s = l / n * MS;
+        S('path', { d: `M${a} ${b} L${a} ${b + s} L${a + s} ${b + s} Z`, fill: c, 'fill-opacity': .8 }, rowsG);
+        q += l;
+      });
+      S('text', { x: MX + MS + 16, y: MY + 30, 'font-size': 13, fill: 'currentColor', text: en ? 'query ↓  ×  key →' : 'query ↓ × key →' }, rowsG);
+      S('text', { x: MX + MS + 16, y: MY + 58, 'font-size': 13, fill: 'currentColor', text: en ? 'coloured = allowed (causal, same doc)' : '有色 = 允许（因果且同文档）' }, rowsG);
+      S('text', { x: MX + MS + 16, y: MY + 86, 'font-size': 13, fill: 'currentColor', text: en ? 'blank = masked (other doc / future)' : '空白 = 屏蔽（别的文档或未来）' }, rowsG);
+      S('text', { x: MX + MS + 16, y: MY + 114, 'font-size': 12, fill: '#9aa6b2', style: 'font-family:var(--mono)', text: 'cu_seqlens = [0, 200, 900, 2048]' }, rowsG);
+      S('text', { x: MX + MS + 16, y: MY + 138, 'font-size': 12, fill: '#9aa6b2', style: 'font-family:var(--mono)', text: 'pos_ids = 0..199, 0..699, 0..1147' }, rowsG);
+      meter.textContent = en ? 'Packing without this mask = documents leak into each other' : '打包却不加这个 mask = 文档之间互相串味';
+      meter.setAttribute('fill', '#d93a1f');
+      meter2.textContent = en ? 'FlashAttention varlen computes only the coloured blocks' : 'FlashAttention varlen 只计算有色的块';
+    }
+  };
+  FA.player('#a2', { steps: steps2, render: r2, interval: 4200 });
+}
+</script>
+</body>
+</html>

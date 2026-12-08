@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>激活重计算 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .cr{transition:fill .4s,fill-opacity .4s,stroke .4s,opacity .4s,height .4s,y .4s}
+#a1 .fade{transition:opacity .5s}
+#a1 .hide{opacity:0}
+#a1 .cur{transform-origin:0 0;transition:transform .8s cubic-bezier(.4,.1,.2,1),opacity .4s}
+#a1 .mem{transition:width .6s}
+</style>
+</head>
+<body data-topic="recompute">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">一条 12 道工序的流水线。按老规矩，每道工序做完都把一箱<b>半成品</b>（激活值）存进仓库，因为返修（反向传播）时要对照它找问题。返修是倒着来的，从第 12 道开始，所以在返修刚开始那一刻，12 箱半成品全堆在仓库里：这就是显存峰值。</p>
+    <p class="zh">仓库主管想了个办法：只在第 4、第 8 道后各留一箱，贴上黄色<b>检查点</b>标签，其他箱子做完就扔。返修到第 9–12 道时，从第 8 道的检查点重新<b>现做一遍</b>这几道工序，拿到半成品就返修，修完再扔，然后对下一段如法炮制。</p>
+    <p class="zh">仓库里最多只有“几个检查点 + 一段的半成品”，12 箱变 7 箱；代价是前向多做一遍，总工时约多 1/3。工人本来就空闲着等料，多干点活换仓库空间，通常很划算。</p>
+    <p class="en">A line with 12 stations. By the old rule every station stores a crate of <b>work-in-progress</b> (activations) after it finishes, because rework (backward) needs it for comparison. Rework runs in reverse, starting at station 12, so the moment rework begins all 12 crates are in the warehouse: that's the memory peak.</p>
+    <p class="en">The warehouse supervisor has an idea: keep only one crate after station 4 and one after station 8, each with a yellow <b>checkpoint</b> tag, and throw the rest away. When rework reaches stations 9–12, <b>remake</b> those stations starting from the station-8 checkpoint, rework them with the fresh crates, throw them away, and repeat for the next segment.</p>
+    <p class="en">The warehouse never holds more than “a few checkpoints + one segment of WIP”: 7 crates instead of 12. The cost is running the forward pass again, roughly 1/3 more work. The workers often have spare compute anyway, so trading their time for warehouse space is usually a good deal.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">训练</span><span class="en">Training</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">每道工序后的一箱半成品</span><span class="en">A crate of WIP after each station</span></td><td><span class="zh">每层激活值</span><span class="en">Per-layer activations</span></td><td><span class="zh">反向算梯度要用</span><span class="en">Needed to compute gradients</span></td></tr>
+      <tr><td><span class="zh">返修倒着来</span><span class="en">Rework runs backwards</span></td><td><span class="zh">反向从最后一层开始</span><span class="en">Backward starts at the last layer</span></td><td><span class="zh">反向开始时显存最高</span><span class="en">Peak memory at backward start</span></td></tr>
+      <tr><td><span class="zh">黄色检查点箱</span><span class="en">Yellow checkpoint crate</span></td><td>Checkpoint<span class="zh">（段输入）</span><span class="en"> (segment input)</span></td><td><span class="zh">唯一常驻的激活</span><span class="en">The only resident activations</span></td></tr>
+      <tr><td><span class="zh">做完就扔</span><span class="en">Throw away after making</span></td><td><span class="zh">前向不保存中间激活</span><span class="en">Forward keeps no intermediates</span></td><td><span class="zh">省显存</span><span class="en">Saves memory</span></td></tr>
+      <tr><td><span class="zh">返修时现做一遍</span><span class="en">Remake during rework</span></td><td><span class="zh">反向前重跑该段前向</span><span class="en">Re-run the segment's forward before its backward</span></td><td><span class="zh">全量重算约多 33% 计算</span><span class="en">Full recompute ≈ +33% compute</span></td></tr>
+      <tr><td><span class="zh">每 K 道工序留一箱</span><span class="en">One crate every K stations</span></td><td><span class="zh">检查点间隔 K</span><span class="en">Checkpoint interval K</span></td><td><span class="zh">峰值 ≈ N/K + K，K ≈ √N 最优</span><span class="en">Peak ≈ N/K + K, best near K ≈ √N</span></td></tr>
+      <tr><td><span class="zh">只扔“又大又好做”的那部分</span><span class="en">Throw only the big-but-cheap part</span></td><td><span class="zh">选择性重计算（注意力 softmax/dropout）</span><span class="en">Selective recompute (attention softmax/dropout)</span></td><td><span class="zh">省大头显存，只多几个百分点计算</span><span class="en">Big memory saving for a few % compute</span></td></tr>
+      <tr><td><span class="zh">设备忙了，但产量没变</span><span class="en">Machines busier, output unchanged</span></td><td><span class="zh">MFU 下降，HFU 不降</span><span class="en">MFU drops, HFU doesn't</span></td><td><span class="zh">重算的 FLOPs 不算有效产出</span><span class="en">Recomputed FLOPs aren't useful output</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：只留检查点，返修时现做</span><span class="en">Animation: keep checkpoints, remake during rework</span></h2>
+  <p class="zh">12 层，每 4 层一个检查点。紫色箱 = 存着的激活，黄色 = 检查点，虚线 = 重算出来的临时激活。中间的条是仓库里的箱数。</p>
+  <p class="en">12 layers, a checkpoint every 4 layers. Purple crate = stored activation, yellow = checkpoint, dashed = temporary recomputed activation. The middle bar counts crates in the warehouse.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 430" role="img" aria-label="Activation checkpointing along a 12-layer line">
+      <defs>
+        <marker id="rah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+      </defs>
+      <line x1="40" y1="84" x2="866" y2="84" stroke="#9aa6b2" stroke-width="6" opacity=".5"/>
+      <g id="st"></g>
+      <g id="cur" class="cur"><path d="M0 0l-9 -14h18z" fill="#d93a1f"/><text id="curT" x="0" y="-20" text-anchor="middle" font-size="13" font-weight="700" fill="#d93a1f"></text></g>
+      <g id="memg"></g>
+      <g id="tl"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>激活重计算</b>（Activation Recomputation，又叫 Gradient Checkpointing）：前向时不保存（大部分）中间激活，只保存少数检查点；反向需要时从最近的检查点重跑前向把它们算回来。本质是<b>以时间换空间</b>。由于重跑的计算逻辑完全相同，结果可复现，不影响精度（dropout 需要恢复同一 RNG 状态，框架会处理）。</p>
+  <p class="en"><b>Activation recomputation</b> (also called gradient checkpointing): the forward pass does not keep (most) intermediate activations, only a few checkpoints; backward recomputes them from the nearest checkpoint when needed. It <b>trades time for space</b>. Since the recomputation is the same math, results are reproducible and accuracy is unaffected (dropout needs the same RNG state restored, which frameworks handle).</p>
+  <h3><span class="zh">代价模型</span><span class="en">Cost model</span></h3>
+  <p class="zh">设单层前向时间 t_f，反向 t_b ≈ 2·t_f，单层激活 a，共 N 层：</p>
+  <p class="en">Let one layer's forward take t_f, backward t_b ≈ 2·t_f, activation size a, N layers:</p>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">策略</span><span class="en">Strategy</span></th><th><span class="zh">激活峰值</span><span class="en">Activation peak</span></th><th><span class="zh">时间</span><span class="en">Time</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">不重算</span><span class="en">No recompute</span></td><td>N·a</td><td>N(t_f + t_b) = 3N·t_f</td></tr>
+      <tr><td><span class="zh">每 K 层一个检查点</span><span class="en">Checkpoint every K layers</span></td><td>(N/K)·a_ckpt + K·a</td><td><span class="zh">约 +33%（全部非检查点层都重算一次）</span><span class="en">about +33% (every non-checkpoint layer re-run once)</span></td></tr>
+      <tr><td><span class="zh">每层只存输入（Megatron full）</span><span class="en">Store only each layer's input (Megatron “full”)</span></td><td>N·2sbh + <span class="zh">一层完整激活</span><span class="en">one layer's full activations</span></td><td>4N·t_f → +33%</td></tr>
+      <tr><td><span class="zh">选择性重算（只重算注意力核心）</span><span class="en">Selective (only attention core)</span></td><td>N·34sbh <span class="zh">（去掉 5as²b 项）</span><span class="en">(drops the 5as²b term)</span></td><td><span class="zh">只多几个百分点 FLOPs（Korthikanti 等 2022）</span><span class="en">only a few % more FLOPs (Korthikanti et al. 2022)</span></td></tr>
+    </tbody>
+  </table></div>
+  <div class="formula">peak(K) ≈ N/K + K &nbsp;→ &nbsp;min at K = √N &nbsp;(N=12: K≈3–4, peak ≈ 7 vs 12)</div>
+  <h3><span class="zh">为什么在 Transformer 上特别划算</span><span class="en">Why it pays off for Transformers</span></h3>
+  <ul class="zh">
+    <li>层数深（GPT-3 96 层），存全部激活压力最大。</li>
+    <li>每层以 GEMM 为主，重算是“计算”而不是“搬运”，GPU 本来就擅长。</li>
+    <li>激活随 b·s 增长（注意力部分随 s²），长序列下远超参数；重算能把它压到很小。</li>
+    <li>公开数据：Megatron-LM 的论文（Korthikanti 等 2022）报告，选择性重算配合序列并行可把激活显存降到约 1/5，同时把重算带来的额外执行时间减少 90% 以上。</li>
+  </ul>
+  <ul class="en">
+    <li>Deep stacks (GPT-3 has 96 layers) make storing every activation the hardest.</li>
+    <li>Each layer is mostly GEMMs, so recompute adds compute, not data movement, which GPUs are good at.</li>
+    <li>Activations grow with b·s (the attention part with s²) and dwarf the parameters at long sequence lengths; recompute shrinks them a lot.</li>
+    <li>Public figure: the Megatron-LM paper (Korthikanti et al. 2022) reports that selective recompute plus sequence parallelism cuts activation memory about 5× while removing over 90% of the execution-time overhead of recomputation.</li>
+  </ul>
+  <h3><span class="zh">对指标的影响</span><span class="en">Effect on metrics</span></h3>
+  <p class="zh">MFU 的分子是模型本身的 FLOPs（不含重算），时间变长 → <b>MFU 下降</b>；HFU 把重算的 FLOPs 也算进去，<b>基本不变</b>。所以评价重算要看 Goodput：省出的显存能否换来更大的 micro-batch、更长的序列或更少的梯度累积。</p>
+  <p class="en">MFU's numerator is the model's own FLOPs (no recompute), and time goes up, so <b>MFU drops</b>. HFU counts the recomputed FLOPs too and <b>stays about the same</b>. Judge recompute by goodput: does the freed memory buy a bigger micro-batch, longer sequences or less gradient accumulation?</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：7B 模型、s = 2048、b = 1</span><span class="en">Example: 7B model, s = 2048, b = 1</span></h2>
+  <p class="zh">h = 4096，L = 32，a = 32。按 <code>sbh(34 + 5as/h)</code>：每层完整激活 ≈ 2048·4096·114 B ≈ 0.96 GB。</p>
+  <p class="en">h = 4096, L = 32, a = 32. Using <code>sbh(34 + 5as/h)</code>: full activations per layer ≈ 2048·4096·114 B ≈ 0.96 GB.</p>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">策略</span><span class="en">Strategy</span></th><th><span class="zh">算式</span><span class="en">Arithmetic</span></th><th class="num"><span class="zh">激活</span><span class="en">Activations</span></th><th class="num"><span class="zh">计算</span><span class="en">Compute</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">不重算</span><span class="en">None</span></td><td>32 × 0.96 GB</td><td class="num">≈ 30.6 GB</td><td class="num">1.00×</td></tr>
+      <tr><td><span class="zh">选择性（不存注意力矩阵）</span><span class="en">Selective (no attention matrix)</span></td><td>32 × 2048·4096·34 B</td><td class="num">≈ 9.1 GB</td><td class="num"><span class="zh">略高于</span><span class="en">slightly above</span> 1.0×</td></tr>
+      <tr><td><span class="zh">每层只存输入</span><span class="en">Store layer inputs only</span></td><td>32 × 2·2048·4096 B + 0.96 GB</td><td class="num">≈ 1.5 GB</td><td class="num">≈ 1.33×</td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">省下的约 29 GB 可以把 micro-batch 从 1 提到 8 左右，GEMM 更大更高效，往往抵消掉一部分 33% 的重算开销。</p>
+  <p class="en">The ~29 GB saved could raise the micro-batch from 1 to around 8; bigger GEMMs run more efficiently and often win back part of the 33% recompute cost.</p>
+  <pre><code>import torch.utils.checkpoint as cp
+
+class Block(nn.Module):
+    def forward(self, x):
+        return x + self.mlp(self.ln2(x + self.attn(self.ln1(x))))
+
+class Model(nn.Module):
+    def forward(self, x):
+        for i, blk in enumerate(self.blocks):
+            if self.training and i % self.ckpt_every == 0:   # K = ckpt_every
+                x = cp.checkpoint(blk, x, use_reentrant=False)  # keep only x; recompute blk in backward
+            else:
+                x = blk(x)
+        return x
+
+# HF models: model.gradient_checkpointing_enable()
+# DeepSpeed: "activation_checkpointing": {"partition_activations": true,
+#            "cpu_checkpointing": true, "number_checkpoints": 4}</code></pre>
+  <p class="zh">调优流程：先测无重算的基线（每步时间、峰值显存）；从 K = 8 往下试 8 → 4 → 2，找满足显存约束且时间最少的 K；用 profiler 检查重算是否造成 GPU 空等。</p>
+  <p class="en">Tuning flow: measure a no-recompute baseline (step time, peak memory); try K = 8 → 4 → 2 and pick the fastest K that fits memory; check with a profiler that recompute doesn't leave the GPU idle.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>以为重算影响精度。</b>同样的计算再做一遍，结果一致；只要 RNG 状态（dropout）被正确恢复。</li>
+    <li><b>只看显存下降就说优化成功。</b>要看省出的显存有没有换成吞吐（更大 batch / 更长序列）。</li>
+    <li><b>用重算解决模型状态 OOM。</b>重算只减激活；参数、梯度、优化器状态要靠 ZeRO/FSDP/Offload。</li>
+    <li><b>所有层一律全量重算。</b>先用选择性重算或较大的 K，常常就够了，开销小得多。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Thinking recompute hurts accuracy.</b> It's the same math again with identical results, as long as RNG state (dropout) is restored.</li>
+    <li><b>Calling it a win because memory dropped.</b> Check that the memory was turned into throughput (bigger batch / longer sequence).</li>
+    <li><b>Using recompute for a model-state OOM.</b> It only shrinks activations; params, grads and optimizer states need ZeRO/FSDP/offload.</li>
+    <li><b>Full recompute on every layer by default.</b> Selective recompute or a larger K is often enough and much cheaper.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：全量重算为什么大约多 33% 的时间？</span><span class="en">Interview: why does full recompute cost about 33% more time?</span></summary><div>
+    <p class="zh">反向约是前向的 2 倍，一步 ≈ 1（前向）+ 2（反向）= 3。重算相当于反向前再做一次前向，变成 1 + 1 + 2 = 4，4/3 ≈ 1.33。实际常在 20–40% 之间，取决于重算能否和其他工作重叠。</p>
+    <p class="en">Backward costs about twice the forward, so a step ≈ 1 (fwd) + 2 (bwd) = 3. Recompute adds another forward before backward: 1 + 1 + 2 = 4, and 4/3 ≈ 1.33. In practice it lands around 20–40%, depending on overlap.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：重计算和 ZeRO 是什么关系？MFU 会怎样？</span><span class="en">Interview: how does recompute relate to ZeRO, and what happens to MFU?</span></summary><div>
+    <p class="zh">互补：ZeRO 切模型状态，重算压激活，两者常一起用（DeepSpeed 里还能 partition_activations、cpu_checkpointing）。重算后 MFU 下降（模型 FLOPs 不变、时间变长），HFU 基本不变。</p>
+    <p class="en">They are complementary: ZeRO shards model states, recompute squeezes activations, and they are often used together (DeepSpeed can also partition_activations and cpu_checkpointing). With recompute MFU drops (same model FLOPs, longer time) while HFU stays about the same.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">不囤半成品：只留几箱贴黄标签的检查点，返修时从最近的检查点现做一遍，多 1/3 工时换大半个仓库。</p>
+  <p class="en">Don't stockpile WIP: keep a few yellow-tagged checkpoints and remake from the nearest one during rework; about 1/3 more work buys back most of the warehouse.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="memory-breakdown,flash-attention,zero,fsdp,offload,mfu,sequence-parallel"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/1604.06174">Training Deep Nets with Sublinear Memory Cost</a> — Chen et al., 2016</li><li><a href="https://arxiv.org/abs/2205.05198">Reducing Activation Recomputation in Large Transformer Models</a> — Korthikanti et al. (NVIDIA), 2022</li><li><a href="https://docs.pytorch.org/docs/stable/checkpoint.html">torch.utils.checkpoint</a> — PyTorch docs</li><li>PaLM: Scaling Language Modeling with Pathways (MFU vs HFU) — Chowdhery et al. (Google), 2022</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const L = (zh, en) => FA.lang() === 'en' ? en : zh;
+  const st = document.getElementById('st');
+  const SX = j => 40 + j * 64;          // j = 0 is the input, 1..12 are layers
+  const crates = [];
+  for (let j = 0; j <= 12; j++) {
+    const x = SX(j);
+    S('rect', { x, y: 62, width: 50, height: 44, rx: 6, fill: j === 0 ? '#22313f' : '#b45309', opacity: j === 0 ? 1 : .9 }, st);
+    S('text', { x: x + 25, y: 89, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#fff', text: j === 0 ? 'IN' : 'L' + j }, st);
+    crates.push(S('rect', { class: 'cr', x: x + 5, y: 120, width: 40, height: 34, rx: 3, fill: '#7a3fd1', stroke: '#7a3fd1', 'stroke-width': 2 }, st));
+  }
+  const cur = document.getElementById('cur'), curT = document.getElementById('curT');
+  // memory meter
+  const memg = document.getElementById('memg');
+  const MX = 200, MU = 40;
+  const memLab = S('text', { x: 190, y: 214, 'text-anchor': 'end', 'font-size': 13, 'font-weight': 700, fill: 'currentColor' }, memg);
+  for (let u = 0; u < 13; u++) S('rect', { x: MX + u * MU, y: 198, width: MU - 2, height: 24, fill: 'currentColor', opacity: .07 }, memg);
+  const memBar = S('rect', { class: 'mem', x: MX, y: 198, width: 0, height: 24, fill: '#7a3fd1', opacity: .85 }, memg);
+  const peak = S('line', { x1: 0, y1: 190, x2: 0, y2: 230, stroke: '#d93a1f', 'stroke-width': 3 }, memg);
+  const peakT = S('text', { x: 0, y: 245, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: '#d93a1f' }, memg);
+  const memN = S('text', { x: 734, y: 215, 'font-size': 14, 'font-weight': 700, fill: 'currentColor' }, memg);
+  // timeline
+  const tl = document.getElementById('tl'), TX = 200, TU = 12.5;
+  const rowLab = [], rows = [];
+  const bar = (g, a, b, y, col, lab, dash) => {
+    S('rect', { x: TX + a * TU, y, width: (b - a) * TU - 1, height: 26, rx: 3, fill: col, opacity: dash ? .55 : .9, stroke: dash ? '#d93a1f' : 'none', 'stroke-dasharray': dash ? '4 3' : '' }, g);
+    if (lab) S('text', { x: TX + (a + b) / 2 * TU, y: y + 18, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: '#fff', text: lab }, g);
+  };
+  [[0, '不重算', 'no recompute'], [1, '每 4 层检查点', 'ckpt every 4'], [2, '选择性重算', 'selective']].forEach(([r, zh, en]) => {
+    const y = 280 + r * 46, g = S('g', { class: 'fade' }, tl);
+    const t = S('text', { x: 190, y: y + 18, 'text-anchor': 'end', 'font-size': 12, 'font-weight': 700, fill: 'currentColor' }, g); t.zh = zh; t.en = en; rowLab.push(t);
+    if (r === 0) { bar(g, 0, 12, y, '#1d5fd6', 'F'); bar(g, 12, 36, y, '#15803d', 'B'); S('text', { x: TX + 36 * TU + 8, y: y + 18, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: '36 = 1.00×' }, g); }
+    if (r === 1) { bar(g, 0, 12, y, '#1d5fd6', 'F'); for (let s = 0; s < 3; s++) { bar(g, 12 + s * 12, 16 + s * 12, y, '#ffc400', 'F′', true); bar(g, 16 + s * 12, 24 + s * 12, y, '#15803d', 'B'); } }
+    if (r === 2) { bar(g, 0, 12, y, '#1d5fd6', 'F'); bar(g, 12, 13, y, '#ffc400', '', true); bar(g, 13, 37, y, '#15803d', 'B'); S('text', { x: TX + 37 * TU + 8, y: y + 18, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: '≈ 37 ≈ 1.03×' }, g); }
+    rows.push(g);
+  });
+  // state per step: crate states for j=0..12: 0 none, 1 stored, 2 ckpt, 3 temp recomputed, 4 small (selective)
+  const C = (fn) => Array.from({ length: 13 }, (_, j) => fn(j));
+  const ck = j => j === 0 || j === 4 || j === 8;
+  const SS = [
+    { c: C(j => 1), cur: 12, dir: 'F', mem: 13, pk: 13 },
+    { c: C(j => j <= 8 ? 1 : 0), cur: 9, dir: 'B', mem: 9, pk: 13 },
+    { c: C(j => ck(j) ? 2 : 0), cur: 12, dir: 'F', mem: 3, pk: 3 },
+    { c: C(j => ck(j) ? 2 : (j >= 9 ? 3 : 0)), cur: 12, dir: 'F′', mem: 7, pk: 7 },
+    { c: C(j => (j === 0 || j === 4) ? 2 : (j >= 5 && j <= 8 ? 3 : 0)), cur: 8, dir: 'F′', mem: 6, pk: 7 },
+    { c: C(j => j === 0 ? 2 : (j >= 1 && j <= 3 ? 3 : 0)), cur: 1, dir: 'B', mem: 4, pk: 7 },
+    { c: C(j => ck(j) ? 2 : 0), cur: -1, dir: '', mem: 3, pk: 7 },
+    { c: C(j => j === 0 ? 1 : 4), cur: -1, dir: '', mem: 4.6, pk: 4.6 }
+  ];
+  const steps = [
+    { zh: '普通前向：每道工序做完都把一箱半成品（激活）存进仓库，做到 L12 时仓库里有 13 箱（含输入）。', en: 'Normal forward: every station stores a crate of WIP (activations); by L12 the warehouse holds 13 crates (input included).' },
+    { zh: '普通反向：从 L12 倒着返修，用完一箱才能扔一箱。峰值出现在反向刚开始，所有箱子都在。', en: 'Normal backward: rework runs from L12 backwards and a crate can only go once used. The peak is at the start of backward, with every crate present.' },
+    { zh: '开启检查点：前向时只留 IN、L4、L8 三箱（黄色检查点），其余做完就扔。仓库只剩 3 箱。', en: 'With checkpointing: forward keeps only IN, L4 and L8 (yellow checkpoints) and throws the rest away. Only 3 crates remain.' },
+    { zh: '返修 L9–L12 前：从 L8 检查点重跑这一段前向（F′），现做出 4 箱临时半成品（虚线）。仓库 3 + 4 = 7 箱，这就是新的峰值。', en: 'Before reworking L9–L12: re-run that segment forward (F′) from the L8 checkpoint, producing 4 temporary crates (dashed). 3 + 4 = 7 crates: the new peak.' },
+    { zh: '这段修完就扔，L8 检查点也用完了。接着从 L4 检查点重算 L5–L8，再返修。', en: 'That segment is reworked and thrown away, and the L8 checkpoint is used up. Next, recompute L5–L8 from the L4 checkpoint and rework them.' },
+    { zh: '最后一段从输入 IN 重算 L1–L3 并返修。全程峰值 7 箱，而不是 13 箱：一般地，峰值 ≈ N/K + K，K ≈ √N 时最小。', en: 'Last segment: recompute L1–L3 from IN and rework. The peak was 7 crates instead of 13; in general peak ≈ N/K + K, smallest near K ≈ √N.' },
+    { zh: '代价：每段反向前都多做一次前向（黄色 F′）。前向 1 + 重算 1 + 反向 2 = 4，比原来的 3 多约 33%。', en: 'The cost: each segment runs forward once more before its backward (yellow F′). Forward 1 + recompute 1 + backward 2 = 4, about 33% more than 3.' },
+    { zh: '选择性重算：每层只扔“又大又好做”的注意力矩阵（softmax/dropout，s² 项），其余照存。以 7B、s=2048 为例箱子变成 34/114 ≈ 30%，只多几个百分点计算。', en: 'Selective recompute: each layer drops only the big-but-cheap attention matrix (softmax/dropout, the s² term) and keeps the rest. For 7B at s=2048 crates shrink to 34/114 ≈ 30%, for only a few % more compute.' }
+  ];
+  const render = i => {
+    const s = SS[i];
+    crates.forEach((r, j) => {
+      const v = s.c[j];
+      r.style.opacity = v === 0 ? 0.12 : 1;
+      r.setAttribute('fill', v === 2 ? '#ffc400' : '#7a3fd1');
+      r.setAttribute('stroke', v === 2 ? '#b45309' : (v === 0 ? '#9aa6b2' : '#7a3fd1'));
+      r.setAttribute('fill-opacity', v === 3 ? .35 : (v === 0 ? 0 : 1));
+      r.setAttribute('stroke-dasharray', v === 3 || v === 0 ? '4 3' : '');
+      r.setAttribute('height', v === 4 ? 11 : 34); r.setAttribute('y', v === 4 ? 143 : 120);
+    });
+    cur.classList.toggle('hide', s.cur < 0);
+    if (s.cur >= 0) cur.style.transform = `translate(${SX(s.cur) + 25}px, 56px)`;
+    curT.textContent = s.dir === 'F' ? L('前向', 'forward') : s.dir === 'B' ? L('反向', 'backward') : s.dir === 'F′' ? L('重算 F′', 'recompute F′') : '';
+    memLab.textContent = L('仓库里的箱数', 'Crates stored');
+    memBar.setAttribute('width', s.mem * MU - 2);
+    memN.textContent = (Math.round(s.mem * 10) / 10) + ' / 13';
+    const px = MX + s.pk * MU - 1;
+    peak.setAttribute('x1', px); peak.setAttribute('x2', px); peakT.setAttribute('x', px);
+    peakT.textContent = L('峰值 ', 'peak ') + (Math.round(s.pk * 10) / 10);
+    rows[0].classList.toggle('hide', i < 6); rows[1].classList.toggle('hide', i < 6); rows[2].classList.toggle('hide', i < 7);
+    rowLab.forEach(t => t.textContent = L(t.zh, t.en));
+  };
+  S('text', { x: TX + 48 * TU + 8, y: 280 + 46 + 18, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: '48 = 1.33×' }, rows[1]);
+  FA.player('#a1', { steps, render, interval: 3000 });
+}
+</script>
+</body>
+</html>

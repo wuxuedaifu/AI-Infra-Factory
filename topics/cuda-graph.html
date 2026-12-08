@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CUDA Graph · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .bar,#a1 .fade{transition:opacity .35s}
+#a1 .hide{opacity:0}
+</style>
+</head>
+<body data-topic="cuda-graph">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">每天早上，工长都要站在发单窗口，把同样的 30 张小工单<b>一张一张</b>念给车间听。每张单车间几微秒就干完，可念一张就要好几微秒，车间大部分时间在等他念下一张。</p>
+    <p class="zh">工程师说：这套流程天天一样，不如<b>录下来</b>。第一天工长照常念一遍，但这次车间不开工，只有录音机在录（<b>Capture</b>）；录好的带子拿去<b>剪辑定版</b>（<b>Instantiate</b>），以后每天只要<b>按一下播放键</b>（<b>Replay</b>），车间就按带子把 30 道工序连着干完。工长从念 30 次变成按 1 次。</p>
+    <p class="zh">带子有脾气。录音里说的是“去 A-17 号货架取料，放到 B-3 号货架”——<b>货架编号是写死的</b>。所以新原料必须先搬到 A-17（<code>static_input.copy_()</code>），成品也只会出现在 B-3。录的时候原料筐是 8 格的，换成 16 格的筐，带子就不对了，得为每种筐<b>各录一盘</b>（shape bucket）。录音时也不许中途打电话问老板（<code>.item()</code>、同步），而且要先让工人<b>热身</b>一遍，否则会把“第一次找工具”的动作也录进去。每盘带子还会<b>独占几排货架</b>（私有内存池）。</p>
+    <p class="en">Every morning the foreman stands at the order window and reads out the same 30 small work orders <b>one at a time</b>. Each job takes the shop a few microseconds, but each reading also takes a few microseconds, so the shop mostly waits for the next order.</p>
+    <p class="en">The engineer says: this routine never changes, so <b>record it</b>. On day one the foreman reads it once, but the shop doesn't work; only the recorder runs (<b>capture</b>). The tape is <b>edited into a final cut</b> (<b>instantiate</b>), and from then on you just <b>press play</b> (<b>replay</b>) and the shop runs all 30 steps back to back. The foreman goes from 30 readings to 1 button press.</p>
+    <p class="en">The tape is picky. It says “take material from shelf A-17, put the result on shelf B-3”: <b>the shelf numbers are baked in</b>. So new material must first be moved to A-17 (<code>static_input.copy_()</code>), and results only ever appear on B-3. The tape was recorded with 8-slot baskets; switch to 16-slot baskets and it no longer fits, so you <b>record one tape per basket size</b> (shape buckets). No phoning the boss while recording (<code>.item()</code>, syncs), and the workers must <b>warm up</b> first, or “looking for tools the first time” gets recorded too. Each tape also <b>reserves its own shelves</b> (a private memory pool).</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>CUDA Graph</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">逐张念工单</span><span class="en">Reading orders one by one</span></td><td><span class="zh">逐个 kernel launch</span><span class="en">Per-kernel launches</span></td><td><span class="zh">K 个短 kernel = K 份 CPU 开销</span><span class="en">K short kernels = K CPU overheads</span></td></tr>
+      <tr><td><span class="zh">录音（车间不开工）</span><span class="en">Recording (shop doesn't run)</span></td><td>Stream capture → <code>cudaGraph_t</code></td><td><span class="zh">捕获期间工作只记录、不执行</span><span class="en">Work is recorded, not executed</span></td></tr>
+      <tr><td><span class="zh">剪辑定版</span><span class="en">Final cut</span></td><td>Instantiate → <code>cudaGraphExec_t</code></td><td><span class="zh">一次性成本，不计入稳态</span><span class="en">One-time cost, keep it out of steady state</span></td></tr>
+      <tr><td><span class="zh">按播放键</span><span class="en">Pressing play</span></td><td><code>cudaGraphLaunch</code> / <code>graph.replay()</code></td><td><span class="zh">一次提交整段 DAG</span><span class="en">One submission for the whole DAG</span></td></tr>
+      <tr><td><span class="zh">写死的货架编号</span><span class="en">Baked-in shelf numbers</span></td><td><span class="zh">固定虚拟地址</span><span class="en">Fixed virtual addresses</span></td><td><span class="zh">新输入要 copy 进 <code>static_input</code></span><span class="en">Copy new input into <code>static_input</code></span></td></tr>
+      <tr><td><span class="zh">每种筐录一盘</span><span class="en">One tape per basket size</span></td><td><span class="zh">静态 shape / Bucket</span><span class="en">Static shapes / buckets</span></td><td><span class="zh">batch、seq、dtype 变了就要另一张图</span><span class="en">New batch, seq or dtype needs another graph</span></td></tr>
+      <tr><td><span class="zh">录音时不许打电话</span><span class="en">No phone calls while recording</span></td><td><span class="zh">capture 内禁止 CPU-GPU 同步</span><span class="en">No CPU-GPU sync inside capture</span></td><td><span class="zh">CPU 逻辑 replay 时不会重跑</span><span class="en">CPU logic is not re-run on replay</span></td></tr>
+      <tr><td><span class="zh">带子独占的货架</span><span class="en">Shelves reserved by a tape</span></td><td><span class="zh">Graph 私有内存池</span><span class="en">Graph private memory pool</span></td><td><span class="zh">图越多，reserved 显存越高</span><span class="en">More graphs, more reserved memory</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：录一次，按一下</span><span class="en">Animation: record once, press one button</span></h2>
+  <p class="zh">8 个短 kernel（每个约 3 µs），CPU 每次提交约 8 µs。时间轴 0～100 µs，示意量级。</p>
+  <p class="en">8 short kernels (~3 µs each), ~8 µs of CPU per submission. Timeline 0–100 µs, illustrative orders of magnitude.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 450" role="img" aria-label="CUDA Graph capture and replay animation">
+      <g id="top"></g>
+      <g id="lanes"></g>
+      <g id="bars"></g>
+      <g id="bot"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh">CUDA Graph 把一段重复的 GPU 工作及其依赖捕获成<b>有向无环图</b>：节点是 kernel、memcpy、memset、event、host function、子图；边是依赖。实例化一次后，用一次 Graph Launch 重放整段。它<b>降低的是 Host 提交和 launch 开销</b>，不会让单个 kernel 的数学计算变快。</p>
+  <p class="en">A CUDA Graph captures a repeated chunk of GPU work and its dependencies as a <b>DAG</b>: nodes are kernels, memcpys, memsets, events, host functions or child graphs; edges are dependencies. After one instantiation, a single graph launch replays the whole thing. It <b>cuts host submission and launch overhead</b>; it does not make any single kernel compute faster.</p>
+  <div class="formula">Warmup → Capture → cudaGraph_t → Instantiate → cudaGraphExec_t → Replay ×N → Destroy</div>
+  <h3><span class="zh">为什么重放更便宜</span><span class="en">Why replay is cheaper</span></h3>
+  <div class="formula">T_normal = K · T_launch + T_gpu</div>
+  <div class="formula">T_graph = T_graph_launch + T_gpu + T_input_update</div>
+  <div class="formula">ΔT ≈ K · T_launch − T_graph_launch − T_input_update</div>
+  <p class="zh">口诀：<b>工作序列越重复、越细碎、越静态，CUDA Graph 越有价值。</b>如果是几个很长的大 GEMM，CPU 早已提前排好队，Graph 几乎没收益。</p>
+  <p class="en">Rule of thumb: <b>the more repetitive, fine-grained and static the work, the more a CUDA Graph helps.</b> For a few long GEMMs the CPU is already far ahead, and a graph gains almost nothing.</p>
+  <h3><span class="zh">六条约束</span><span class="en">Six constraints</span></h3>
+  <ul class="zh">
+    <li><b>固定虚拟地址：</b>replay 读写与 capture 时相同的地址。保留长期存活的 <code>static_input</code> / <code>static_output</code>，新数据 <code>copy_</code> 进去。</li>
+    <li><b>静态 shape 与布局：</b>不同 batch、序列长度或 dtype 通常需要不同的图。生产用有限 Bucket（batch 1/2/4/8，seq 128/256/512/1024），每个高频组合预热并缓存一张图。</li>
+    <li><b>capture 内不能 CPU-GPU 同步：</b><code>.item()</code> 会破坏捕获；CPU 工作 replay 时也不会重跑，所以 tokenizer、日志、I/O、Python 动态分支放在图外。</li>
+    <li><b>先 warmup：</b>首次执行可能触发 CUDA context 初始化、cuBLAS/cuDNN 算法选择、JIT、caching allocator 扩容、lazy 模块或通信器初始化。PyTorch 手工捕获前应在 side stream 上预热。</li>
+    <li><b>私有内存池：</b>为保证地址稳定，PyTorch 给每张图管理私有池；多张图各有池，reserved 显存会明显增加。只在生命周期不重叠且安全时共享池。</li>
+    <li><b>随机数与状态：</b>RNG 需 graph-safe 管理；Optimizer、GradScaler 等动态状态要单独验证。训练图比推理图更复杂，先从 forward 或重复 block 的部分捕获开始。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Fixed virtual addresses:</b> replay reads and writes the same addresses as capture. Keep long-lived <code>static_input</code> / <code>static_output</code> tensors and <code>copy_</code> new data in.</li>
+    <li><b>Static shapes and layouts:</b> a new batch, sequence length or dtype usually needs a new graph. Production uses a few buckets (batch 1/2/4/8, seq 128/256/512/1024), warming and caching one graph per hot combination.</li>
+    <li><b>No CPU-GPU sync during capture:</b> <code>.item()</code> breaks capture, and CPU work is not re-run on replay, so tokenizers, logging, I/O and dynamic Python branches stay outside.</li>
+    <li><b>Warm up first:</b> the first run may initialise the CUDA context, pick cuBLAS/cuDNN algorithms, JIT-compile, grow the caching allocator, or create lazy modules and communicators. In PyTorch, warm up on a side stream before capturing.</li>
+    <li><b>Private memory pools:</b> to keep addresses stable, PyTorch gives each graph its own pool. Many graphs means many pools and noticeably higher reserved memory. Share pools only when lifetimes don't overlap and it's safe.</li>
+    <li><b>RNG and state:</b> RNG must be managed graph-safely; optimizer, GradScaler and similar dynamic state need separate validation. Training graphs are harder than inference; start with the forward pass or a repeated block.</li>
+  </ul>
+  <h3><span class="zh">和其他手段的关系</span><span class="en">How it relates to other tools</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">手段</span><span class="en">Tool</span></th><th><span class="zh">解决什么</span><span class="en">Solves</span></th></tr></thead>
+    <tbody>
+      <tr><td>Kernel Fusion</td><td><span class="zh">把多个算子变成更少的 kernel，减少中间显存流量（改变计算图）</span><span class="en">Fewer kernels and less intermediate memory traffic (changes the graph)</span></td></tr>
+      <tr><td>CUDA Graph</td><td><span class="zh">让剩下的多个 kernel 以更低 Host 开销重放（改变提交方式）；可与融合叠加</span><span class="en">Replays the remaining kernels with less host overhead (changes how work is submitted); stacks with fusion</span></td></tr>
+      <tr><td><code>torch.compile(mode="reduce-overhead")</code></td><td><span class="zh">可能在合适条件下使用 CUDA Graph 相关优化，但不能理解为“必定完整使用 CUDA Graph”</span><span class="en">May use CUDA Graph optimisations when conditions allow; don't read it as “always a full CUDA Graph”</span></td></tr>
+      <tr><td><code>cudaGraphExecUpdate</code></td><td><span class="zh">拓扑不变、只改参数/地址时更新已实例化的图，避免重新实例化；不是“任意动态图”</span><span class="en">Updates an instantiated graph when topology is unchanged and only params/addresses change; not “any dynamic graph”</span></td></tr>
+      <tr><td><span class="zh">NCCL Graph Capture</span><span class="en">NCCL graph capture</span></td><td><span class="zh">NCCL 2.9+（CUDA 11.3+）可捕获 collective；所有 rank 必须一致地捕获并按相同顺序 replay，推荐一进程一 GPU</span><span class="en">NCCL 2.9+ (CUDA 11.3+) can capture collectives; all ranks must capture consistently and replay in the same order; one process per GPU is preferred</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：PyTorch 手工捕获</span><span class="en">Example: manual capture in PyTorch</span></h2>
+  <pre><code>import torch
+from torch import nn
+
+class Act(nn.Module):                       # 5 small kernels per call
+    def forward(self, x):
+        return 0.5 * x * (1 + torch.tanh(0.8 * x))   # mul, tanh, add, mul, mul
+
+model = nn.Sequential(*[Act() for _ in range(16)]).cuda().eval()   # K = 80 kernels
+static_input = torch.randn(32, 4096, device="cuda")     # the fixed "shelf A-17"
+
+# 1) warm up on a side stream (lazy init, allocator, cuBLAS handles)
+s = torch.cuda.Stream()
+s.wait_stream(torch.cuda.current_stream())
+with torch.cuda.stream(s), torch.no_grad():
+    for _ in range(5):
+        model(static_input)
+torch.cuda.current_stream().wait_stream(s)
+
+# 2) capture: kernels are recorded, not run
+g = torch.cuda.CUDAGraph()
+with torch.no_grad(), torch.cuda.graph(g):
+    static_output = model(static_input)                 # the fixed "shelf B-3"
+
+# 3) replay with new data: copy in, press play, read out
+real_input = torch.randn(32, 4096, device="cuda")
+static_input.copy_(real_input)
+g.replay()
+result = static_output.clone()</code></pre>
+  <p class="zh">算一笔账（示意数字）：16 层，每层 mul、tanh、add、mul、mul 共 5 个 kernel，K = 80。若每次 launch 的 CPU 开销约 8 µs、每个 kernel GPU 上约 3 µs：eager 的 CPU 提交约 80 × 8 = 640 µs，而 GPU 工作只有约 240 µs，明显 launch-bound；replay 时 CPU 只花约十微秒提交，端到端接近 240 µs 加一次输入 copy。若 capture + instantiate 花了 50 ms，每次省约 640 − 240 = 400 µs，<b>N* = 50 ms / 0.4 ms ≈ 125 次</b>回本；若为 8 个 batch bucket 各录一张，T_c 按 8 倍算。</p>
+  <p class="en">A back-of-envelope check (illustrative numbers): 16 layers of mul, tanh, add, mul, mul is 5 kernels each, so K = 80. With ~8 µs of CPU per launch and ~3 µs of GPU per kernel, eager submission costs ~80 × 8 = 640 µs while the GPU work is only ~240 µs: clearly launch-bound. On replay the CPU spends around ten microseconds, and end-to-end time approaches 240 µs plus one input copy. If capture + instantiate cost 50 ms and each call saves ~640 − 240 = 400 µs, <b>N* = 50 ms / 0.4 ms ≈ 125 calls</b> to break even; with 8 batch buckets, multiply T_c by 8.</p>
+  <p class="zh">测量时要把四组数字分开：capture + instantiate 时间、CPU submit time、CUDA Event 测的 GPU 时间、含输入 copy 和同步的端到端时间。Graph 能大幅降低 CPU submit，却不一定同比例降低 GPU Event 时间，这很正常。</p>
+  <p class="en">Report four numbers separately: capture + instantiate time, CPU submit time, GPU time from CUDA Events, and end-to-end time including the input copy and syncs. A graph can slash CPU submit time without cutting GPU event time by the same ratio; that's expected.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>replay 输出一直不变。</b>忘了把新数据 <code>copy_</code> 到 <code>static_input</code>，图在反复处理捕获时的旧数据。</li>
+    <li><b>replay 后非法内存访问。</b>静态输入/输出或捕获期张量被释放、内存被别的张量复用。图和静态 buffer 的生命周期必须一致。</li>
+    <li><b>指望 <code>empty_cache()</code> 压显存。</b>图的私有池在图存活期间一直被占用，<code>empty_cache()</code> 释放不了它。应减少并存的图、缩小捕获范围或安全地共享池。</li>
+    <li><b>拿 Graph 掩盖别的瓶颈。</b>长 GEMM、DataLoader、通信或输入 copy 主导时，Graph 收益很小。先用 Nsight Systems 证明 launch-bound。</li>
+    <li><b>以为单卡 launch 降了，All-Reduce 也优化了。</b>多卡要看每个 rank 的时间线。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Replay output never changes.</b> You forgot to <code>copy_</code> new data into <code>static_input</code>, so the graph keeps processing the captured data.</li>
+    <li><b>Illegal memory access after replay.</b> The static input/output or capture-time tensors were freed and their memory reused. Keep the graph and its static buffers alive together.</li>
+    <li><b>Counting on <code>empty_cache()</code> to save memory.</b> A graph's private pool stays reserved while the graph is alive, and <code>empty_cache()</code> cannot release it. Reduce concurrent graphs, capture less, or share pools safely.</li>
+    <li><b>Using graphs to hide other bottlenecks.</b> If long GEMMs, the DataLoader, communication or input copies dominate, the gain is small. Prove launch-bound with Nsight Systems first.</li>
+    <li><b>Assuming lower launch time also fixed All-Reduce.</b> On multiple GPUs, check every rank's timeline.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：为什么 Graph 需要固定内存地址？</span><span class="en">Interview: why do graphs need fixed addresses?</span></summary><div>
+    <p class="zh">实例化后的节点保存了捕获时的参数和虚拟地址，replay 按这些地址读写。所以框架会保留静态输入输出和图的私有内存池，新输入要先复制到静态 buffer。</p>
+    <p class="en">Instantiated nodes store the parameters and virtual addresses from capture, and replay reads and writes those addresses. So frameworks keep static inputs/outputs and a private pool, and new input must be copied into the static buffer first.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：Graph 和 Kernel Fusion 有什么区别？</span><span class="en">Interview: CUDA Graph vs kernel fusion?</span></summary><div>
+    <p class="zh">Fusion 减少 kernel 数和中间显存流量，改变的是计算图；Graph 降低一串现有 kernel 的提交开销，改变的是提交方式。二者可以叠加：先编译融合，warmup 后再捕获稳定的执行序列。</p>
+    <p class="en">Fusion reduces kernel count and intermediate memory traffic: it changes the computation. A graph cuts the submission cost of an existing kernel sequence: it changes how work is submitted. They stack: compile and fuse first, warm up, then capture the stable sequence.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：什么时候不该优先用 CUDA Graph？</span><span class="en">Interview: when should CUDA Graphs not be your first choice?</span></summary><div>
+    <p class="zh">shape/控制流高度动态、I/O 和数据加载主导、只有少量长 kernel、实例生命周期太短摊不平 capture 成本，或显存承受不了多个私有池时。</p>
+    <p class="en">When shapes or control flow are highly dynamic, I/O or data loading dominates, there are only a few long kernels, the instance lives too briefly to amortise capture, or memory can't afford several private pools.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">CUDA Graph 是把一整套工单录成带子：录一次、按一下就重放；但货架编号和筐的尺寸都写死在带子里。</p>
+  <p class="en">A CUDA Graph records the whole set of work orders onto a tape: record once, press play to replay; but shelf numbers and basket sizes are baked into the tape.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="eager-overhead,torch-compile,streams-async,runtime-ideas,continuous-batching"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://docs.pytorch.org/docs/stable/notes/cuda.html">CUDA semantics: CUDA Graphs (capture, warmup, memory pools)</a> — PyTorch</li><li><a href="https://docs.pytorch.org/docs/stable/generated/torch.cuda.CUDAGraph.html">torch.cuda.CUDAGraph API reference</a> — PyTorch</li><li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/">CUDA C++ Programming Guide (CUDA Graphs section)</a> — NVIDIA</li><li><a href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/">NCCL User Guide (CUDA Graph support)</a> — NVIDIA</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const C = '#4338ca';
+  const svg = document.querySelector('#a1 svg');
+  const top = document.getElementById('top'), lanes = document.getElementById('lanes'), barsG = document.getElementById('bars'), bot = document.getElementById('bot');
+  // foreman
+  S('circle', { cx: 52, cy: 46, r: 16, fill: '#ffc400' }, top);
+  S('rect', { x: 30, y: 64, width: 44, height: 28, rx: 8, fill: '#22313f' }, top);
+  S('text', { x: 52, y: 112, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'CPU' }, top);
+  // tape
+  const tape = S('rect', { x: 120, y: 24, width: 430, height: 84, rx: 12, fill: 'none', stroke: '#9aa6b2', 'stroke-width': 2, 'stroke-dasharray': '6 5' }, top);
+  const tapeLbl = S('text', { x: 132, y: 44, 'font-size': 13, 'font-weight': 700, fill: 'currentColor' }, top);
+  const nodes = [];
+  for (let k = 0; k < 8; k++) {
+    const nx = 136 + k * 51;
+    if (k < 7) S('path', { class: 'fade', d: `M${nx + 34} 76 h16`, stroke: C, 'stroke-width': 2 }, top);
+    const r = S('rect', { class: 'fade', x: nx, y: 60, width: 34, height: 32, rx: 5, fill: C }, top);
+    const t = S('text', { class: 'fade', x: nx + 17, y: 81, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#fff', text: 'ABCDEFGH'[k] }, top);
+    nodes.push([r, t]);
+  }
+  const playBtn = S('g', { class: 'fade' }, top);
+  S('circle', { cx: 518, cy: 42, r: 13, fill: '#d93a1f' }, playBtn);
+  S('path', { d: 'M513 35 l12 7 l-12 7 z', fill: '#fff' }, playBtn);
+  // shelves
+  const shelfIn = S('rect', { x: 600, y: 30, width: 284, height: 32, rx: 4, fill: '#9aa6b2', 'fill-opacity': .18, stroke: '#9aa6b2' }, top);
+  S('text', { x: 610, y: 51, 'font-size': 12, fill: 'currentColor', style: 'font-family:var(--mono)', text: 'static_input   @0x7f3a00' }, top);
+  S('rect', { x: 600, y: 72, width: 284, height: 32, rx: 4, fill: '#9aa6b2', 'fill-opacity': .18, stroke: '#9aa6b2' }, top);
+  S('text', { x: 610, y: 93, 'font-size': 12, fill: 'currentColor', style: 'font-family:var(--mono)', text: 'static_output  @0x7f3a80' }, top);
+  const newIn = S('g', { class: 'fade' }, top);
+  S('rect', { x: 760, y: 118, width: 124, height: 24, rx: 4, fill: '#ffc400' }, newIn);
+  S('text', { x: 822, y: 135, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: '#1b2026', text: 'new batch' }, newIn);
+  S('path', { d: 'M790 118 V66', stroke: '#d93a1f', 'stroke-width': 2.5 }, newIn);
+  S('path', { d: 'M784 72 l6 -8 l6 8', stroke: '#d93a1f', 'stroke-width': 2.5, fill: 'none' }, newIn);
+  // lanes
+  const X0 = 150, K = 7.2, x = t => X0 + t * K;
+  [['CPU', 162], ['GPU', 228]].forEach(([n, y]) => {
+    S('rect', { x: X0, y, width: 720, height: 40, rx: 4, fill: '#9aa6b2', opacity: .12 }, lanes);
+    S('text', { x: 20, y: y + 26, 'font-size': 15, 'font-weight': 700, fill: 'currentColor', text: n }, lanes);
+  });
+  S('path', { d: `M${X0} 282 H${x(100)}`, stroke: '#9aa6b2' }, lanes);
+  for (let t = 0; t <= 100; t += 20) {
+    S('path', { d: `M${x(t)} 278 v8`, stroke: '#9aa6b2' }, lanes);
+    S('text', { x: x(t), y: 302, 'text-anchor': 'middle', 'font-size': 12, fill: '#9aa6b2', text: t + ' µs' }, lanes);
+  }
+  const gpuNote = S('text', { x: x(50), y: 253, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#9aa6b2' }, lanes);
+  // bottom
+  const st1 = S('text', { x: 20, y: 336, 'font-size': 15, 'font-weight': 700, fill: 'currentColor' }, bot);
+  const st2 = S('text', { x: 20, y: 362, 'font-size': 14, fill: 'currentColor' }, bot);
+  const buckets = S('g', { class: 'fade' }, bot);
+  [1, 2, 4, 8, 16].forEach((b, k) => {
+    const bx = 20 + k * 172;
+    S('rect', { x: bx, y: 380, width: 160, height: 52, rx: 8, fill: 'none', stroke: b === 16 ? '#d93a1f' : C, 'stroke-width': 2, 'stroke-dasharray': b === 16 ? '5 4' : '' }, buckets);
+    S('text', { x: bx + 12, y: 401, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'graph[batch=' + b + ']' }, buckets);
+    S('text', { x: bx + 12, y: 422, 'font-size': 12, fill: b === 16 ? '#d93a1f' : '#9aa6b2', text: b === 16 ? 'not captured → eager' : '+ private pool' }, buckets);
+  });
+  // bar pool
+  const pool = [], labels = [];
+  const bar = (a, b, y, h, fill, delay) => {
+    let r = pool.find(p => !p.used);
+    if (!r) { r = { el: S('rect', { class: 'bar hide', rx: 2 }, barsG) }; pool.push(r); }
+    r.used = true;
+    Object.entries({ x: x(a), y, width: Math.max(1, (b - a) * K - 1), height: h, fill }).forEach(([k, v]) => r.el.setAttribute(k, v));
+    r.el.style.transitionDelay = (delay || 0) + 's';
+  };
+  const label = (t, xx, y, col) => labels.push(S('text', { x: xx, y, 'font-size': 12, 'font-weight': 700, fill: col || 'currentColor', class: 'bar hide', text: t }, barsG));
+  const eager = () => { for (let i = 0; i < 8; i++) { bar(8 * i, 8 * i + 5, 168, 28, '#a5b4fc', i * .15); bar(8 * i + 5, 8 * i + 8, 168, 28, C, i * .15); bar(8 * i + 8, 8 * i + 11, 234, 28, '#1d5fd6', i * .15 + .1); } };
+  const steps = [
+    { zh: 'Eager：CPU 为 8 个短 kernel 各提交一次（每次约 8 µs），GPU 每个只干约 3 µs，大部分时间在等下一张单。约 67 µs 才干完 24 µs 的活。', en: 'Eager: the CPU submits each of 8 short kernels separately (~8 µs each). The GPU works ~3 µs per kernel and mostly waits. 24 µs of work takes ~67 µs.' },
+    { zh: 'Capture：工长照常把 8 张单念一遍，但这次车间不开工——工作被录进图（cudaGraph_t），A→H 成为节点和依赖边。录音期间禁止 .item() 等同步，之前要先 warmup。', en: 'Capture: the foreman reads the 8 orders as usual, but the shop does not run. The work is recorded into a graph (cudaGraph_t): A→H become nodes and dependency edges. No .item() or syncs while recording; warm up beforehand.' },
+    { zh: 'Instantiate：带子剪辑定版为 cudaGraphExec_t（验证拓扑、准备资源）。这是一次性成本，可能是毫秒级，不能混进稳态延迟。', en: 'Instantiate: the tape becomes a final cut, cudaGraphExec_t (topology checked, resources prepared). A one-time cost, possibly milliseconds; keep it out of steady-state latency.' },
+    { zh: 'Replay：CPU 只按一次播放键（graph.replay()，约 4 µs），GPU 把 8 个 kernel 连续干完。同样的 GPU 工作，28 µs 完成，而不是 67 µs。', en: 'Replay: the CPU presses play once (graph.replay(), ~4 µs) and the GPU runs all 8 kernels back to back. Same GPU work, done at 28 µs instead of 67 µs.' },
+    { zh: '新数据怎么进？带子只认 static_input 这个“A-17 号货架”。先 static_input.copy_(new)，再 replay，结果在 static_output。这一次 copy 会吃掉一点收益。', en: 'How does new data get in? The tape only knows static_input, “shelf A-17”. First static_input.copy_(new), then replay, then read static_output. The copy eats a bit of the gain.' },
+    { zh: '换成 batch 16：录的是 8 格筐，带子不适用。为高频 batch 各录一张（1/2/4/8），每张带私有内存池；低频 shape 走 eager 回退。Bucket 太多会推高捕获成本和显存。', en: 'Batch 16 arrives: the tape was recorded for 8-slot baskets, so it does not fit. Record one graph per hot batch size (1/2/4/8), each with its own private pool; rare shapes fall back to eager. Too many buckets raise capture cost and memory.' }
+  ];
+  function render(i) {
+    const en = FA.lang() === 'en';
+    pool.forEach(p => { p.used = false; p.el.style.transition = 'none'; p.el.classList.add('hide'); });
+    labels.forEach(l => l.remove()); labels.length = 0;
+    void svg.getBoundingClientRect();
+    pool.forEach(p => p.el.style.transition = '');
+    nodes.forEach(([r, t], k) => { r.classList.toggle('hide', i < 1); t.classList.toggle('hide', i < 1); r.style.transitionDelay = t.style.transitionDelay = (i === 1 ? k * .15 : 0) + 's'; });
+    top.querySelectorAll('path.fade').forEach((p, k) => { p.classList.toggle('hide', i < 1); p.style.transitionDelay = (i === 1 ? k * .15 + .1 : 0) + 's'; });
+    tape.setAttribute('stroke', i >= 2 ? C : '#9aa6b2'); tape.setAttribute('stroke-dasharray', i >= 2 ? '' : '6 5'); tape.setAttribute('stroke-width', i >= 2 ? 3 : 2);
+    tapeLbl.textContent = i === 0 ? (en ? 'no tape yet' : '还没有录像带') : i === 1 ? 'recording → cudaGraph_t' : 'cudaGraphExec_t';
+    playBtn.classList.toggle('hide', i < 2);
+    newIn.classList.toggle('hide', i !== 4);
+    shelfIn.setAttribute('stroke', i === 4 ? '#d93a1f' : '#9aa6b2'); shelfIn.setAttribute('stroke-width', i === 4 ? 3 : 1);
+    buckets.classList.toggle('hide', i !== 5);
+    gpuNote.textContent = '';
+    if (i === 0) { eager(); st1.textContent = en ? 'T_cpu ≈ 64 µs   T_gpu busy = 24 µs   done ≈ 67 µs' : 'T_cpu ≈ 64 µs　GPU 忙 24 µs　约 67 µs 完成'; st2.textContent = en ? 'K launches × ~8 µs each: the GPU idles about 64% of the time' : 'K 次 launch × 每次约 8 µs：GPU 约 64% 时间空等'; }
+    if (i === 1) { for (let k = 0; k < 8; k++) bar(8 * k, 8 * k + 8, 168, 28, '#9aa6b2', k * .15); label('stream capture', x(2), 158, '#9aa6b2'); gpuNote.textContent = en ? 'nothing executes during capture' : '捕获期间 GPU 不执行'; st1.textContent = en ? 'Inside capture: no .item(), no synchronize(), no CPU I/O' : '捕获内：不许 .item()、synchronize()、CPU I/O'; st2.textContent = en ? 'warm up on a side stream first (context, cuBLAS handles, allocator)' : '捕获前先在 side stream 热身（context、cuBLAS handle、allocator）'; }
+    if (i === 2) { bar(0, 30, 168, 28, '#22313f'); label('instantiate (one-time)', x(1), 158); st1.textContent = en ? 'Instantiate once: validate topology, prepare resources' : '只实例化一次：验证拓扑、准备资源'; st2.textContent = en ? 'Count it in T_c (break-even), not in steady-state latency' : '计入 T_c（盈亏平衡），不计入稳态延迟'; }
+    if (i === 3 || i === 4) {
+      const off = i === 4 ? 3 : 0;
+      if (i === 4) { bar(0, 3, 168, 28, '#ffc400'); bar(3, 6, 234, 28, '#ffc400', .1); label('copy_', x(0), 158, '#c28f00'); }
+      bar(off, off + 4, 168, 28, '#d93a1f', .1); label('replay()', x(off + 1), i === 4 ? 210 : 158, '#d93a1f');
+      const g0 = off + 4 + (i === 4 ? 2 : 0);
+      for (let k = 0; k < 8; k++) bar(g0 + 3 * k, g0 + 3 * k + 3 - .2, 234, 28, '#1d5fd6', .2 + k * .1);
+      const end = g0 + 24;
+      st1.textContent = en ? `T_cpu ≈ ${off + 4} µs   T_gpu busy = 24 µs   done ≈ ${end} µs (eager ≈ 67)` : `T_cpu ≈ ${off + 4} µs　GPU 忙 24 µs　约 ${end} µs 完成（eager ≈ 67）`;
+      st2.textContent = i === 3 ? 'ΔT ≈ K·T_launch − T_graph_launch = 8×8 − 4 ≈ 60 µs' : 'ΔT ≈ K·T_launch − T_graph_launch − T_input_update';
+    }
+    if (i === 5) { eager(); gpuNote.textContent = ''; st1.textContent = en ? 'batch=16 has no tape → runs eager (as slow as before)' : 'batch=16 没有带子 → 走 eager（和原来一样慢）'; st2.textContent = en ? 'Hot shapes get a graph; each graph keeps its own private memory pool' : '高频 shape 各录一张图；每张图持有自己的私有内存池'; }
+    requestAnimationFrame(() => { pool.forEach(p => { if (p.used) p.el.classList.remove('hide'); }); labels.forEach(l => l.classList.remove('hide')); });
+  }
+  FA.player('#a1', { steps, render, interval: 4300 });
+}
+</script>
+</body>
+</html>

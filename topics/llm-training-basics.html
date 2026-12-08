@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>大模型训练在干什么 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .prod{transform-origin:0 0;transition:transform 1s cubic-bezier(.4,.1,.2,1),opacity .5s}
+#a1 .shelf,#a1 .note,#a1 .stamp,#a1 .arrow,#a1 .sum{transition:opacity .5s}
+#a1 .bp,#a1 .led,#a1 .cellm{transition:fill .6s,stroke .6s}
+#a1 .hide{opacity:0}
+#a1 .dim{opacity:.3}
+</style>
+</head>
+<body data-topic="llm-training-basics">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">工厂要学会做一种新产品，但谁也不知道正确的<b>模具（参数）</b>长什么样。于是每天重复同一套流程：先按现在的图纸<b>试做</b>一件（前向传播），每道工序做完都把<b>半成品</b>留在架子上（激活值）；做完交给<b>质检员</b>，他拿标准样品比一比，给出“差多少”的分数（loss）。</p>
+    <p class="zh">接着是<b>返修</b>：质检员的意见从最后一道工序往回传（反向传播），每道工序对照自己架子上的半成品，写出一张<b>返修单</b>（梯度）。最后，<b>工艺科</b>翻开<b>工艺账本</b>（优化器状态），按返修单把每套模具修一点点（参数更新）。这一圈叫一个 step，大模型要转几十万圈。</p>
+    <p class="zh">麻烦在于规模：模具越大、原料越多，产品越好（Scaling Law），可最大训练任务的算力需求曾经每 3–4 个月就翻一倍，而芯片按摩尔定律大约两年才翻一倍。于是三件事总会卡住：机器算不过来（<b>计算</b>）、仓库放不下（<b>显存</b>）、分厂之间运不过来（<b>通信</b>）。</p>
+    <p class="en">The factory must learn to make a new product, but nobody knows what the right <b>molds (parameters)</b> look like. So every day it runs the same routine. First it <b>tries</b> to make one item with the current blueprints (forward pass), leaving each station's <b>work-in-progress</b> on a shelf (activations). The item goes to the <b>inspector</b>, who compares it with the reference sample and writes down how far off it is (the loss).</p>
+    <p class="en">Then comes <b>rework</b>. The inspector's verdict travels backwards from the last station (backward pass). Each station looks at its own shelf of WIP and writes a <b>correction note</b> (gradient). Finally the <b>process office</b> opens its <b>ledgers</b> (optimizer states) and adjusts every mold a little (parameter update). One lap is one step; a large model runs hundreds of thousands of laps.</p>
+    <p class="en">The trouble is scale. Bigger molds and more material give better products (scaling laws), but the compute used by the largest training runs once doubled every 3–4 months, while chips (Moore's law) double roughly every two years. So three things always jam: the machines can't compute fast enough (<b>compute</b>), the warehouse can't hold everything (<b>memory</b>), and trucks between branch plants can't keep up (<b>communication</b>).</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">训练里的概念</span><span class="en">Training concept</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">模具 / 生产图纸</span><span class="en">Molds / blueprints</span></td><td><span class="zh">模型参数 W（N 个）</span><span class="en">Model parameters W (N of them)</span></td><td><span class="zh">7B = 70 亿个可调数字</span><span class="en">7B = 7 billion adjustable numbers</span></td></tr>
+      <tr><td><span class="zh">一车原料</span><span class="en">A truckload of material</span></td><td><span class="zh">一个 batch 的 token</span><span class="en">One batch of tokens</span></td><td><span class="zh">batch × seq_len 个 token</span><span class="en">batch × seq_len tokens</span></td></tr>
+      <tr><td><span class="zh">试做</span><span class="en">Trial run</span></td><td><span class="zh">前向传播 forward</span><span class="en">Forward pass</span></td><td><span class="zh">约 2N FLOPs / token</span><span class="en">≈ 2N FLOPs per token</span></td></tr>
+      <tr><td><span class="zh">架子上的半成品</span><span class="en">WIP on the shelves</span></td><td><span class="zh">激活值 activations</span><span class="en">Activations</span></td><td><span class="zh">反向要用，前向结束时显存峰值</span><span class="en">Needed by backward; peak memory at end of forward</span></td></tr>
+      <tr><td><span class="zh">质检员打分</span><span class="en">Inspector's score</span></td><td><span class="zh">loss（交叉熵）</span><span class="en">Loss (cross-entropy)</span></td><td><span class="zh">预测下一个 token 错多少</span><span class="en">How wrong the next-token guess is</span></td></tr>
+      <tr><td><span class="zh">返修单</span><span class="en">Correction notes</span></td><td><span class="zh">梯度（反向传播）</span><span class="en">Gradients (backward pass)</span></td><td><span class="zh">约 4N FLOPs / token，是前向的 2 倍</span><span class="en">≈ 4N FLOPs per token, 2× forward</span></td></tr>
+      <tr><td><span class="zh">工艺账本</span><span class="en">Process ledgers</span></td><td><span class="zh">优化器状态（Adam m, v）</span><span class="en">Optimizer states (Adam m, v)</span></td><td><span class="zh">常驻显存，FP32 时每参数 8 字节</span><span class="en">Always resident; 8 bytes/param in FP32</span></td></tr>
+      <tr><td><span class="zh">改模具</span><span class="en">Fixing the molds</span></td><td><span class="zh">optimizer.step()</span><span class="en">optimizer.step()</span></td><td><span class="zh">一圈结束，进入下一个 step</span><span class="en">Ends the lap; next step begins</span></td></tr>
+      <tr><td><span class="zh">机器 / 仓库 / 物流</span><span class="en">Machines / warehouse / logistics</span></td><td><span class="zh">计算 / 显存 / 通信</span><span class="en">Compute / memory / communication</span></td><td><span class="zh">三大瓶颈，后面每个部门都在解决其中之一</span><span class="en">The three bottlenecks every later department attacks</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：一个训练 step 的一圈</span><span class="en">Animation: one lap of a training step</span></h2>
+  <p class="zh">简化版：4 层的模型，一个 batch。下方的仪表记录“每个参数、每个 token 要做几次加工动作”。</p>
+  <p class="en">Simplified: a 4-layer model and one batch. The meter at the bottom counts "processing actions per parameter per token".</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 440" role="img" aria-label="training step animation">
+      <defs>
+        <marker id="ahr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#d93a1f"/></marker>
+      </defs>
+      <!-- intake -->
+      <rect x="18" y="70" width="104" height="96" rx="8" fill="#22313f" opacity=".1"/>
+      <text x="70" y="62" text-anchor="middle" font-size="13" font-weight="700" fill="currentColor">batch</text>
+      <g id="rows"></g>
+      <g id="stations"></g>
+      <g id="shelves"></g>
+      <g id="notes"></g>
+      <g id="ledgers"></g>
+      <!-- inspector -->
+      <g>
+        <rect x="722" y="70" width="150" height="96" rx="10" fill="none" stroke="#e5482d" stroke-width="2" stroke-dasharray="6 5"/>
+        <circle cx="760" cy="104" r="14" fill="#e5482d"/>
+        <rect x="742" y="122" width="36" height="24" rx="7" fill="#e5482d"/>
+        <text x="812" y="100" font-size="13" font-weight="700" fill="currentColor">loss</text>
+        <text x="812" y="120" font-size="12" fill="currentColor">"mat"?</text>
+      </g>
+      <text id="stamp" class="stamp" x="801" y="152" font-size="13" font-weight="800" fill="#d93a1f">loss = 2.3</text>
+      <path id="back" class="arrow" d="M720 176 L170 176" stroke="#d93a1f" stroke-width="3" fill="none" stroke-dasharray="8 6" marker-end="url(#ahr)"/>
+      <!-- product -->
+      <g id="prod" class="prod">
+        <rect x="0" y="0" width="74" height="40" rx="5" fill="#ffc400" stroke="#1b2026"/>
+        <text x="37" y="17" text-anchor="middle" font-size="11" fill="#1b2026">The cat sat</text>
+        <text x="37" y="32" text-anchor="middle" font-size="11" fill="#1b2026">on the …</text>
+      </g>
+      <!-- FLOPs meter -->
+      <g id="meter"></g>
+      <text id="sum1" class="sum" x="450" y="430" text-anchor="middle" font-size="13" font-weight="700" fill="currentColor"></text>
+      <text id="stepc" x="880" y="28" text-anchor="end" font-size="14" font-weight="700" fill="#e5482d">step 1</text>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh">大语言模型的预训练目标极其朴素：给定前面的 token，<b>预测下一个 token</b>（自回归语言建模），用交叉熵衡量猜错多少。所有复杂性都来自规模：N 个参数、T 个训练 token、成千上万张 GPU。</p>
+  <p class="en">The pre-training objective of an LLM is very plain: given the previous tokens, <b>predict the next one</b> (autoregressive language modelling), and measure the error with cross-entropy. All the difficulty comes from scale: N parameters, T training tokens and thousands of GPUs.</p>
+  <h3><span class="zh">一个 step 的四件事</span><span class="en">Four things in one step</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">阶段</span><span class="en">Phase</span></th><th><span class="zh">做什么</span><span class="en">What happens</span></th><th><span class="zh">计算量 / token</span><span class="en">FLOPs / token</span></th><th><span class="zh">显存影响</span><span class="en">Memory effect</span></th></tr></thead>
+    <tbody>
+      <tr><td>Forward</td><td><span class="zh">逐层矩阵乘，保存激活值</span><span class="en">Layer-by-layer matmuls, activations saved</span></td><td>≈ 2N</td><td><span class="zh">激活值不断累积，结束时达峰值</span><span class="en">Activations pile up, peak at the end</span></td></tr>
+      <tr><td>Loss</td><td><span class="zh">softmax + 交叉熵</span><span class="en">Softmax + cross-entropy</span></td><td><span class="zh">很小</span><span class="en">Small</span></td><td><span class="zh">大词表 logits 也可能很占显存</span><span class="en">Big-vocab logits can be large</span></td></tr>
+      <tr><td>Backward</td><td><span class="zh">对激活求梯度 + 对权重求梯度</span><span class="en">Grads w.r.t. activations + grads w.r.t. weights</span></td><td>≈ 4N</td><td><span class="zh">边用边释放激活，产生梯度</span><span class="en">Frees activations, creates gradients</span></td></tr>
+      <tr><td>Optimizer</td><td><span class="zh">Adam 用 m、v 更新 W</span><span class="en">Adam updates W using m and v</span></td><td><span class="zh">≈ 每参数十几次，与 token 无关</span><span class="en">~10s per param, independent of tokens</span></td><td><span class="zh">优化器状态常驻</span><span class="en">States stay resident</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">为什么是 6N</span><span class="en">Why 6N</span></h3>
+  <p class="zh">矩阵乘里每个参数对每个 token 做一次乘、一次加 = <b>2 FLOPs</b>，所以前向 ≈ 2N。反向要算两份：传给上一层的激活梯度（≈2N）和本层的权重梯度（≈2N），共 ≈ 4N。合计每 token ≈ <b>6N</b>。这是 Dense Transformer 的一阶近似：忽略了随序列长度增长的 Attention 项；MoE 要用<b>激活参数</b>而不是总参数。</p>
+  <p class="en">In a matmul each parameter does one multiply and one add per token = <b>2 FLOPs</b>, so forward ≈ 2N. Backward computes two things: the activation gradient passed to the previous layer (≈2N) and this layer's weight gradient (≈2N), ≈ 4N in total. Together ≈ <b>6N</b> per token. This is a first-order estimate for dense Transformers: it ignores the attention term that grows with sequence length, and MoE models must use <b>activated</b> parameters, not total parameters.</p>
+  <div class="formula">C_train ≈ 6 · N · T &nbsp;&nbsp;(<span class="zh">计入 Attention 与输出层：≈ 6NT·(1 + s/(6h) + V/(12·l·h))，N ≈ 12·l·h²</span><span class="en">with attention and the output layer: ≈ 6NT·(1 + s/(6h) + V/(12·l·h)), N ≈ 12·l·h²</span>)</div>
+  <p class="zh">公开例子：GPT-3 论文报告 175B 模型训练约 3000 亿 token，总算力约 3.14×10²³ FLOPs，即约 3640 PF-days（1 PFLOPS 不停算 3640 天）。用 6NT 验证：6 × 1.75×10¹¹ × 3×10¹¹ = 3.15×10²³。</p>
+  <p class="en">Public example: the GPT-3 paper reports that the 175B model was trained on about 300B tokens using about 3.14×10²³ FLOPs, i.e. 3640 PF-days (1 PFLOPS running for 3640 days). Check with 6NT: 6 × 1.75×10¹¹ × 3×10¹¹ = 3.15×10²³.</p>
+  <h3><span class="zh">训练显存：每参数 16 字节起步</span><span class="en">Training memory: 16 bytes per parameter to start</span></h3>
+  <p class="zh">混合精度 + Adam 的经典账：BF16 权重 2 B + BF16 梯度 2 B + FP32 主权重 4 B + Adam m 4 B + Adam v 4 B = <b>16 B/参数</b>，还没算激活值。激活值随 batch × seq_len × hidden × 层数 增长，是重计算、ZeRO、Offload 等技术要对付的对象。</p>
+  <p class="en">The classic bill for mixed precision + Adam: BF16 weights 2 B + BF16 grads 2 B + FP32 master weights 4 B + Adam m 4 B + Adam v 4 B = <b>16 B per parameter</b>, before activations. Activations grow with batch × seq_len × hidden × layers; recomputation, ZeRO and offload all exist to tame them.</p>
+  <h3><span class="zh">Scaling Law 与算力缺口</span><span class="en">Scaling laws and the compute gap</span></h3>
+  <ul class="zh">
+    <li>Kaplan 等（2020）：在给定算力下，loss 随参数量和数据量呈<b>幂律下降</b>，这推动了规模竞赛：GPT-2 1.5B → GPT-3 175B → DeepSeek-V3 671B / 14.8T token。</li>
+    <li>OpenAI 的 “AI and Compute”（2018）统计：2012–2018 年最大训练任务的算力约每 <b>3.4 个月</b>翻倍；摩尔定律约 <b>2 年</b>翻倍。需求远快于单芯片进步，缺口只能靠更多芯片 + 更高效率来补。</li>
+    <li>Hoffmann 等（2022，Chinchilla）指出：同样算力下应让数据量与参数量同步增长（约 20 token/参数），很多大模型其实“训练不足”。花得更聪明，和花得更多一样重要——这正是训练优化（AI Infra）的价值。</li>
+    <li>全流程：数据工程 → 预训练（通常占<b>绝大部分</b>算力，主战场）→ SFT 微调 → 对齐（RLHF：奖励模型 + PPO，多模型协同，系统复杂）。</li>
+  </ul>
+  <ul class="en">
+    <li>Kaplan et al. (2020): for a given compute budget, loss falls as a <b>power law</b> in parameters and data. That started the scale race: GPT-2 1.5B → GPT-3 175B → DeepSeek-V3 671B on 14.8T tokens.</li>
+    <li>OpenAI's “AI and Compute” (2018) found that compute for the largest training runs doubled about every <b>3.4 months</b> from 2012 to 2018; Moore's law doubles about every <b>2 years</b>. Demand outruns single-chip progress, so the gap is filled by more chips plus better efficiency.</li>
+    <li>Hoffmann et al. (2022, Chinchilla) showed that for a fixed budget, data should grow along with parameters (about 20 tokens per parameter), and many large models were under-trained. Spending compute wisely matters as much as spending more — which is where training optimization (AI Infra) earns its keep.</li>
+    <li>Whole pipeline: data engineering → pre-training (usually <b>the vast majority</b> of compute, the main battlefield) → SFT → alignment (RLHF: reward model + PPO, several models at once, complex systems).</li>
+  </ul>
+  <h3><span class="zh">三大瓶颈</span><span class="en">The three bottlenecks</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">瓶颈</span><span class="en">Bottleneck</span></th><th><span class="zh">工厂里</span><span class="en">In the factory</span></th><th><span class="zh">典型对策（本站其他部门）</span><span class="en">Typical fixes (other departments)</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">计算</span><span class="en">Compute</span></td><td><span class="zh">机器加工不过来</span><span class="en">Machines can't keep up</span></td><td><span class="zh">混合精度 / FP8、Tensor Core、算子融合、FlashAttention</span><span class="en">Mixed precision / FP8, Tensor Cores, fusion, FlashAttention</span></td></tr>
+      <tr><td><span class="zh">显存</span><span class="en">Memory</span></td><td><span class="zh">仓库放不下模具和半成品</span><span class="en">Warehouse can't hold molds and WIP</span></td><td><span class="zh">ZeRO / FSDP、重计算、Offload</span><span class="en">ZeRO / FSDP, recomputation, offload</span></td></tr>
+      <tr><td><span class="zh">通信</span><span class="en">Communication</span></td><td><span class="zh">分厂之间互寄返修单太慢</span><span class="en">Correction notes between plants travel too slowly</span></td><td><span class="zh">并行策略、NCCL 调优、通信计算重叠</span><span class="en">Parallel strategy, NCCL tuning, comm/compute overlap</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：训练一个 7B 模型要多少机器、多少仓库</span><span class="en">Example: how many machines and how much warehouse for a 7B model</span></h2>
+  <p class="zh"><b>算力</b>：Llama-2-7B（N ≈ 6.7×10⁹）训练 T = 2×10¹² token。C ≈ 6 × 6.7×10⁹ × 2×10¹² ≈ <b>8.0×10²²</b> FLOPs。A100 BF16 稠密峰值 312 TFLOPS，假设 MFU 40%，每卡有效约 125 TFLOPS → 8.0×10²² / 1.25×10¹⁴ ≈ 6.4×10⁸ 秒 ≈ <b>17.9 万 GPU 小时</b>：一张卡要算约 20 年，1024 张卡约 7.3 天。这和 Meta 公布的约 18.4 万 A100 GPU 小时同一量级。</p>
+  <p class="en"><b>Compute</b>: Llama-2-7B (N ≈ 6.7×10⁹) trained on T = 2×10¹² tokens. C ≈ 6 × 6.7×10⁹ × 2×10¹² ≈ <b>8.0×10²²</b> FLOPs. An A100 peaks at 312 TFLOPS dense BF16; at 40% MFU that is about 125 useful TFLOPS per GPU → 8.0×10²² / 1.25×10¹⁴ ≈ 6.4×10⁸ s ≈ <b>179k GPU-hours</b>: about 20 years on one GPU, about 7.3 days on 1024 GPUs. Meta reported roughly 184k A100 GPU-hours, the same ballpark.</p>
+  <p class="zh"><b>显存</b>：7B × 16 B = <b>112 GB</b>，还没算激活值，单张 80 GB 的 A100 放不下——光是推理用的 BF16 权重只要 14 GB，训练却要 8 倍。所以哪怕 7B 也要 ZeRO / FSDP 把账本和返修单分摊到多张卡。</p>
+  <p class="en"><b>Memory</b>: 7B × 16 B = <b>112 GB</b> before activations, more than one 80 GB A100 holds. The BF16 weights alone (what inference needs) are only 14 GB; training needs 8× that. So even a 7B model uses ZeRO / FSDP to spread ledgers and notes across GPUs.</p>
+  <pre><code>for step, (tokens, targets) in enumerate(loader):        # a truckload of material
+    tokens, targets = tokens.cuda(non_blocking=True), targets.cuda(non_blocking=True)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        logits = model(tokens)                              # forward: ~2N FLOPs/token, saves activations
+        loss = F.cross_entropy(logits.view(-1, V), targets.view(-1))   # inspector's score
+    loss.backward()                                         # backward: ~4N FLOPs/token, writes .grad
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    optimizer.step()                                        # Adam: reads m, v; updates W
+    optimizer.zero_grad(set_to_none=True)                   # throw away the correction notes</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>“7B 模型 14 GB，一张 24 GB 卡就能训。”</b>那是推理权重；训练要权重 + 梯度 + 优化器 ≈ 16 B/参数，再加激活值。</li>
+    <li><b>以为反向和前向一样贵。</b>反向 ≈ 前向的 2 倍（4N vs 2N），重计算还会再多做一遍前向。</li>
+    <li><b>把 6N 套到 MoE 的总参数上。</b>MoE 每个 token 只走少数专家，要用激活参数；长序列还要加 Attention 项。</li>
+    <li><b>训练慢就怪 GPU 不够强。</b>GPU 利用率不高，多数是软件问题（数据、通信、调度），先测量再说。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>“A 7B model is 14 GB, so one 24 GB card can train it.”</b> That is the inference weight size; training needs weights + grads + optimizer ≈ 16 B/param, plus activations.</li>
+    <li><b>Thinking backward costs the same as forward.</b> Backward ≈ 2× forward (4N vs 2N), and recomputation adds yet another forward.</li>
+    <li><b>Applying 6N to an MoE's total parameters.</b> Each token visits only a few experts, so use activated parameters; long sequences also add an attention term.</li>
+    <li><b>Blaming slow training on weak GPUs.</b> Low GPU utilization is usually a software problem (data, communication, scheduling). Measure first.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：训练 FLOPs 为什么约等于 6NT？</span><span class="en">Interview: why is training FLOPs ≈ 6NT?</span></summary><div>
+    <p class="zh">每个参数对每个 token：前向一次乘加 = 2 FLOPs；反向要分别算激活梯度和权重梯度，各 2 FLOPs。合计 6 FLOPs/参数/token，乘以 N 个参数和 T 个 token。忽略了 Attention 的 O(s²) 项、embedding 等，是 Dense 模型的一阶近似。</p>
+    <p class="en">Per parameter per token: forward does one multiply-add = 2 FLOPs; backward computes the activation gradient and the weight gradient, 2 FLOPs each. That gives 6 FLOPs per parameter per token, times N parameters and T tokens. It ignores the O(s²) attention term, embeddings and so on — a first-order estimate for dense models.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：为什么前向要把激活值留着？不留会怎样？</span><span class="en">Interview: why keep activations after forward? What if you don't?</span></summary><div>
+    <p class="zh">反向计算权重梯度需要该层的输入（dW = Xᵀ·dY），所以前向的中间结果要留到反向用完。显存峰值通常出现在前向结束时。不留就得在反向时<b>重算</b>（Activation Checkpointing）：用约多一次前向（+2N，约 33% 计算）换大幅降低激活显存。</p>
+    <p class="en">The weight gradient needs the layer's input (dW = Xᵀ·dY), so forward intermediates must survive until backward uses them. Peak memory is usually at the end of forward. If you drop them you must <b>recompute</b> them in backward (activation checkpointing): roughly one extra forward (+2N, about 33% more compute) in exchange for much less activation memory.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：为什么说训练优化是 AI Infra 的核心价值？</span><span class="en">Interview: why is training optimization the core value of AI Infra?</span></summary><div>
+    <p class="zh">最大训练任务的算力需求曾约 3.4 个月翻倍，单芯片进步慢得多，还受工艺、产能、功耗和出口管制限制，两者增速错配。在硬件相对固定时，只能靠并行、显存、通信、精度等系统优化“榨干”每张卡。DeepSeek-V3 技术报告给出的正式训练 GPU 时间成本约 557.6 万美元（按 2 美元/GPU 小时估算），就是例证。</p>
+    <p class="en">Compute for the largest training runs once doubled about every 3.4 months, while single-chip progress is far slower and is limited by process nodes, capacity, power and export controls. With hardware roughly fixed, the only lever is system optimization — parallelism, memory, communication, precision — to squeeze every GPU. DeepSeek-V3 is the showcase: its technical report puts the GPU cost of the official training run at about $5.576M (at $2 per GPU-hour).</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">训练就是“试做 2 份力、返修 4 份力、改图纸靠账本”——每 token 6N 次加工，仓库每参数先备 16 字节。</p>
+  <p class="en">Training is “try with 2 units of work, rework with 4, fix the molds from the ledgers” — 6N actions per token, and 16 bytes of warehouse per parameter before you start.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="mfu,perf-loop,memory-breakdown,mixed-precision,zero,recompute,data-parallel,rlhf"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/2001.08361">Scaling Laws for Neural Language Models</a> — Kaplan et al., OpenAI, 2020</li><li><a href="https://arxiv.org/abs/2005.14165">Language Models are Few-Shot Learners (GPT-3)</a> — Brown et al., 2020</li><li><a href="https://arxiv.org/abs/2203.15556">Training Compute-Optimal Large Language Models (Chinchilla)</a> — Hoffmann et al., 2022</li><li><a href="https://arxiv.org/abs/2104.04473">Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM</a> — Narayanan et al., 2021</li><li><a href="https://arxiv.org/abs/2307.09288">Llama 2: Open Foundation and Fine-Tuned Chat Models</a> — Touvron et al., Meta, 2023</li><li><a href="https://arxiv.org/abs/1910.02054">ZeRO: Memory Optimizations Toward Training Trillion Parameter Models</a> — Rajbhandari et al., 2019</li><li><a href="https://arxiv.org/abs/2412.19437">DeepSeek-V3 Technical Report</a> — DeepSeek-AI, 2024</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const X = [150, 290, 430, 570];            // station left edges
+  const W = 124;
+  const stations = document.getElementById('stations'), shelves = document.getElementById('shelves');
+  const notes = document.getElementById('notes'), ledgers = document.getElementById('ledgers');
+  const rows = document.getElementById('rows'), meter = document.getElementById('meter');
+  const prod = document.getElementById('prod'), stamp = document.getElementById('stamp');
+  const back = document.getElementById('back'), sum1 = document.getElementById('sum1'), stepc = document.getElementById('stepc');
+  const bps = [], shs = [], nts = [], lds = [];
+  X.forEach((x, k) => {
+    // blueprint (mold) hanging above
+    const bp = S('rect', { class: 'bp', x: x + 22, y: 18, width: 80, height: 30, rx: 3, fill: '#dbe8ff', stroke: '#1d5fd6' }, stations);
+    const bt = S('text', { x: x + 62, y: 38, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#1b2026', text: 'W' + (k + 1) + ' v1' }, stations);
+    bps.push([bp, bt]);
+    S('line', { x1: x + 62, y1: 48, x2: x + 62, y2: 70, stroke: '#1d5fd6', 'stroke-dasharray': '3 3' }, stations);
+    // workshop
+    S('rect', { x: x, y: 70, width: W, height: 96, rx: 10, fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-dasharray': '6 5', opacity: .5 }, stations);
+    S('text', { x: x + 10, y: 90, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'Layer ' + (k + 1) }, stations);
+    for (let w = 0; w < 3; w++) S('circle', { cx: x + 28 + w * 34, cy: 142, r: 9, fill: '#fff', stroke: '#e5482d', 'stroke-width': 2 }, stations);
+    // activation shelf (WIP crates)
+    const sg = S('g', { class: 'shelf hide' }, shelves);
+    S('line', { x1: x + 8, y1: 222, x2: x + W - 8, y2: 222, stroke: '#9aa6b2', 'stroke-width': 3 }, sg);
+    for (let c = 0; c < 3; c++) S('rect', { x: x + 18 + c * 32, y: 198, width: 26, height: 22, rx: 3, fill: '#ffc400', stroke: '#1b2026', 'stroke-width': .8 }, sg);
+    shs.push(sg);
+    // correction note (gradient)
+    const ng = S('g', { class: 'note hide' }, notes);
+    S('rect', { x: x + 26, y: 238, width: 72, height: 30, rx: 3, fill: '#ffe1db', stroke: '#d93a1f' }, ng);
+    S('text', { x: x + 62, y: 258, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#d93a1f', text: '∇W' + (k + 1) }, ng);
+    nts.push(ng);
+    // ledger (Adam m, v)
+    const lg = S('rect', { class: 'led', x: x + 18, y: 284, width: 88, height: 34, rx: 4, fill: '#e8edf2', stroke: '#22313f' }, ledgers);
+    S('text', { x: x + 62, y: 306, 'text-anchor': 'middle', 'font-size': 12, fill: '#1b2026', text: 'm' + (k + 1) + '  v' + (k + 1) }, ledgers);
+    lds.push(lg);
+  });
+  // row labels (language switched in render)
+  const rl = [210, 256, 304].map(y => S('text', { x: 18, y: y, 'font-size': 12, 'font-weight': 700, fill: 'currentColor' }, rows));
+  // FLOPs meter: 6 cells = 6N
+  S('text', { x: 18, y: 368, 'font-size': 12, 'font-weight': 700, fill: 'currentColor', text: 'FLOPs / token' }, meter);
+  const cells = [];
+  for (let c = 0; c < 6; c++) {
+    cells.push(S('rect', { class: 'cellm', x: 150 + c * 92, y: 346, width: 86, height: 34, rx: 4, fill: 'none', stroke: '#9aa6b2', 'stroke-width': 1.5 }, meter));
+    S('text', { x: 193 + c * 92, y: 368, 'text-anchor': 'middle', 'font-size': 13, fill: 'currentColor', text: 'N' }, meter);
+  }
+  const mtxt = S('text', { x: 712, y: 368, 'font-size': 14, 'font-weight': 800, fill: 'currentColor' }, meter);
+  const mlab = S('text', { x: 150, y: 400, 'font-size': 12, fill: 'currentColor' }, meter);
+
+  const steps = [
+    { zh: '一车原料（一个 batch 的 token）进厂。每层车间头上挂着当前版本的模具图纸 W1–W4（参数），下面是工艺账本（Adam 的 m、v）。', en: 'A truckload of material (one batch of tokens) arrives. Above each layer hangs the current blueprint W1–W4 (parameters); below sit the ledgers (Adam m and v).' },
+    { zh: '试做开始（前向）：原料经过 Layer 1、Layer 2，每层把半成品留在架子上（激活值），反向时还要用。', en: 'The trial run starts (forward): material passes Layer 1 and Layer 2, and each layer leaves its WIP on a shelf (activations) for the backward pass.' },
+    { zh: '试做完成：4 层全部加工，架子堆满半成品——这时显存达到峰值。每个参数对每个 token 做了 1 次乘加 = 2 次加工（2N）。', en: 'Trial run done: all 4 layers processed it and the shelves are full — this is peak memory. Each parameter did one multiply-add per token = 2 actions (2N).' },
+    { zh: '质检员拿标准样品比对：正确的下一个词是 "mat"，模型猜得不准，打分 loss = 2.3（交叉熵）。', en: 'The inspector compares with the reference: the right next word is "mat", the guess was poor, score loss = 2.3 (cross-entropy).' },
+    { zh: '返修（反向）：意见从 Layer 4 往回传，每层对照架子上的半成品写出返修单 ∇W，用完的半成品清掉。反向 ≈ 4N：激活梯度 2N + 权重梯度 2N。', en: 'Rework (backward): the verdict travels back from Layer 4; each layer uses its shelf of WIP to write a correction note ∇W and the shelf is cleared. Backward ≈ 4N: activation grads 2N + weight grads 2N.' },
+    { zh: '改模具（optimizer.step）：工艺科翻账本，按返修单把每套模具修一点点，W 从 v1 变成 v2；返修单作废（zero_grad）。', en: 'Fix the molds (optimizer.step): the office reads the ledgers and nudges each mold by its note; W goes from v1 to v2 and the notes are discarded (zero_grad).' },
+    { zh: '仓库账：模具 + 返修单 + 账本常驻，混合精度 Adam 约 16 字节/参数；半成品只在一个 step 内存在，但决定峰值。', en: 'Warehouse bill: molds + notes + ledgers stay resident, about 16 bytes/param with mixed-precision Adam; WIP lives only inside a step but sets the peak.' },
+    { zh: '这一圈要重复几十万次。总加工量 ≈ 6 × 参数量 N × token 数 T：机器、仓库、物流三处都可能卡住，这就是后面每个部门要解决的问题。', en: 'This lap repeats hundreds of thousands of times. Total work ≈ 6 × N parameters × T tokens. Machines, warehouse or logistics can each jam — the problems every later department solves.' }
+  ];
+  const pos = i => i === 0 ? [34, 98] : i === 1 ? [X[1] + 25, 98] : [792, 180];
+  const render = i => {
+    const zh = FA.lang() !== 'en';
+    rl[0].textContent = zh ? '半成品' : 'WIP';
+    rl[1].textContent = zh ? '返修单' : 'notes';
+    rl[2].textContent = zh ? '工艺账本' : 'ledgers';
+    const [px, py] = pos(i);
+    prod.style.transform = `translate(${px}px,${py}px)`;
+    prod.classList.toggle('hide', i >= 4);
+    shs.forEach((s, k) => s.classList.toggle('hide', !((i === 1 && k < 2) || i === 2 || i === 3 || i === 6)));
+    shs.forEach(s => s.classList.toggle('dim', i === 6));
+    nts.forEach(n => { n.classList.toggle('hide', !(i === 4 || i === 6)); });
+    stamp.classList.toggle('hide', !(i === 3 || i === 4));
+    back.classList.toggle('hide', i !== 4);
+    bps.forEach(([r, t], k) => { const v2 = i >= 5; r.setAttribute('fill', v2 ? '#d9f2e1' : '#dbe8ff'); r.setAttribute('stroke', v2 ? '#15803d' : '#1d5fd6'); t.textContent = 'W' + (k + 1) + (v2 ? ' v2' : ' v1'); });
+    lds.forEach(l => l.setAttribute('fill', i === 5 ? '#ffc400' : '#e8edf2'));
+    const fw = i >= 2 ? 2 : (i === 1 ? 1 : 0), bw = i >= 4 ? 4 : 0;
+    cells.forEach((c, k) => {
+      const on = k < fw ? '#1d5fd6' : (k >= 2 && k < 2 + bw ? '#d93a1f' : null);
+      c.setAttribute('fill', on || 'none'); c.setAttribute('fill-opacity', on ? .35 : 1);
+      c.setAttribute('stroke', on || '#9aa6b2');
+    });
+    mtxt.textContent = '= ' + (fw + bw) + 'N';
+    mlab.textContent = i >= 4 ? (zh ? '前向 2N（蓝） + 反向 4N（红）' : 'forward 2N (blue) + backward 4N (red)') : (fw ? (zh ? '前向：每参数每 token 一次乘加' : 'forward: one multiply-add per param per token') : '');
+    sum1.textContent = i === 6 ? (zh ? '7B × (2 + 2 + 4 + 4 + 4) B = 7B × 16 B ≈ 112 GB（还没算半成品）' : '7B × (2 + 2 + 4 + 4 + 4) B = 7B × 16 B ≈ 112 GB (before WIP)')
+      : i === 7 ? (zh ? '总加工量 C ≈ 6 · N · T　　GPT-3：6 × 175B × 300B ≈ 3.15 × 10²³ FLOPs' : 'Total work C ≈ 6 · N · T　　GPT-3: 6 × 175B × 300B ≈ 3.15 × 10²³ FLOPs') : '';
+    stepc.textContent = i === 7 ? 'step 1 → 100,000+' : (i >= 5 ? 'step 1 ✓' : 'step 1');
+  };
+  FA.player('#a1', { steps, render, interval: 3000 });
+}
+</script>
+</body>
+</html>

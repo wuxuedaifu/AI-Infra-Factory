@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CUDA 优化方法论 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .ring{transition:transform .9s cubic-bezier(.4,.1,.2,1)}
+#a1 .pb{transition:transform .9s cubic-bezier(.4,.1,.2,1),opacity .5s}
+#a1 .seg{transition:opacity .5s}
+#a1 .st{transition:fill .4s}
+#a1 .hide{opacity:0}
+</style>
+</head>
+<body data-topic="optimization-method">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">新来的改善主管第一天没有冲进车间换机器。他先问厂长：<b>目标是什么</b>？每天多出多少件？然后连续一周用秒表测同一条线，记下中位数和波动——数字不稳就先别谈提升。</p>
+    <p class="zh">接着他把一个 120 分钟的生产周期拆成损失清单：等原料 24、老板一张张下单的空档 18、等物流发货 16、最慢那台冲压机 12……按大小排队（<b>帕累托</b>）。大家最想修那台“最慢的冲压机”，可算一下：就算把它提速一倍，也只省 6 分钟；而“等原料”一项就有 24 分钟。</p>
+    <p class="zh">于是他每次只改一件事：先让叉车提前备料，量一遍，产品质量没变、时间降到 99 分钟才算数。然后<b>回到起点</b>重新排清单，下一轮再抓新的第一名。直到剩下的损失都很小、改起来比省下的还贵，就停手写报告。</p>
+    <p class="en">On day one the new improvement manager doesn't rush in to swap machines. He asks the plant manager: <b>what is the goal</b>? How many more units a day? Then he times the same line with a stopwatch for a week and writes down the median and the spread. If the numbers wobble, nobody talks about gains yet.</p>
+    <p class="en">Next he breaks a 120-minute production cycle into a loss list: waiting for material 24, gaps while the boss writes orders one by one 18, waiting for shipping 16, the slowest press 12... and sorts it by size (<b>Pareto</b>). Everyone wants to fix the slowest press. But do the sum: even twice as fast it saves only 6 minutes, while waiting for material alone costs 24.</p>
+    <p class="en">So he changes one thing at a time: forklifts stage material in advance, he re-measures, and it only counts if quality is unchanged and time is down to 99 minutes. Then he <b>goes back to the start</b>, re-sorts the list and attacks the new number one. When what's left is small and fixing it costs more than it saves, he stops and writes the report.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">性能工程</span><span class="en">Performance engineering</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">厂长定的产量目标</span><span class="en">Output target</span></td><td>tokens/s, step time, MFU, P99 SLO, Goodput</td><td><span class="zh">不要用“GPU Util 越高越好”代替</span><span class="en">Not “higher GPU util is better”</span></td></tr>
+      <tr><td><span class="zh">连续一周掐秒表</span><span class="en">A week of stopwatch readings</span></td><td><span class="zh">基线：warmup、重复、Median/P95、CV</span><span class="en">Baseline: warmup, repeats, median/P95, CV</span></td><td><span class="zh">CV 高就先稳住环境</span><span class="en">High CV: stabilize first</span></td></tr>
+      <tr><td><span class="zh">损失清单按大小排队</span><span class="en">Loss list sorted by size</span></td><td><span class="zh">帕累托 + Critical Path</span><span class="en">Pareto + critical path</span></td><td><span class="zh">先抓最大损失</span><span class="en">Biggest loss first</span></td></tr>
+      <tr><td><span class="zh">“提速一倍能省多少”</span><span class="en">“What does 2× buy us?”</span></td><td><span class="zh">Amdahl 定律</span><span class="en">Amdahl's law</span></td><td><span class="zh">动手前先算上限</span><span class="en">Compute the ceiling before coding</span></td></tr>
+      <tr><td><span class="zh">改善提案：证据 + 机制 + 预测</span><span class="en">Proposal: evidence + mechanism + prediction</span></td><td><span class="zh">可证伪假设</span><span class="en">Falsifiable hypothesis</span></td><td><span class="zh">预测错了就推翻</span><span class="en">Wrong prediction → drop it</span></td></tr>
+      <tr><td><span class="zh">每次只改一件事</span><span class="en">One change at a time</span></td><td><span class="zh">单变量实验</span><span class="en">Single-variable experiment</span></td><td><span class="zh">否则收益无法归因</span><span class="en">Otherwise gains can't be attributed</span></td></tr>
+      <tr><td><span class="zh">质检合格才算数</span><span class="en">Counts only if QC passes</span></td><td>allclose, compute-sanitizer</td><td><span class="zh">少算了的“加速”没有意义</span><span class="en">A “speedup” that skips work is meaningless</span></td></tr>
+      <tr><td><span class="zh">评估 → 改线 → 精调 → 投产</span><span class="en">Assess → rebuild → fine-tune → go live</span></td><td>APOD (Assess, Parallelize, Optimize, Deploy)</td><td><span class="zh">小步迭代、尽早上线收益</span><span class="en">Small loops, ship gains early</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：改善循环 + 先抓最大损失</span><span class="en">Animation: the improvement loop, biggest loss first</span></h2>
+  <p class="zh">示意例子：一个 120 ms 的 step = 输入等待 24 + launch 间隙 18 + GPU kernel 62（其中最慢的 kernel 12）+ 通信与同步 16。全部数字为示意。</p>
+  <p class="en">Illustrative example: a 120 ms step = input wait 24 + launch gaps 18 + GPU kernels 62 (slowest kernel 12) + comm and sync 16. All numbers are illustrative.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 450" role="img" aria-label="Optimization loop animation">
+      <defs>
+        <marker id="om-ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="#9aa6b2"/></marker>
+      </defs>
+      <g id="om-wheel"></g>
+      <g id="om-right"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh">性能工程里最危险的状态，不是程序慢，而是“凭感觉知道它为什么慢”。方法论就是把“感觉”换成<b>证据链</b>：业务指标 → 稳定基准 → 系统时间线 → 框架算子 → kernel 指标 → 单变量优化 → 正确性检查 → 复测 → 回归门禁。</p>
+  <p class="en">The most dangerous state in performance work is not slow code, but “knowing by gut feeling why it's slow”. The method replaces gut feeling with an <b>evidence chain</b>: business metric → stable benchmark → system timeline → framework ops → kernel metrics → single-variable change → correctness check → re-measure → regression gate.</p>
+  <h3><span class="zh">六步法</span><span class="en">A six-step method</span></h3>
+  <ol class="zh">
+    <li><b>定义目标：</b>训练看 step time、tokens/s、MFU、Goodput；推理看 TTFT、TPOT、P99 下的 Goodput、单 token 成本。</li>
+    <li><b>固定条件：</b>记录软件版本、硬件与拓扑、模型/精度/batch/shape、功耗温度时钟、预热次数与同步点。</li>
+    <li><b>建立端到端基线：</b>Median、P95/P99、min/max、CV = σ/μ、正确性误差。CV 高就别急着宣称 3% 的提升。</li>
+    <li><b>从系统时间线下钻：</b>先 Nsight Systems 找 Critical Path，再对少数 kernel 用 Nsight Compute。</li>
+    <li><b>形成可证伪假设：</b>证据 + 机制 + 预测。“每 step 有 4 ms GPU idle，期间 CPU 提交 200 个小 kernel；融合后 kernel 数和 idle 都应下降。”</li>
+    <li><b>一次只改一个主要变量，</b>正确性通过后用无 Profiler 基准复测；结合 Amdahl 和维护成本决定是否上线。</li>
+  </ol>
+  <ol class="en">
+    <li><b>Define the goal:</b> training: step time, tokens/s, MFU, Goodput; inference: TTFT, TPOT, Goodput under P99, cost per token.</li>
+    <li><b>Fix the conditions:</b> record software versions, hardware and topology, model/precision/batch/shape, power/temperature/clocks, warmup count and sync points.</li>
+    <li><b>Build an end-to-end baseline:</b> median, P95/P99, min/max, CV = σ/μ, correctness error. With a high CV, don't claim a 3% gain.</li>
+    <li><b>Drill down from the system timeline:</b> Nsight Systems for the critical path first, then Nsight Compute on a few kernels.</li>
+    <li><b>Write a falsifiable hypothesis:</b> evidence + mechanism + prediction. “Each step has 4 ms GPU idle while the CPU submits 200 small kernels; after fusion both kernel count and idle should drop.”</li>
+    <li><b>Change one major variable at a time,</b> re-measure without the profiler once correctness passes, and use Amdahl plus maintenance cost to decide whether to ship.</li>
+  </ol>
+  <div class="formula">Speedup = 1 / ((1 − p) + p / s) &nbsp;&nbsp;&nbsp; T<sub>step</sub> = max<sub>path</sub> Σ T<sub>i</sub> (critical path)</div>
+  <h3><span class="zh">APOD：NVIDIA 的迭代框架</span><span class="en">APOD: NVIDIA's iteration frame</span></h3>
+  <p class="zh">APOD 出自 NVIDIA 的 <a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/">CUDA C++ Best Practices Guide</a>，上面的六步法就是它在训练场景下的细化：<b>Assess</b> 用 profiler 找热点并用 Amdahl 估上限 → <b>Parallelize</b> 把热点搬上 GPU / 用现成库 → <b>Optimize</b> 按瓶颈逐项优化 → <b>Deploy</b> 尽早把收益上线、和参考结果比对，再进入下一轮。核心精神是小步快跑，不追求一次到位。</p>
+  <p class="en">APOD comes from NVIDIA's <a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/">CUDA C++ Best Practices Guide</a>; the six steps above are a training-oriented refinement of it: <b>Assess</b> hotspots with a profiler and bound gains with Amdahl → <b>Parallelize</b> move them to the GPU or use libraries → <b>Optimize</b> fix bottlenecks one by one → <b>Deploy</b> ship gains early, compare against reference results, then loop again. The spirit: small iterations, not one big rewrite.</p>
+  <h3><span class="zh">瓶颈分类与第一个实验</span><span class="en">Bottleneck classes and the first experiment</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">类别</span><span class="en">Class</span></th><th><span class="zh">证据</span><span class="en">Evidence</span></th><th><span class="zh">优化清单</span><span class="en">Checklist</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">数据 / 输入</span><span class="en">Data / input</span></td><td><span class="zh">GPU 长时间空闲、CPU 线程繁忙</span><span class="en">GPU idle, CPU threads busy</span></td><td>num_workers, pin_memory, non_blocking, prefetch</td></tr>
+      <tr><td><span class="zh">Launch / 调度</span><span class="en">Launch / dispatch</span></td><td><span class="zh">大量短 kernel 与空隙</span><span class="en">Many short kernels with gaps</span></td><td><span class="zh">融合、torch.compile、CUDA Graph、foreach</span><span class="en">Fusion, torch.compile, CUDA Graphs, foreach</span></td></tr>
+      <tr><td><span class="zh">同步</span><span class="en">Sync</span></td><td><span class="zh">每轮同步锯齿，长 Synchronize</span><span class="en">Sawtooth per step, long Synchronize</span></td><td><span class="zh">去掉 .item()、阻塞拷贝</span><span class="en">Remove .item(), blocking copies</span></td></tr>
+      <tr><td>Memory-bound</td><td><span class="zh">单 kernel 长、DRAM 吞吐高</span><span class="en">Long kernel, high DRAM throughput</span></td><td><span class="zh">合并访问、Shared Memory tiling、向量化、融合、FlashAttention</span><span class="en">Coalescing, shared-mem tiling, vector loads, fusion, FlashAttention</span></td></tr>
+      <tr><td>Compute-bound</td><td><span class="zh">计算管线高</span><span class="en">Compute pipes high</span></td><td><span class="zh">Tensor Core、BF16/FP8、算法与 tiling</span><span class="en">Tensor Cores, BF16/FP8, algorithm and tiling</span></td></tr>
+      <tr><td><span class="zh">通信</span><span class="en">Communication</span></td><td><span class="zh">NCCL 暴露在 Critical Path</span><span class="en">NCCL exposed on the critical path</span></td><td><span class="zh">计算通信重叠、调整 TP/DP、增大计算通信比</span><span class="en">Overlap, re-balance TP/DP, raise compute/comm ratio</span></td></tr>
+      <tr><td><span class="zh">显存容量</span><span class="en">Memory capacity</span></td><td><span class="zh">batch 开不大、OOM</span><span class="en">Can't grow batch, OOM</span></td><td><span class="zh">选择性重计算、ZeRO、混合精度</span><span class="en">Selective recompute, ZeRO, mixed precision</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">正确性是前提</span><span class="en">Correctness comes first</span></h3>
+  <p class="zh">性能数据只在程序正确时有意义。CUDA 自带 <code>compute-sanitizer</code>：<code>memcheck</code>（越界、未对齐、泄漏）、<code>racecheck</code>（Shared Memory 竞争）、<code>initcheck</code>（未初始化读取）、<code>synccheck</code>（同步原语误用）。它们会显著拖慢程序，耗时不能当性能结果。优化版与基线要用相同输入比较 <code>allclose</code>，误差在容差内才谈速度。</p>
+  <p class="en">Performance data means nothing unless the program is correct. CUDA ships <code>compute-sanitizer</code>: <code>memcheck</code> (out-of-bounds, misaligned, leaks), <code>racecheck</code> (shared-memory races), <code>initcheck</code> (uninitialized reads), <code>synccheck</code> (misused sync primitives). They slow programs a lot; never use their timings as performance. Compare optimized vs baseline on identical inputs with <code>allclose</code>; only within tolerance do you talk about speed.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：用 Amdahl 给候选排序</span><span class="en">Example: rank candidates with Amdahl</span></h2>
+  <p class="zh">step = 120 ms。候选 A：把最慢的 12 ms kernel 提速 2 倍；候选 B：消除 18 ms 的 launch 间隙；候选 C：输入等待 24 ms 降到 3 ms。</p>
+  <p class="en">Step = 120 ms. Candidate A: make the slowest 12 ms kernel 2× faster. B: remove 18 ms of launch gaps. C: cut the 24 ms input wait to 3 ms.</p>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">候选</span><span class="en">Candidate</span></th><th>p</th><th>s</th><th><span class="zh">新 step</span><span class="en">New step</span></th><th><span class="zh">整体加速</span><span class="en">Overall</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">A 最慢 kernel ×2</span><span class="en">A slowest kernel ×2</span></td><td class="num">0.10</td><td class="num">2</td><td class="num">114 ms</td><td class="num">1.05×</td></tr>
+      <tr><td><span class="zh">B 消除 launch 间隙</span><span class="en">B remove launch gaps</span></td><td class="num">0.15</td><td class="num">∞</td><td class="num">102 ms</td><td class="num">1.18×</td></tr>
+      <tr><td><span class="zh">C 输入 24 → 3 ms</span><span class="en">C input 24 → 3 ms</span></td><td class="num">0.20</td><td class="num">8</td><td class="num">99 ms</td><td class="num">1.21×</td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">算法：A 为 1 / (0.9 + 0.1/2) = 1 / 0.95 ≈ 1.05；B 为 1 / 0.85 ≈ 1.18；C 为 1 / (0.8 + 0.2/8) = 1 / 0.825 ≈ 1.21。前提是这些段都在 Critical Path 上、彼此没有重叠。公开的大模型训练工作也遵循“先抓最大项”：</p>
+  <p class="en">Arithmetic: A is 1 / (0.9 + 0.1/2) = 1 / 0.95 ≈ 1.05; B is 1 / 0.85 ≈ 1.18; C is 1 / (0.8 + 0.2/8) = 1 / 0.825 ≈ 1.21. This assumes the segments are on the critical path and don't overlap. Public LLM-training work follows the same “biggest item first” rule:</p>
+  <ul class="zh">
+    <li>Korthikanti 等（2022）发现全量激活重计算是大模型训练的一大损失项；改用选择性重计算 + 序列并行后，530B 模型在 2240 张 A100 上的 MFU 从 42.1% 提高到 54.2%。</li>
+    <li>Narayanan 等（2021，Megatron PTD-P）针对流水线气泡提出交错（interleaved）调度，在显存占用相当的情况下吞吐提升 10% 以上。</li>
+  </ul>
+  <ul class="en">
+    <li>Korthikanti et al. (2022) found full activation recomputation to be a major loss in large-model training; with selective recomputation + sequence parallelism, a 530B model on 2240 A100s went from 42.1% to 54.2% MFU.</li>
+    <li>Narayanan et al. (2021, Megatron PTD-P) attacked the pipeline bubble with an interleaved schedule, gaining more than 10% throughput at a similar memory footprint.</li>
+  </ul>
+  <p class="zh"><b>一份合格的结论</b>可以这样写：“在固定版本、相同输入与精度、30 次重复下，优化版正确性通过；Median step 从 A 降到 B，P99 从 C 降到 D；Nsight Systems 显示目标 NVTX 区间 kernel 数从 E 降到 F、GPU idle 缩短；数值仅代表该环境。”</p>
+  <p class="en"><b>An acceptable conclusion</b> reads like this: “With fixed versions, identical inputs and precision and 30 repeats, the optimized version passes correctness; median step went from A to B and P99 from C to D; Nsight Systems shows the target NVTX range dropped from E to F kernels with shorter GPU idle; numbers apply to this environment only.”</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>同时改 batch、精度、DataLoader、kernel 和编译选项。</b>快了也说不清是谁的功劳，回退时也不知道砍哪个。</li>
+    <li><b>只报平均值或最好的一次。</b>平均值好看但 P99 变差，或者一次异常值扭曲结论。</li>
+    <li><b>先改最显眼的 kernel。</b>没算 Amdahl 就动手，常常花一周换来 5%。</li>
+    <li><b>把 Occupancy 或 GPU Util 当 KPI。</b>它们是诊断数据，业务指标才是目标。</li>
+    <li><b>优化后结果变了还拿来比速度。</b>精度、归约顺序、随机数、偷偷变小的 batch 都会制造假加速。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Changing batch, precision, DataLoader, kernels and compile flags together.</b> Even if it's faster you can't credit anything, or know what to roll back.</li>
+    <li><b>Reporting only the mean or the best run.</b> The mean improves while P99 worsens, or one outlier skews the result.</li>
+    <li><b>Starting with the most visible kernel.</b> Without an Amdahl check you can spend a week to gain 5%.</li>
+    <li><b>Treating occupancy or GPU util as the KPI.</b> They are diagnostics; the business metric is the goal.</li>
+    <li><b>Comparing speed when outputs changed.</b> Precision, reduction order, RNG or a quietly smaller batch all create fake speedups.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：如何证明一次优化有效？</span><span class="en">Interview: how do you prove an optimization works?</span></summary><div>
+    <p class="zh">固定工作负载与环境，一次只改一个变量；验证输出正确；重复测量 P50/P95 并保存原始数据；用 Profiler 证据解释机制（例如 kernel 数、idle、DRAM 字节下降）；跨尺寸复测；最后在不带 Profiler 的真实路径确认端到端收益，并报告显存与尾延迟的副作用。</p>
+    <p class="en">Fix workload and environment, change one variable; verify outputs; repeat measurements for P50/P95 and keep raw data; explain the mechanism with profiler evidence (fewer kernels, less idle, fewer DRAM bytes); re-test across sizes; finally confirm the end-to-end gain on the real path without a profiler, and report side effects on memory and tail latency.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：为什么 MFU 比 GPU 利用率更重要？</span><span class="en">Interview: why is MFU more important than GPU utilization?</span></summary><div>
+    <p class="zh">GPU 利用率只说明 GPU 是否有活，忙碌可能是低效访存或等待；MFU = 实际有效 FLOPS / 理论峰值，直接衡量有效计算。另外，MFU 是结果不是目标：真正要做的是在显存、通信、计算之间找到最优平衡点。</p>
+    <p class="en">GPU utilization only says the GPU has work; it may be busy with inefficient memory access or waiting. MFU = achieved useful FLOPS / peak, so it measures useful compute directly. Also, MFU is an outcome, not the goal; the real job is balancing memory, communication and compute.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">改善有章法：先定目标掐秒表，把损失排成帕累托，先抓最大的那一项，每次只改一件事，质检合格再回到起点。</p>
+  <p class="en">Improve with discipline: set the goal and time it, sort losses into a Pareto list, fix the biggest one, change one thing at a time, pass QC, then loop.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="perf-loop,bottleneck,mfu,roofline,nsight-systems,nsight-compute"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/">CUDA C++ Best Practices Guide (APOD)</a> — NVIDIA</li><li><a href="https://docs.nvidia.com/compute-sanitizer/">Compute Sanitizer documentation</a> — NVIDIA</li><li><a href="https://arxiv.org/abs/2205.05198">Reducing Activation Recomputation in Large Transformer Models</a> — Korthikanti et al., 2022</li><li><a href="https://arxiv.org/abs/2104.04473">Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM</a> — Narayanan et al., 2021</li><li>Validity of the Single Processor Approach to Achieving Large Scale Computing Capabilities — G. Amdahl, AFIPS 1967</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const W = document.getElementById('om-wheel'), R = document.getElementById('om-right');
+  const DEPT = '#c2410c', RED = '#d93a1f', GRN = '#15803d', BLUE = '#1d5fd6', GRY = '#9aa6b2', STEEL = '#22313f';
+  // ---------- wheel ----------
+  const CX = 190, CY = 230, RR = 140;
+  const names = [{ zh: '定目标', en: 'Goal' }, { zh: '测基线', en: 'Baseline' }, { zh: '定位', en: 'Locate' }, { zh: '假设', en: 'Predict' }, { zh: '只改一处', en: 'Change one' }, { zh: '验证复测', en: 'Verify' }];
+  const pos = k => { const a = (-90 + k * 60) * Math.PI / 180; return [CX + RR * Math.cos(a), CY + RR * Math.sin(a)]; };
+  for (let k = 0; k < 6; k++) {
+    const a1 = (-90 + k * 60 + 17) * Math.PI / 180, a2 = (-90 + (k + 1) * 60 - 17) * Math.PI / 180;
+    S('path', { d: `M${CX + RR * Math.cos(a1)} ${CY + RR * Math.sin(a1)} A${RR} ${RR} 0 0 1 ${CX + RR * Math.cos(a2)} ${CY + RR * Math.sin(a2)}`, stroke: GRY, 'stroke-width': 3, fill: 'none', 'marker-end': 'url(#om-ah)' }, W);
+  }
+  const stC = [], stT = [];
+  names.forEach((n, k) => {
+    const [x, y] = pos(k);
+    stC.push(S('circle', { class: 'st', cx: x, cy: y, r: 38, fill: '#ffffff', stroke: STEEL, 'stroke-width': 2 }, W));
+    S('text', { x, y: y - 6, 'text-anchor': 'middle', 'font-size': 15, 'font-weight': 700, fill: DEPT, text: k + 1 }, W);
+    stT.push(S('text', { x, y: y + 13, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: '#1b2026' }, W));
+  });
+  const ring = S('circle', { class: 'ring', cx: 0, cy: 0, r: 45, fill: 'none', stroke: '#ffc400', 'stroke-width': 6 }, W);
+  const cT1 = S('text', { x: CX, y: CY - 8, 'text-anchor': 'middle', 'font-size': 14, 'font-weight': 700, fill: 'currentColor' }, W);
+  const cT2 = S('text', { x: CX, y: CY + 14, 'text-anchor': 'middle', 'font-size': 13, fill: 'currentColor' }, W);
+  // ---------- right: step-time bar ----------
+  const BX = 420, PX = 3.4; // px per ms
+  const stepTitle = S('text', { x: BX, y: 26, 'font-size': 13, 'font-weight': 700, fill: 'currentColor' }, R);
+  const segs = {}, segL = {};
+  const SEG = [['input', 'Input', GRY], ['launch', 'Launch gap', '#7a3fd1'], ['kernel', 'GPU kernels', BLUE], ['comm', 'Comm + sync', '#0f8a8a']];
+  SEG.forEach(([k, n, c]) => { segs[k] = S('rect', { class: 'seg', y: 36, height: 34, rx: 3, fill: c }, R); segL[k] = S('text', { y: 58, 'font-size': 12, fill: '#ffffff', 'font-weight': 700 }, R); });
+  const hot = S('rect', { class: 'seg', y: 36, height: 34, fill: 'none', stroke: '#ffc400', 'stroke-width': 3, rx: 3 }, R);
+  const stepNum = S('text', { y: 58, 'font-size': 13, 'font-weight': 700, fill: 'currentColor' }, R);
+  const baseT = S('text', { x: BX, y: 92, 'font-size': 12.5, fill: 'currentColor', style: 'white-space:pre' }, R);
+  // ---------- Pareto ----------
+  const parT = S('text', { x: BX, y: 124, 'font-size': 13, 'font-weight': 700, fill: 'currentColor' }, R);
+  const PB = [
+    { id: 'input', zh: '输入等待', en: 'Input wait', c: GRY },
+    { id: 'launch', zh: 'launch 间隙', en: 'Launch gaps', c: '#7a3fd1' },
+    { id: 'comm', zh: '通信 + 同步', en: 'Comm + sync', c: '#0f8a8a' },
+    { id: 'hotk', zh: '最慢 kernel', en: 'Slowest kernel', c: BLUE }
+  ];
+  PB.forEach(b => {
+    b.g = S('g', { class: 'pb' }, R);
+    b.lab = S('text', { x: 548, y: 22, 'text-anchor': 'end', 'font-size': 12.5, fill: 'currentColor' }, b.g);
+    b.bar = S('rect', { x: 556, y: 8, height: 20, rx: 3, fill: b.c }, b.g);
+    b.val = S('text', { y: 23, 'font-size': 12.5, 'font-weight': 700, fill: 'currentColor' }, b.g);
+  });
+  // ---------- card ----------
+  S('rect', { x: 412, y: 292, width: 476, height: 150, rx: 10, fill: '#fff8d6', stroke: '#1b2026' }, R);
+  const kT = S('text', { x: 426, y: 316, 'font-size': 13.5, 'font-weight': 700, fill: DEPT }, R);
+  const kL = [0, 1, 2, 3, 4].map(k => S('text', { x: 426, y: 340 + k * 21, 'font-size': 12.5, fill: '#1b2026' }, R));
+  // states: [input, launch, kernel(incl hot), comm, hot]
+  const ST = { r1: { input: 24, launch: 18, kernel: 62, comm: 16, hotk: 12 }, r2: { input: 3, launch: 18, kernel: 62, comm: 16, hotk: 12 }, r3: { input: 3, launch: 4, kernel: 62, comm: 16, hotk: 12 } };
+  const C = [
+    { t: { zh: '① 定目标', en: '① Set the goal' }, l: { zh: ['目标：单步时间 / tokens/s / MFU，而不是“GPU Util 越高越好”。', '一个死循环 kernel 也能让 GPU Util 很高，却没有任何 Goodput。', '先把要提升的业务指标写下来。'], en: ['Goal: step time / tokens/s / MFU, not “higher GPU util”.', 'A spinning kernel can show high GPU util with zero Goodput.', 'Write down the business metric to improve first.'] } },
+    { t: { zh: '② 测基线：秒表要准', en: '② Baseline: a trustworthy stopwatch' }, l: { zh: ['warmup 后重复 30 次，CUDA 计时边界同步。', '报告 Median、P95、CV；CV 高就先稳住环境。', '同时记录版本、shape、精度、温度和时钟。'], en: ['30 repeats after warmup, sync at CUDA timing boundaries.', 'Report median, P95, CV; if CV is high, stabilize first.', 'Also record versions, shapes, precision, temperature, clocks.'] } },
+    { t: { zh: '③ 定位：时间去哪了', en: '③ Locate: where did the time go' }, l: { zh: ['Nsight Systems 把 120 ms 拆开：输入 24、launch 18、', 'kernel 62、通信与同步 16。黄框是最慢的那个 kernel（12 ms）。', '只有 Critical Path 上的段才算损失。'], en: ['Nsight Systems splits 120 ms: input 24, launch 18,', 'kernels 62, comm + sync 16. Yellow box: the slowest kernel (12 ms).', 'Only segments on the critical path count as losses.'] } },
+    { t: { zh: '帕累托：损失按大小排队', en: 'Pareto: sort the losses' }, l: { zh: ['最大的是输入等待 24 ms，不是大家盯着的 kernel。', 'Amdahl：最慢 kernel 提速 2× 只省 6 ms → 1.05×。', '输入 24 → 3 ms 可省 21 ms → 1.21×。先抓它。'], en: ['The biggest is input wait (24 ms), not the famous kernel.', 'Amdahl: the slowest kernel at 2× saves 6 ms → 1.05×.', 'Input 24 → 3 ms saves 21 ms → 1.21×. Go for it first.'] } },
+    { t: { zh: '④ 写可证伪的假设', en: '④ Write a falsifiable hypothesis' }, l: { zh: ['证据：step 开头 24 ms 无 GPU 活动，CPU 在预处理。', '机制：单进程加载 + pageable 拷贝。', '预测：4 worker + pin_memory + 预取后 step ≤ 102 ms，loss 不变。'], en: ['Evidence: no GPU work for 24 ms; the CPU is preprocessing.', 'Mechanism: single-process loading + pageable copies.', 'Prediction: 4 workers + pin_memory + prefetch → step ≤ 102 ms, same loss.'] } },
+    { t: { zh: '⑤⑥ 只改这一处，质检后复测', en: '⑤⑥ Change only this, QC, re-measure' }, l: { zh: ['只改 DataLoader 配置，其他全部不动。', '正确性：loss 曲线与基线一致 ✓', '无 Profiler 复测：120 → 99 ms（示意），预测成立。'], en: ['Change only the DataLoader config; nothing else.', 'Correctness: loss curve matches baseline ✓', 'Profiler-free re-run: 120 → 99 ms (illustrative). Prediction holds.'] } },
+    { t: { zh: '第二轮：回到 ③ 重新排队', en: 'Round 2: back to ③, re-sort' }, l: { zh: ['新第一名：launch 间隙 18 ms（通信 16 紧随，但改起来更贵）。', '假设：融合小算子 + CUDA Graph，kernel 数与 idle 都应下降。', '复测：99 → 85 ms（示意）。'], en: ['New #1: launch gaps, 18 ms (comm 16 is close but costlier).', 'Hypothesis: fuse small ops + CUDA Graph; kernel count and idle drop.', 'Re-measure: 99 → 85 ms (illustrative).'] } },
+    { t: { zh: '何时停手：收益 < 成本', en: 'When to stop: gain < cost' }, l: { zh: ['剩下：通信 16（改并行策略成本高）、kernel 优化 ≤ 6 ms。', '评估工程复杂度与维护成本，值得才继续下一轮。', '把命令、配置、原始报告和结论边界存档（APOD 的 Deploy）。'], en: ['Left: comm 16 (costly parallelism change), kernel work ≤ 6 ms.', 'Weigh engineering and maintenance cost; loop only if worth it.', 'Archive commands, configs, raw reports and limits (APOD Deploy).'] } }
+  ];
+  const steps = [
+    { zh: '改善循环第 1 站：先定目标。要提升的是 step time / tokens/s / MFU，不是 GPU 利用率这个表面数字。', en: 'Station 1: set the goal. Improve step time / tokens/s / MFU, not the surface number called GPU utilization.' },
+    { zh: '第 2 站：掐准秒表。warmup、重复、同步，报告中位数、P95 和 CV，基线 120 ms。', en: 'Station 2: a reliable stopwatch. Warmup, repeats, syncs; report median, P95 and CV. Baseline: 120 ms.' },
+    { zh: '第 3 站：用时间线把 120 ms 拆开，标出谁在 Critical Path 上。', en: 'Station 3: split the 120 ms with a timeline and mark what is on the critical path.' },
+    { zh: '把损失按大小排成帕累托：输入 24 > launch 18 > 通信 16 > 最慢 kernel 12。用 Amdahl 算各自上限。', en: 'Sort losses into a Pareto list: input 24 > launch 18 > comm 16 > slowest kernel 12. Bound each with Amdahl.' },
+    { zh: '第 4 站：对最大项写可证伪的假设——证据、机制、预测，预测要能被数字推翻。', en: 'Station 4: write a falsifiable hypothesis for the top item: evidence, mechanism, and a prediction numbers can refute.' },
+    { zh: '第 5、6 站：只改 DataLoader 一处，质检（正确性）合格，再无 Profiler 复测：120 → 99 ms。', en: 'Stations 5–6: change only the DataLoader, pass QC (correctness), re-measure without the profiler: 120 → 99 ms.' },
+    { zh: '回到第 3 站重新排队，新的第一名是 launch 间隙，融合 + CUDA Graph 后 99 → 85 ms。', en: 'Back to station 3 and re-sort: launch gaps are now first; fusion + CUDA Graph bring 99 → 85 ms.' },
+    { zh: '剩下的损失改起来贵、收益小，就停手：存档证据与结论边界，上线收益。', en: 'What remains is costly to fix for little gain, so stop: archive the evidence and its limits, and ship the gain.' }
+  ];
+  const ringAt = [0, 1, 2, 2, 3, 5, 2, 5];
+  const render = i => {
+    const L = FA.lang();
+    const [rx, ry] = pos(ringAt[i]);
+    ring.style.transform = `translate(${rx}px,${ry}px)`;
+    stC.forEach((c, k) => c.setAttribute('fill', k === ringAt[i] ? '#fff3c4' : '#ffffff'));
+    stT.forEach((t, k) => { t.textContent = names[k][L]; });
+    cT1.textContent = L === 'zh' ? '最大损失优先' : 'Biggest loss first';
+    cT2.textContent = (L === 'zh' ? '第 ' : 'round ') + (i >= 6 ? 2 : 1) + (L === 'zh' ? ' 轮' : '');
+    const s = i >= 7 ? ST.r3 : i >= 5 ? ST.r2 : ST.r1;
+    const total = s.input + s.launch + s.kernel + s.comm;
+    let x = BX;
+    SEG.forEach(([k, n]) => {
+      const w = s[k] * PX;
+      segs[k].setAttribute('x', x); segs[k].setAttribute('width', Math.max(0, w - 1.5));
+      segs[k].classList.toggle('hide', i < 1);
+      segL[k].setAttribute('x', x + 4); segL[k].textContent = (i >= 2 && w > n.length * 6.6 + 8) ? n : '';
+      if (k === 'kernel') { hot.setAttribute('x', x + w - s.hotk * PX - 1.5); hot.setAttribute('width', s.hotk * PX); }
+      x += w;
+    });
+    SEG.forEach(([k]) => segs[k].setAttribute('opacity', i >= 2 ? .92 : .35));
+    hot.classList.toggle('hide', i < 2 || i === 5 || i === 6);
+    stepNum.setAttribute('x', x + 8); stepNum.textContent = i >= 1 ? total + ' ms' : '';
+    stepNum.setAttribute('fill', total < 120 ? GRN : 'currentColor');
+    stepTitle.textContent = L === 'zh' ? '一个 step 的时间（Critical Path）' : 'Time of one step (critical path)';
+    baseT.textContent = i === 1 ? 'P50 120 ms   P95 124 ms   CV 1.5%   (illustrative)' : i === 6 ? (L === 'zh' ? '99 ms → 融合 + CUDA Graph → 85 ms（示意）' : '99 ms → fusion + CUDA Graph → 85 ms (illustrative)') : (i >= 5 ? (L === 'zh' ? '基线 120 ms → 现在 ' : 'baseline 120 ms → now ') + total + ' ms' : '');
+    // Pareto bars: losses only
+    parT.textContent = i >= 3 ? (L === 'zh' ? '损失清单（帕累托，ms）' : 'Loss list (Pareto, ms)') : '';
+    const vals = { input: s.input, launch: s.launch, comm: s.comm, hotk: s.hotk };
+    const order = PB.slice().sort((a, b) => vals[b.id] - vals[a.id] || PB.indexOf(a) - PB.indexOf(b));
+    order.forEach((b, r) => {
+      b.g.style.transform = `translate(0px,${134 + r * 36}px)`;
+      b.g.classList.toggle('hide', i < 3);
+      b.lab.textContent = b[L];
+      const w = vals[b.id] * 11;
+      b.bar.setAttribute('width', Math.max(2, w));
+      b.bar.setAttribute('stroke', r === 0 && i >= 3 && i !== 7 ? '#ffc400' : 'none'); b.bar.setAttribute('stroke-width', 3);
+      b.val.setAttribute('x', 562 + w);
+      const save = b.id === 'hotk' ? (L === 'zh' ? '（×2 只省 6）' : ' (×2 saves 6)') : '';
+      b.val.textContent = vals[b.id] + save;
+    });
+    const c = C[i];
+    kT.textContent = c.t[L];
+    kL.forEach((t, k) => { t.textContent = c.l[L][k] || ''; });
+  };
+  FA.player('#a1', { steps, render, interval: 3600 });
+}
+</script>
+</body>
+</html>

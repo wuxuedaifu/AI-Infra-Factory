@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DeepSeek：软件突破硬件限制 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .cell,#a1 .nbox{transition:fill .5s,stroke .5s,stroke-width .5s,opacity .5s}
+#a1 .crate{transform-box:fill-box;transform-origin:center;transition:transform .8s,opacity .5s}
+#a1 .pg{transition:opacity .5s}
+#a1 .bar{transform-box:fill-box;transform-origin:left;transition:transform .9s cubic-bezier(.4,.1,.2,1)}
+#a1 .top{transition:opacity .5s}
+#a1 .hide{opacity:0}
+</style>
+</head>
+<body data-topic="deepseek-case">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">一家工厂买不到最新款机床，手里是一批“出口版”设备（H800）：单台机器不慢，但<b>园区之间的货运干线只有园区内传送带的约 1/3</b>（V3 报告给出的有效带宽：IB 约 50 GB/s，NVLink 约 160 GB/s）。按老办法生产，产品一多，卡车就堵在干线上，机器干等。</p>
+    <p class="zh">厂长没有去求更好的机器，而是<b>改工艺</b>：把一个全能大车间拆成 256 个专科小组，每件产品只找最合适的 8 个小组加工（MoE，少算）；规定每件产品最多跑 4 个园区（node-limited routing，少上干线）；装车前把货压成一半体积（FP8 dispatch，少搬）；卡车在路上时，车间同时加工下一批（DualPipe 重叠，藏起等待）；订单笔记改成速记（MLA，KV Cache 少存）；再给忙闲不均的小组调“派单优先级”（辅助损失无关的负载均衡）。</p>
+    <p class="zh">结果：旧设备跑出了新纪录。但每一招都有代价：拆小组带来了跨园区物流，压缩货物要额外的称重标签，重叠需要专门留出工人搬货。工艺革新的本质是<b>把一个瓶颈换成更好管理的瓶颈</b>。</p>
+    <p class="en">A factory can't buy the newest machines. It has “export edition” equipment (H800): each machine is quick, but <b>the highway between industrial parks carries only about 1/3 of what the in-park conveyors carry</b> (effective bandwidths given in the V3 report: IB about 50 GB/s, NVLink about 160 GB/s). Run the old way, and as volume grows the trucks jam the highway while machines sit idle.</p>
+    <p class="en">The manager doesn't beg for better machines. He <b>changes the process</b>: split one giant workshop into 256 specialist crews and send each product only to its best 8 (MoE: compute less); allow each product to visit at most 4 parks (node-limited routing: fewer highway trips); squeeze cargo to half size before loading (FP8 dispatch: move less); keep machining the next batch while trucks are on the road (DualPipe overlap: hide the wait); switch order notes to shorthand (MLA: smaller KV cache); and nudge dispatch priority for crews that are too busy or too idle (auxiliary-loss-free balancing).</p>
+    <p class="en">Old machines set a new record. But every move has a price: crews create cross-park logistics, compressed cargo needs scale labels, overlap needs workers set aside to haul. Process innovation means <b>trading one bottleneck for a more manageable one</b>.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>DeepSeek-V3</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">园区内传送带 vs 城际干线</span><span class="en">In-park conveyor vs intercity highway</span></td><td>NVLink ≈160 GB/s vs IB ≈50 GB/s (H800, V3 report)</td><td><span class="zh">真正的硬约束是互联，不是“HBM 慢”</span><span class="en">The hard limit is interconnect, not “slow HBM”</span></td></tr>
+      <tr><td><span class="zh">256 个专科小组，每件只找 8 个</span><span class="en">256 specialist crews, 8 per product</span></td><td>DeepSeekMoE: 256 routed + 1 shared expert, top-8</td><td><span class="zh">671B 总参数，每 token 约 37B 激活</span><span class="en">671B total, about 37B active per token</span></td></tr>
+      <tr><td><span class="zh">每件最多跑 4 个园区</span><span class="en">At most 4 parks per product</span></td><td>Node-limited routing (M ≤ 4)</td><td><span class="zh">把流量留在机内高带宽域</span><span class="en">Keeps traffic in the fast in-node domain</span></td></tr>
+      <tr><td><span class="zh">装车前压缩货物 + 称重标签</span><span class="en">Compress cargo + scale labels</span></td><td>FP8 <span class="zh">细粒度缩放</span><span class="en">fine-grained scaling</span> (1×128, 128×128)</td><td><span class="zh">计算更快、字节更少，敏感路径留高精度</span><span class="en">Faster math, fewer bytes; sensitive paths stay high-precision</span></td></tr>
+      <tr><td><span class="zh">卡车在路上时车间不停</span><span class="en">Keep machining while trucks drive</span></td><td>DualPipe + <span class="zh">通信计算重叠</span><span class="en">comm/compute overlap</span></td><td><span class="zh">把通信藏到关键路径外</span><span class="en">Hides comms off the critical path</span></td></tr>
+      <tr><td><span class="zh">专门留出搬运工</span><span class="en">Workers set aside for hauling</span></td><td><span class="zh">为通信保留约 20 个 SM</span><span class="en">About 20 SMs reserved for comms</span></td><td><span class="zh">留少了货送不出，留多了加工变慢</span><span class="en">Too few: cargo stalls; too many: GEMMs slow down</span></td></tr>
+      <tr><td><span class="zh">订单笔记改速记</span><span class="en">Shorthand order notes</span></td><td>MLA (latent KV)</td><td><span class="zh">每 token KV 约 70 KB，提升并发与长上下文</span><span class="en">About 70 KB KV per token: more concurrency, longer context</span></td></tr>
+      <tr><td><span class="zh">调派单优先级，不改产品本身</span><span class="en">Adjust dispatch priority, not the product</span></td><td><span class="zh">辅助损失无关的负载均衡（路由 bias）</span><span class="en">Aux-loss-free balancing (routing bias)</span></td><td><span class="zh">压住最忙小组，又不干扰主 loss</span><span class="en">Tames the busiest expert without hurting the main loss</span></td></tr>
+      <tr><td><span class="zh">一次试做多看几步</span><span class="en">Look several items ahead per trial</span></td><td>MTP (multi-token prediction)</td><td><span class="zh">更密的训练信号，推理时可做推测解码</span><span class="en">Denser training signal; drafts for speculative decoding</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：旧设备的工艺革新</span><span class="en">Animation: process innovation on old machines</span></h2>
+  <p class="zh">上方：8 个园区（节点），每个 32 个专科小组（专家），共 256 个；V3 训练用 64 路 EP 跨 8 个节点。左侧是路由器。下方面板随步骤切换细节。</p>
+  <p class="en">Top: 8 parks (nodes) with 32 specialist crews (experts) each, 256 in total; V3 training used 64-way EP across 8 nodes. The router is on the left. The lower panel changes with each step.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 470" role="img" aria-label="DeepSeek co-design animation">
+      <g id="top" class="top"></g>
+      <g id="crates"></g>
+      <line x1="140" y1="268" x2="890" y2="268" stroke="#9aa6b2" stroke-opacity=".5"/>
+      <text id="ptitle" x="20" y="292" font-size="14" font-weight="700" fill="#e5482d"></text>
+      <g id="panel"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh">“软件突破硬件限制”不是让慢卡违反物理定律，而是：当算力、显存、互联或成本成为硬约束时，通过<b>模型架构、数值格式、并行策略、通信 Kernel、调度与存储的联合设计</b>，减少本不必发生的计算与数据移动，并把不可避免的开销藏到关键路径之外。</p>
+  <p class="en">“Software beats hardware limits” does not mean a slow card breaks physics. It means: when compute, memory, interconnect or cost is a hard constraint, <b>co-design the model architecture, number formats, parallelism, communication kernels, scheduling and storage</b> to remove computation and data movement that never needed to happen, and hide the unavoidable overhead off the critical path.</p>
+
+  <h3><span class="zh">官方公开事实（V3 技术报告）</span><span class="en">Official facts (V3 technical report)</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">项目</span><span class="en">Item</span></th><th><span class="zh">口径</span><span class="en">Value</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">总参数 / 每 token 激活</span><span class="en">Total / activated per token</span></td><td>671B / ≈37B</td></tr>
+      <tr><td><span class="zh">预训练数据</span><span class="en">Pre-training data</span></td><td>14.8T tokens</td></tr>
+      <tr><td><span class="zh">训练集群</span><span class="en">Training cluster</span></td><td>2,048 × NVIDIA H800 (Hopper); <span class="zh">节点内 NVLink/NVSwitch，节点间 InfiniBand</span><span class="en">NVLink/NVSwitch inside a node, InfiniBand across nodes</span></td></tr>
+      <tr><td><span class="zh">形状</span><span class="en">Shape</span></td><td>61 layers, d_model 7168; MLA KV latent 512 + RoPE 64</td></tr>
+      <tr><td><span class="zh">训练并行</span><span class="en">Training parallelism</span></td><td>16-way PP, 64-way EP <span class="zh">跨 8 个节点</span><span class="en">across 8 nodes</span>, ZeRO-1 DP; <span class="zh">每 token 最多发往 4 个节点</span><span class="en">each token sent to at most 4 nodes</span></td></tr>
+      <tr><td>MoE</td><td><span class="zh">每层 1 个 shared expert + 256 个 routed experts，每 token 选 8 个</span><span class="en">1 shared + 256 routed experts per layer, 8 routed experts per token</span></td></tr>
+      <tr><td><span class="zh">结构</span><span class="en">Architecture</span></td><td>MLA, DeepSeekMoE, MTP</td></tr>
+      <tr><td><span class="zh">训练系统</span><span class="en">Training system</span></td><td>FP8 mixed precision, DualPipe, cross-node EP, comm/compute overlap</td></tr>
+      <tr><td><span class="zh">完整训练运行</span><span class="en">Full training run</span></td><td><span class="zh">2.788M H800 GPU 小时（预训练 2.664M + 长上下文扩展 0.119M + 后训练 0.005M），按 $2/GPU 小时 ≈ $5.576M</span><span class="en">2.788M H800 GPU-hours (pre-training 2.664M + context extension 0.119M + post-training 0.005M); at $2/GPU-hour ≈ $5.576M</span></td></tr>
+    </tbody>
+  </table></div>
+
+  <h3><span class="zh">五个动作与因果链</span><span class="en">Five moves and the causal chain</span></h3>
+  <ul class="zh">
+    <li><b>少算</b>：MoE 让每 token 只激活少量专家；MTP 让一次前向承担更多训练信号。</li>
+    <li><b>少存、少搬</b>：MLA 压缩 KV；dispatch 用更低精度。</li>
+    <li><b>算得更便宜</b>：细粒度缩放的 FP8 训练 + 定制 GEMM（DeepGEMM）。</li>
+    <li><b>把等待藏起来</b>：DualPipe、双 batch overlap、通信 Kernel 与计算并行。</li>
+    <li><b>让最慢者不拖全局</b>：路由负载均衡、node-limited routing、冗余专家。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Compute less</b>: MoE activates few experts per token; MTP gets more training signal per forward pass.</li>
+    <li><b>Store and move less</b>: MLA compresses KV; dispatch uses lower precision.</li>
+    <li><b>Compute cheaper</b>: FP8 training with fine-grained scaling plus custom GEMMs (DeepGEMM).</li>
+    <li><b>Hide the wait</b>: DualPipe, two-batch overlap, communication kernels running beside compute.</li>
+    <li><b>Don't let the slowest drag everyone</b>: routing balance, node-limited routing, redundant experts.</li>
+  </ul>
+  <p class="zh">它们环环相扣：MoE 降低计算 → 引入 All-to-All；要让专家 GEMM 够大 → 需要更大全局 batch → 推动跨节点 EP；EP 变大 → 通信成为问题 → DeepEP 与计算通信重叠。</p>
+  <p class="en">They chain together: MoE cuts compute → adds All-to-All; making expert GEMMs big enough → needs a larger global batch → pushes cross-node EP; bigger EP → communication becomes the problem → DeepEP and comm/compute overlap.</p>
+
+  <h3>MoE</h3>
+  <div class="formula">FLOPs_dense ∝ 2·N_token·d_model·d_ff &nbsp;&nbsp; FLOPs_moe ∝ 2·N_token·K·d_model·d_e + FLOPs_router</div>
+  <p class="zh">总容量随专家数 E 增长，每 token 计算随 K 增长；K ≪ E 就把“容量”和“计算”解耦。代价：hidden → router/top-k → dispatch → grouped GEMM → combine，带来不规则访存、All-to-All、小矩阵和负载不均。同步层要等最慢专家，所以看 <b>max/mean</b> 而不是平均。</p>
+  <p class="en">Capacity grows with the number of experts E, per-token compute with K; K ≪ E decouples the two. The cost: hidden → router/top-k → dispatch → grouped GEMM → combine, which brings irregular memory access, All-to-All, small matrices and imbalance. A synchronous layer waits for the busiest expert, so watch <b>max/mean</b>, not the mean.</p>
+  <div class="formula">e* = TopK_e( s_e(x) + b_e ) &nbsp;&nbsp; b_e ← b_e + η·(n̄ − n_e) &nbsp;&nbsp; Imbalance = max_e n_e / mean_e n_e</div>
+  <p class="zh">辅助损失无关：bias b_e 只参与<b>选谁</b>，不改专家输出值，欠载专家 bias 上调、过载下调（第二式为教学抽象）。</p>
+  <p class="en">Aux-loss-free: the bias b_e only affects <b>who is chosen</b>, never the expert's output; under-loaded experts get a higher bias, overloaded ones lower (the update rule is a teaching abstraction).</p>
+
+  <h3>MLA</h3>
+  <div class="formula">MHA: L × 2 × H_kv × D_h × B &nbsp;&nbsp; MLA: L × (D_latent + D_rope) × B = 61 × (512 + 64) × 2 = 70,272 B/token</div>
+  <p class="zh">MLA 学习低秩联合潜变量，计算时吸收/重构投影，不是简单“把 KV 改低精度”或少几个头。收益传到最大并发、长上下文容量和 decode 的内存流量；代价是额外投影和专用 Kernel（FlashMLA）。</p>
+  <p class="en">MLA learns a low-rank joint latent and absorbs or reconstructs projections at compute time; it is not “lower-precision KV” or just fewer heads. Gains flow into max concurrency, long-context capacity and decode memory traffic; the costs are extra projections and a dedicated kernel (FlashMLA).</p>
+
+  <h3>FP8 · DualPipe · <span class="zh">通信 SM</span><span class="en">comm SMs</span> · MTP</h3>
+  <div class="formula">q = clip(round(x / s), q_min, q_max), &nbsp; x̂ = s·q &nbsp;&nbsp; (activations: 1×128 tiles, weights: 128×128 blocks)</div>
+  <div class="formula">serial: M·(C + T) &nbsp;&nbsp; overlapped ≈ C + T + (M − 1)·max(C, T)</div>
+  <div class="formula">T_step ≈ max( T_compute(SM_compute), T_comm(SM_comm) ) + T_unhidden</div>
+  <div class="formula">MTP / speculative: Throughput_eff ≈ a / (T_v + T_d)</div>
+  <p class="zh">FP8 的收益可能来自 Tensor Core 吞吐、HBM 流量和 dispatch 字节，但若形状小、量化开销大或被通信延迟支配，就拿不到理论倍数。DualPipe 让微批从流水线两端双向进入，同时减少 bubble 和裸露通信；它要求模型实现专门的 <code>overlapped_forward_backward</code>，不是一个开关。</p>
+  <p class="en">FP8 can pay off in Tensor Core throughput, HBM traffic and dispatch bytes, but small shapes, quantization overhead or latency-bound comms erase the theoretical multiple. DualPipe feeds micro-batches from both ends of the pipeline, cutting bubbles and exposed comms at once; it needs a model-specific <code>overlapped_forward_backward</code>, not a switch.</p>
+
+  <h3><span class="zh">推理：同一模型，另一套并行</span><span class="en">Inference: same model, different parallelism</span></h3>
+  <p class="zh">DeepSeek 在 2025 年开源周公开的推理系统概览（一个 24 小时的生产统计窗口）采用 PD 分离：prefill 用 EP32，decode 用 EP144。prefill token 多，GEMM 大，偏计算；decode 每步 token 少，偏权重/KV 访问和延迟，更大 EP 让每卡持有更少专家，但通信更多，于是需要双 batch 重叠隐藏 dispatch/combine。这是一个时间窗的观测，不是规格保证。</p>
+  <p class="en">The inference-system overview DeepSeek published in its 2025 Open-Source Week (a 24-hour production statistics window) used prefill/decode disaggregation: EP32 for prefill, EP144 for decode. Prefill has many tokens and big GEMMs, so it is compute-leaning; decode has few tokens per step and is bound by weight/KV reads and latency. Bigger EP means fewer experts per GPU but more comms, hence two-batch overlap to hide dispatch/combine. It is one time window's observation, not a spec.</p>
+
+  <h3><span class="zh">开源基础设施地图</span><span class="en">Open-source infrastructure map</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">组件</span><span class="en">Component</span></th><th><span class="zh">解决的问题</span><span class="en">Solves</span></th><th><span class="zh">不能误解为</span><span class="en">Is not</span></th></tr></thead>
+    <tbody>
+      <tr><td>FlashMLA</td><td><span class="zh">MLA prefill/decode 的高性能 Attention Kernel</span><span class="en">Fast MLA attention kernels for prefill/decode</span></td><td><span class="zh">任意 GPU 上的通用 Attention 替代</span><span class="en">A drop-in attention for any GPU</span></td></tr>
+      <tr><td>DeepGEMM</td><td><span class="zh">FP8/BF16、MoE grouped GEMM</span><span class="en">FP8/BF16 and MoE grouped GEMMs</span></td><td><span class="zh">所有形状都胜过厂商库</span><span class="en">Faster than vendor libs for every shape</span></td></tr>
+      <tr><td>DeepEP</td><td><span class="zh">MoE dispatch/combine，高吞吐与低延迟</span><span class="en">MoE dispatch/combine, high-throughput and low-latency</span></td><td><span class="zh">单卡也能复现 RDMA/NVLink 收益</span><span class="en">Reproducible on one GPU without RDMA/NVLink</span></td></tr>
+      <tr><td>DualPipe</td><td><span class="zh">双向流水线与计算通信重叠 schedule</span><span class="en">Bidirectional pipeline + overlap schedule</span></td><td><span class="zh">一键适配任意模型</span><span class="en">A one-click fit for any model</span></td></tr>
+      <tr><td>3FS</td><td><span class="zh">面向 AI 训练/推理的分布式文件系统</span><span class="en">Distributed file system for AI training/inference</span></td><td><span class="zh">本地 NVMe benchmark</span><span class="en">A local NVMe benchmark</span></td></tr>
+      <tr><td>profile-data</td><td><span class="zh">公开的部分训练/推理时间线</span><span class="en">Partial public training/inference traces</span></td><td><span class="zh">完整训练栈与生产配置</span><span class="en">The full stack and production config</span></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">读这类案例时，把说法分成三类：<b>公开事实</b>（论文、官方仓库）、<b>自己的测量</b>（在自己设备上测到的）、<b>简化推导</b>（本页的估算）。三者不要混用，也不要神话。</p>
+  <p class="en">When reading a case like this, sort every claim into three bins: <b>published facts</b> (papers, official repos), <b>your own measurements</b> (on your own hardware) and <b>simplified derivations</b> (like the estimates on this page). Don't mix them, and don't mythologize.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：把账算清楚</span><span class="en">Example: do the arithmetic</span></h2>
+  <p class="zh"><b>① 成本口径。</b>2.788×10⁶ GPU·h × $2 = <b>$5.576M</b>。若 2048 张卡一直满配：2.788M / 2048 ≈ 1361 h ≈ <b>56.7 天</b>。这是 V3 最终训练运行的 GPU 时间成本，不含研发、失败实验、数据、人力，也不是 R1 的成本。</p>
+  <p class="en"><b>① What the cost covers.</b> 2.788×10⁶ GPU-hours × $2 = <b>$5.576M</b>. With all 2048 GPUs busy: 2.788M / 2048 ≈ 1361 h ≈ <b>56.7 days</b>. That is the GPU-time cost of V3's final training run, excluding research, failed runs, data and staff, and it is not R1's cost.</p>
+  <p class="zh"><b>② KV Cache。</b>每 token：MLA 61×(512+64)×2 = <b>70,272 B</b>；Qwen2.5-72B（GQA，80 层 × 8 KV 头 × 128 维）80×2×8×128×2 = <b>327,680 B</b>；LLaMA-3.1-405B（126 层）126×2×8×128×2 = <b>516,096 B</b>。一条 32K 上下文：70,272 × 32,768 ≈ <b>2.3 GB</b>，对比 327,680 × 32,768 ≈ <b>10.7 GB</b>。同样 80 GB 显存，能放的长对话数量差约 4.7 倍。</p>
+  <p class="en"><b>② KV cache.</b> Per token: MLA 61×(512+64)×2 = <b>70,272 B</b>; Qwen2.5-72B (GQA, 80 layers × 8 KV heads × 128 dims) 80×2×8×128×2 = <b>327,680 B</b>; LLaMA-3.1-405B (126 layers) 126×2×8×128×2 = <b>516,096 B</b>. One 32K-token context: 70,272 × 32,768 ≈ <b>2.3 GB</b> vs 327,680 × 32,768 ≈ <b>10.7 GB</b>. With the same 80 GB, about 4.7× more long conversations fit.</p>
+  <p class="zh"><b>③ dispatch 字节（示意推导）。</b>若每个专家副本单独发送：Bytes ≈ N_token × K × d_model × B。4096 个 token、K = 8、d_model = 7168、BF16：4096×8×7168×2 ≈ <b>470 MB</b>，按 IB 50 GB/s 约 9.4 ms。若每个 token 对每个目标节点只走一次 IB、到站后再经 NVLink 转发，且最多 4 个节点：≤ 4096×4×7168×2 ≈ <b>235 MB</b>（≈4.7 ms）；再改用 FP8 dispatch：≤ <b>117 MB</b>（≈2.3 ms）。未计 scale 元数据、padding、combine、固定延迟，也没扣除留在本节点的部分。</p>
+  <p class="en"><b>③ Dispatch bytes (illustrative derivation).</b> If every expert copy is sent separately: Bytes ≈ N_token × K × d_model × B. For 4096 tokens, K = 8, d_model = 7168, BF16: 4096×8×7168×2 ≈ <b>470 MB</b>, about 9.4 ms at 50 GB/s IB. If each token crosses IB once per target node and is then forwarded over NVLink, with at most 4 nodes: ≤ 4096×4×7168×2 ≈ <b>235 MB</b> (≈4.7 ms); with FP8 dispatch on top: ≤ <b>117 MB</b> (≈2.3 ms). This ignores scale metadata, padding, combine, fixed latency, and the share that stays inside the local node.</p>
+  <p class="zh"><b>④ 粗算隐含 MFU（本页的推导，非官方数字）。</b>6 × 37×10⁹ × 14.8×10¹² ≈ 3.3×10²⁴ FLOPs。预训练约 2.664M GPU·h × 3600 s × 989 TFLOPS（H800 BF16 稠密峰值）≈ 9.5×10²⁴。比值 ≈ <b>35%</b>。忽略了 Attention FLOPs，也没用 FP8 峰值作分母，只用来感受数量级。</p>
+  <p class="en"><b>④ Rough implied MFU (this page's derivation, not an official figure).</b> 6 × 37×10⁹ × 14.8×10¹² ≈ 3.3×10²⁴ FLOPs. Pre-training took about 2.664M GPU-hours × 3600 s × 989 TFLOPS (H800 BF16 dense peak) ≈ 9.5×10²⁴. Ratio ≈ <b>35%</b>. It ignores attention FLOPs and doesn't use the FP8 peak; it's only for order of magnitude.</p>
+  <pre><code># toy aux-loss-free balancing: bias only changes WHO is picked
+def route(scores, k, bias):
+    return [topk([s + b for s, b in zip(row, bias)], k) for row in scores]
+
+bias = [0.0] * n_experts
+target = n_tokens * k / n_experts
+for _ in range(steps):
+    counts = count_assignments(route(scores, k, bias), n_experts)
+    for e, c in enumerate(counts):
+        bias[e] += lr * (target - c) / target     # under-loaded -> raise bias
+# expert OUTPUT still uses the raw affinity s_e(x), not s_e(x) + b_e
+print("max/mean load:", max(counts) / (sum(counts) / n_experts))</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>把 671B 当作每 token 的计算量。</b>权重容量接近总参数，每 token 专家计算接近 37B 激活口径；Attention、路由和通信不能按 37/671 线性缩放。</li>
+    <li><b>说“R1 只花了 600 万美元”。</b>$5.576M 是 V3 最终训练运行的 GPU 时间估算，不含完整研发，也不是 R1。</li>
+    <li><b>把 H800 当消费卡或说“HBM 带宽低”。</b>H800 是 Hopper 数据中心产品（计算单元与 H100 SXM 同级，主要削减的是 NVLink 带宽）；V3 强调的约束主要是互联与大规模通信。</li>
+    <li><b>以为 FP8 = 精度减半、速度翻倍。</b>量化、scale、布局转换、高精度累加、非 GEMM 算子都会吃掉收益，质量也要实测。</li>
+    <li><b>PyTorch 写的稀疏 MoE 反而比 dense 慢就说 MoE 没用。</b>这很正常：小 GEMM、索引/scatter 和 launch 开销；生产方案是 grouped GEMM、token 排序、融合。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Treating 671B as per-token compute.</b> Weight storage tracks total params; per-token expert compute tracks the ~37B active; attention, routing and comms don't scale linearly by 37/671.</li>
+    <li><b>“R1 cost only $6M.”</b> $5.576M is the GPU-time estimate for V3's final training run, not full R&amp;D and not R1.</li>
+    <li><b>Calling H800 a consumer card or “low-HBM”.</b> It is a Hopper data-center part (compute on par with the H100 SXM; the main cut is NVLink bandwidth); V3's key constraint is interconnect and large-scale comms.</li>
+    <li><b>FP8 = half precision, double speed.</b> Quantization, scales, layout changes, high-precision accumulation and non-GEMM ops eat the gain, and quality must be checked.</li>
+    <li><b>A naive PyTorch sparse MoE is slower than dense, so MoE is useless.</b> Expected: small GEMMs, index/scatter and launch overhead. Production uses grouped GEMM, token sorting and fusion.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：671B 参数为何每 token 只激活约 37B？MoE 节省什么、增加什么？</span><span class="en">Interview: why only ~37B active of 671B, and what does MoE save and add?</span></summary><div>
+    <p class="zh">每个 MoE 层有 256 个 routed experts，token 只选 top-8，再加 shared expert 等公共路径。总参数决定容量和权重存储，激活参数接近单 token 计算。MoE 节省每 token 的 FFN 计算，增加路由、token 重排、负载不均、跨 GPU All-to-All 和小/不规则 GEMM 的复杂度。</p>
+    <p class="en">Each MoE layer has 256 routed experts and a token picks the top 8, plus shared paths such as the shared expert. Total params set capacity and storage; active params approximate per-token compute. MoE saves per-token FFN compute and adds routing, token reordering, imbalance, cross-GPU All-to-All and small, irregular GEMMs.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：DualPipe 解决什么？为什么 decode 用比 prefill 更大的 EP？</span><span class="en">Interview: what does DualPipe solve, and why bigger EP for decode than prefill?</span></summary><div>
+    <p class="zh">DualPipe 减少 pipeline bubble，并通过双向微批 schedule 让 forward/backward 与通信尽量重叠，不是单纯加 microbatch。decode 每步 token 少，受权重/KV 访问和延迟支配；扩大 EP 让每卡管更少专家，降低本地访问，但通信更多，因此要配合低延迟通信、batch overlap 和负载均衡。</p>
+    <p class="en">DualPipe cuts pipeline bubbles and overlaps forward/backward with comms through a bidirectional micro-batch schedule; it is not just more micro-batches. Decode has few tokens per step and is bound by weight/KV reads and latency; a larger EP gives each GPU fewer experts and less local traffic, but more comms, so it needs low-latency comms, batch overlap and load balancing.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：DeepSeek 案例最可迁移的经验是什么？</span><span class="en">Interview: what is the most transferable takeaway from DeepSeek?</span></summary><div>
+    <p class="zh">不是照抄 H800 参数，而是约束驱动的协同设计：先建性能模型，减少计算/状态/字节，按拓扑放置，把不可避免的通信重叠掉，并用正确性与 profiler 证据闭环。</p>
+    <p class="en">Not copying H800 settings, but constraint-driven co-design: build a performance model, cut compute, state and bytes, place work by topology, overlap the comms you can't avoid, and close the loop with correctness checks and profiler evidence.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">干线窄就改工艺：专科小组只派 8 个（MoE）、最多跑 4 个园区、货物压一半（FP8）、卡车在路上车间不停（DualPipe），笔记改速记（MLA）。</p>
+  <p class="en">When the highway is narrow, change the process: send each product to just 8 crews (MoE) in at most 4 parks, halve the cargo (FP8), keep machining while trucks drive (DualPipe), and take notes in shorthand (MLA).</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="moe-kernels,expert-parallel,low-precision,pipeline-parallel,comm-overlap,kv-cache,speculative-decoding,pd-disaggregation,moe-inference"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul>
+      <li><a href="https://arxiv.org/abs/2412.19437">DeepSeek-V3 Technical Report</a> — DeepSeek-AI, 2024</li>
+      <li><a href="https://arxiv.org/abs/2405.04434">DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model</a> (MLA) — DeepSeek-AI, 2024</li>
+      <li><a href="https://arxiv.org/abs/2401.06066">DeepSeekMoE: Towards Ultimate Expert Specialization in Mixture-of-Experts Language Models</a> — Dai et al., 2024</li>
+      <li><a href="https://github.com/deepseek-ai/open-infra-index">open-infra-index</a> (Open-Source Week 2025, incl. the inference system overview) — DeepSeek-AI, 2025</li>
+      <li><a href="https://github.com/deepseek-ai/DualPipe">DualPipe</a>, <a href="https://github.com/deepseek-ai/DeepEP">DeepEP</a>, <a href="https://github.com/deepseek-ai/FlashMLA">FlashMLA</a>, <a href="https://github.com/deepseek-ai/DeepGEMM">DeepGEMM</a> — DeepSeek-AI, 2025</li>
+    </ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const red = '#e5482d', blue = '#1d5fd6', yel = '#ffc400', grey = '#9aa6b2';
+  const top = document.getElementById('top'), cg = document.getElementById('crates');
+  const panel = document.getElementById('panel'), ptitle = document.getElementById('ptitle');
+  const nx = c => 150 + c * 186, ny = r => (r === 0 ? 20 : 150);
+  // router side
+  S('circle', { cx: 75, cy: 36, r: 16, fill: yel, stroke: '#1b2026' }, top);
+  S('text', { x: 75, y: 40, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: '#1b2026', text: 'tok' }, top);
+  S('rect', { x: 15, y: 64, width: 120, height: 40, rx: 6, fill: '#22313f' }, top);
+  S('text', { x: 75, y: 89, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#fff', text: 'router top-8' }, top);
+  const shared = S('rect', { class: 'nbox', x: 15, y: 114, width: 120, height: 30, rx: 6, fill: '#15803d', 'fill-opacity': .15, stroke: '#15803d' }, top);
+  S('text', { x: 75, y: 134, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: '+ shared expert' }, top);
+  S('line', { x1: 20, y1: 176, x2: 130, y2: 176, stroke: yel, 'stroke-width': 8 }, top);
+  S('text', { x: 20, y: 198, 'font-size': 12, fill: 'currentColor', text: 'NVLink ≈160 GB/s' }, top);
+  S('line', { x1: 20, y1: 220, x2: 130, y2: 220, stroke: grey, 'stroke-width': 2, 'stroke-dasharray': '6 4' }, top);
+  S('text', { x: 20, y: 242, 'font-size': 12, fill: 'currentColor', text: 'IB ≈50 GB/s' }, top);
+  // IB highway between rows
+  S('line', { x1: 145, y1: 135, x2: 890, y2: 135, stroke: grey, 'stroke-width': 2, 'stroke-dasharray': '6 4' }, top);
+  const nodes = [], cells = [];
+  for (let n = 0; n < 8; n++) {
+    const x = nx(n % 4), y = ny(n < 4 ? 0 : 1);
+    nodes.push(S('rect', { class: 'nbox', x, y, width: 176, height: 100, rx: 8, fill: 'none', stroke: grey, 'stroke-width': 1.5 }, top));
+    S('text', { x: x + 8, y: y + 16, 'font-size': 12, 'font-weight': 700, fill: 'currentColor', text: 'Node ' + n + ' · 8 GPU' }, top);
+    const cs = [];
+    for (let e = 0; e < 32; e++) cs.push(S('rect', { class: 'cell', x: x + 8 + (e % 8) * 20, y: y + 24 + Math.floor(e / 8) * 18, width: 16, height: 14, rx: 2, fill: grey, 'fill-opacity': .25 }, top));
+    cells.push(cs);
+  }
+  const free = [[0, 3], [1, 10], [2, 5], [2, 20], [3, 14], [5, 7], [6, 26], [7, 18]];
+  const lim = [[0, 3], [0, 17], [2, 5], [2, 20], [5, 7], [5, 29], [6, 26], [6, 11]];
+  // one crate on the IB highway per remote node
+  const crates = [];
+  for (let n = 1; n < 8; n++) {
+    const cx = nx(n % 4) + (n < 4 ? 60 : 100);
+    crates.push(S('rect', { class: 'crate', x: cx, y: 128, width: 26, height: 14, rx: 2, fill: '#c2410c', stroke: '#1b2026' }, cg));
+  }
+  // ---- lower panels ----
+  const P = [], g = () => { const e = S('g', { class: 'pg' }, panel); P.push(e); return e; };
+  const T = (p, x, y, t, o = {}) => S('text', Object.assign({ x, y, 'font-size': 13, fill: 'currentColor', text: t }, o), p);
+  const B = (p, x, y, w, h, fill) => S('rect', { class: 'bar', x, y, width: w, height: h, rx: 3, fill }, p);
+  const bars = [];
+  // p0 links
+  let p = g();
+  T(p, 190, 330, 'NVLink (in node)', { 'text-anchor': 'end' }); bars.push([B(p, 200, 314, 512, 24, yel), 0]); T(p, 722, 331, '≈160 GB/s', { 'font-weight': 700 });
+  T(p, 190, 378, 'InfiniBand (cross)', { 'text-anchor': 'end' }); bars.push([B(p, 200, 362, 160, 24, grey), 0]); T(p, 370, 379, '≈50 GB/s', { 'font-weight': 700 });
+  T(p, 200, 430, '160 / 50 ≈ 3.2×  (effective, V3 report)  →  cross-node All-to-All is the bottleneck', { 'font-size': 14, 'font-weight': 700, fill: red });
+  // p1 params
+  p = g();
+  T(p, 190, 330, 'total params', { 'text-anchor': 'end' }); bars.push([B(p, 200, 314, 600, 24, grey), 1]); T(p, 806, 331, '671B', { 'font-weight': 700 });
+  T(p, 190, 378, 'active / token', { 'text-anchor': 'end' }); bars.push([B(p, 200, 362, 33, 24, red), 1]); T(p, 242, 379, '≈37B (≈5.5%)', { 'font-weight': 700 });
+  T(p, 200, 430, '256 routed experts / layer → top-8 + 1 shared', { 'font-size': 14, 'font-weight': 700 });
+  // p2 node-limited
+  p = g();
+  T(p, 40, 334, 'no limit:', { 'font-weight': 700 }); T(p, 200, 334, '8 experts → 7 nodes → 6 crates on IB');
+  T(p, 40, 380, 'node-limited:', { 'font-weight': 700, fill: red }); T(p, 200, 380, '8 experts → ≤ 4 nodes → 3 crates on IB', { fill: red });
+  for (let k = 0; k < 6; k++) S('rect', { x: 560 + k * 34, y: 320, width: 26, height: 16, rx: 2, fill: '#c2410c' }, p);
+  for (let k = 0; k < 3; k++) S('rect', { x: 560 + k * 34, y: 366, width: 26, height: 16, rx: 2, fill: '#c2410c' }, p);
+  T(p, 40, 432, 'IB bytes ≈ halved; routing freedom is constrained → quality must be validated', { 'font-size': 13 });
+  // p3 FP8
+  p = g();
+  S('rect', { x: 60, y: 318, width: 160, height: 50, rx: 4, fill: '#c2410c', stroke: '#1b2026' }, p); T(p, 140, 348, 'BF16 · 2 B', { 'text-anchor': 'middle', fill: '#fff', 'font-weight': 700 });
+  T(p, 250, 348, '→', { 'font-size': 22 });
+  S('rect', { x: 290, y: 318, width: 80, height: 50, rx: 4, fill: '#c2410c', stroke: '#1b2026' }, p); T(p, 330, 348, 'FP8 · 1 B', { 'text-anchor': 'middle', fill: '#fff', 'font-weight': 700, 'font-size': 12 });
+  S('rect', { x: 374, y: 318, width: 22, height: 14, rx: 2, fill: yel, stroke: '#1b2026' }, p); T(p, 400, 330, 'scale s', { 'font-size': 12 });
+  // tiles
+  S('rect', { x: 520, y: 320, width: 160, height: 8, fill: blue, 'fill-opacity': .6 }, p); T(p, 520, 348, 'activation: 1×128 tile', { 'font-size': 12 });
+  S('rect', { x: 720, y: 308, width: 60, height: 60, fill: blue, 'fill-opacity': .35, stroke: blue }, p); T(p, 720, 386, 'weight: 128×128', { 'font-size': 12 });
+  T(p, 60, 420, 'q = clip(round(x / s)),  x̂ = s·q    payload: N·K·d_model·B  → ×½', { 'font-size': 14, 'font-weight': 700 });
+  T(p, 60, 446, 'high precision kept for accumulation, master weights, sensitive ops', { 'font-size': 12 });
+  // p4 overlap timeline
+  p = g();
+  const C = 64, Tt = 48, x0 = 170;
+  T(p, 160, 326, 'serial', { 'text-anchor': 'end', 'font-weight': 700 });
+  for (let m = 0; m < 4; m++) { S('rect', { x: x0 + m * (C + Tt), y: 312, width: C, height: 20, fill: blue }, p); S('rect', { x: x0 + m * (C + Tt) + C, y: 312, width: Tt, height: 20, fill: red }, p); }
+  T(p, x0 + 4 * (C + Tt) + 8, 327, 'M(C+T)', { 'font-size': 12 });
+  T(p, 160, 368, 'compute', { 'text-anchor': 'end', 'font-weight': 700 });
+  T(p, 160, 394, 'comm', { 'text-anchor': 'end', 'font-weight': 700 });
+  for (let m = 0; m < 4; m++) { S('rect', { x: x0 + m * C, y: 354, width: C - 2, height: 20, fill: blue }, p); S('rect', { x: x0 + C + m * C, y: 380, width: Tt, height: 20, fill: red }, p); }
+  T(p, x0 + 4 * C + Tt + 8, 394, '≈ C+T+(M−1)·max(C,T)', { 'font-size': 12 });
+  T(p, 160, 436, 'H800 SMs', { 'text-anchor': 'end', 'font-weight': 700 });
+  S('rect', { x: x0, y: 422, width: 560, height: 20, fill: blue, 'fill-opacity': .75 }, p);
+  S('rect', { x: x0 + 560, y: 422, width: 100, height: 20, fill: red }, p);
+  T(p, x0 + 8, 437, '≈112 compute', { 'font-size': 12, fill: '#fff', 'font-weight': 700 });
+  T(p, x0 + 568, 437, '≈20 comm', { 'font-size': 12, fill: '#fff', 'font-weight': 700 });
+  // p5 KV cache
+  p = g();
+  [['DeepSeek-V3 MLA', 70.272, red], ['Qwen2.5-72B GQA', 327.68, grey], ['LLaMA-3.1-405B GQA', 516.096, grey]].forEach(([n, v, c], k) => {
+    T(p, 210, 330 + k * 44, n, { 'text-anchor': 'end' });
+    bars.push([B(p, 220, 314 + k * 44, v / 516.096 * 560, 24, c), 5]);
+    T(p, 228 + v / 516.096 * 560, 331 + k * 44, v.toFixed(1) + ' KB / token', { 'font-weight': 700, 'font-size': 12 });
+  });
+  // p6 balancing + MTP
+  p = g();
+  const before = [3.2, 1.1, 0.6, 1.4, 0.5, 0.9, 1.6, 0.7], after = [1.2, 1.0, 0.9, 1.1, 0.9, 1.0, 1.1, 0.8];
+  T(p, 40, 318, 'expert load (illustrative)', { 'font-size': 12 });
+  before.forEach((v, k) => S('rect', { x: 40 + k * 22, y: 440 - v * 32, width: 16, height: v * 32, fill: grey }, p));
+  T(p, 40, 460, 'before: max/mean ≈ 2.6', { 'font-size': 12 });
+  after.forEach((v, k) => S('rect', { x: 260 + k * 22, y: 440 - v * 32, width: 16, height: v * 32, fill: '#15803d' }, p));
+  T(p, 260, 460, 'bias b_e: max/mean ≈ 1.2', { 'font-size': 12 });
+  T(p, 480, 330, 'pick = TopK(s_e(x) + b_e)', { 'font-weight': 700 });
+  T(p, 480, 352, 'output uses s_e(x) only', { 'font-size': 12 });
+  T(p, 480, 398, 'MTP: predict t+1, t+2 …', { 'font-weight': 700 });
+  T(p, 480, 420, 'train: denser signal', { 'font-size': 12 });
+  T(p, 480, 440, 'serve: drafts → speculative decoding', { 'font-size': 12 });
+  // p7 the bill
+  p = g();
+  T(p, 40, 334, '2.788M H800 GPU·h × $2 / GPU·h = $5.576M', { 'font-size': 18, 'font-weight': 700 });
+  T(p, 40, 372, '2.788M / 2048 GPUs ≈ 1361 h ≈ 56.7 days', { 'font-size': 16 });
+  T(p, 40, 408, '14.8T tokens · 671B total / 37B active', { 'font-size': 14 });
+  const note = T(p, 40, 444, '', { 'font-size': 13, fill: red, 'font-weight': 700 });
+
+  const titles = [
+    ['约束：H800 的互联', 'The constraint: H800 links'], ['MoE：少算', 'MoE: compute less'], ['Node-limited routing：少上干线', 'Node-limited routing: fewer highway trips'],
+    ['FP8：少搬、算得更便宜', 'FP8: move less, compute cheaper'], ['DualPipe：把等待藏起来', 'DualPipe: hide the wait'], ['MLA：订单笔记改速记', 'MLA: shorthand order notes'],
+    ['负载均衡与 MTP', 'Load balance and MTP'], ['账单：口径要准', 'The bill: get the scope right']
+  ];
+  const steps = [
+    { zh: '约束先说准：2048 张 H800（Hopper 数据中心卡）。报告给出的有效带宽：园区内传送带 NVLink 约 160 GB/s，园区间干线 IB 约 50 GB/s，差约 3.2 倍。问题不是机器慢，而是跨节点搬货慢。', en: 'Get the constraint right: 2048 H800s (Hopper data-center GPUs). By the report\'s effective figures, in-park conveyors (NVLink) carry about 160 GB/s and the inter-park highway (IB) about 50 GB/s, roughly 3.2× less. The machines aren\'t slow; cross-node hauling is.' },
+    { zh: 'MoE：每层 256 个专科小组，路由器给 token 选最合适的 8 个，再加一个共享小组。工厂很大（671B），但每件产品只付约 37B 的加工费（约 5.5%）。代价：被选中的小组散在 7 个园区，6 车货要上干线。', en: 'MoE: 256 specialist crews per layer; the router picks the best 8 for this token, plus a shared crew. A huge plant (671B), but each product pays for only about 37B (≈5.5%). The cost: the chosen crews sit in 7 parks, so 6 crates go on the highway.' },
+    { zh: 'Node-limited routing：规定每个 token 最多去 4 个园区，在这些园区里再挑 8 个专家。上干线的货从 6 车降到 3 车，更多流量留在 NVLink 内。代价是路由自由度受限，要联合训练验证质量。', en: 'Node-limited routing: each token may visit at most 4 parks, then picks its 8 experts inside them. Highway crates drop from 6 to 3; more traffic stays on NVLink. The price: less routing freedom, so quality must be validated in training.' },
+    { zh: 'FP8：装车前把货压成一半（BF16 2 字节 → FP8 1 字节），每小块附一张称重标签（scale）：激活按 1×128 小块、权重按 128×128 大块缩放。Tensor Core 更快、HBM 和网络字节更少；累加和敏感算子保留高精度。', en: 'FP8: squeeze cargo to half before loading (BF16 2 bytes → FP8 1 byte), with a scale label per small block: activations use 1×128 tiles, weights 128×128 blocks. Faster Tensor Cores, fewer HBM and network bytes; accumulation and sensitive ops stay high-precision.' },
+    { zh: 'DualPipe 与重叠：卡车在路上时车间继续加工下一批，时间从 M(C+T) 变成约 C+T+(M−1)max(C,T)。还专门留出约 20 个 SM 当搬运工跑通信 Kernel：留少了货送不出，留多了 GEMM 变慢。', en: 'DualPipe and overlap: while trucks drive, the workshop machines the next batch, so time drops from M(C+T) to about C+T+(M−1)max(C,T). About 20 SMs are set aside as haulers running comm kernels: too few and cargo stalls, too many and GEMMs slow down.' },
+    { zh: 'MLA（推理时的订单笔记）：把 K、V 压成一个 512 维潜变量 + 64 维 RoPE，每 token 只要约 70 KB，而 72B/405B 级 GQA 模型要 328/516 KB。同样显存能装更多并发和更长上下文。', en: 'MLA (the order notes used at serving time): K and V are compressed into a 512-dim latent plus 64 RoPE dims, about 70 KB per token, vs 328/516 KB for 72B/405B-class GQA models. The same memory holds more concurrent requests and longer contexts.' },
+    { zh: '让最慢者不拖全局：给每个专家一个“派单优先级”bias，只影响选谁、不改输出，忙的调低、闲的调高，max/mean 下降（图为示意）。MTP 一次预测多个后续 token：训练信号更密，推理时还能当推测解码的草稿。', en: 'Don\'t let the slowest drag everyone: each expert gets a dispatch-priority bias that only affects who is picked, never the output. Busy experts go down, idle ones up, and max/mean falls (illustrative). MTP predicts several future tokens: denser training signal, and drafts for speculative decoding at serving time.' },
+    { zh: '账单：2.788M H800 GPU·h × $2 = $5.576M，约等于 2048 卡跑 56.7 天。这只是 V3 最终训练运行的 GPU 时间成本，不含研发、失败实验、数据和人力，也不是 R1 的成本。', en: 'The bill: 2.788M H800 GPU-hours × $2 = $5.576M, about 2048 GPUs for 56.7 days. It is only the GPU-time cost of V3\'s final training run, excluding research, failed runs, data and staff, and it is not R1\'s cost.' }
+  ];
+  const render = i => {
+    const zh = FA.lang() !== 'en';
+    ptitle.textContent = (zh ? titles[i][0] : titles[i][1]);
+    note.textContent = zh ? '仅为 V3 最终训练运行的 GPU 时间成本，不是 R1，也不是总研发成本' : 'GPU time of V3\'s final run only: not R1, not total R&D';
+    P.forEach((e, k) => e.classList.toggle('hide', k !== i));
+    bars.forEach(([b, k]) => { b.style.transform = k === i ? 'scaleX(1)' : 'scaleX(0)'; });
+    const sel = i === 0 ? [] : (i === 1 ? free : lim);
+    const used = new Set(sel.map(s => s[0]));
+    cells.forEach((cs, n) => cs.forEach((c, e) => {
+      const on = sel.some(s => s[0] === n && s[1] === e);
+      c.setAttribute('fill', on ? red : grey); c.setAttribute('fill-opacity', on ? 1 : .25);
+    }));
+    nodes.forEach((b, n) => {
+      b.setAttribute('stroke', i === 0 ? yel : (used.has(n) ? red : grey));
+      b.setAttribute('stroke-width', i === 0 ? 4 : (used.has(n) ? 2.5 : 1.5));
+    });
+    shared.setAttribute('fill-opacity', i >= 1 ? .45 : .15);
+    crates.forEach((c, k) => {
+      const n = k + 1;
+      c.classList.toggle('hide', i === 0 || i >= 5 || !used.has(n));
+      c.style.transform = i >= 3 ? 'scaleX(.5)' : 'scaleX(1)';
+    });
+    document.getElementById('top').classList.toggle('dim', false);
+    top.style.opacity = (i === 5 || i === 7) ? .35 : 1;
+  };
+  FA.player('#a1', { steps, render, interval: 3600 });
+}
+</script>
+</body>
+</html>

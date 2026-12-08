@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PagedAttention 与前缀缓存 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .cell{transition:opacity .5s}
+#a1 .lbl{transition:opacity .4s}
+#a1 .hide{opacity:0}
+</style>
+</head>
+<body data-topic="paged-attention">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">仓库（显存）里放的是每张订单的笔记本（KV Cache）。老仓库管理员的规矩：一张订单进门，先按<b>最长可能长度</b>给它预留一整排连续货架。可订单最后写多长谁也不知道：A 只写了 3 格，C 只写了 1 格，整排其余格子空着，别人也不能用。新订单来了，明明仓库里空格子一大堆，却找不到<b>一整排连续</b>的空位，只好拒单。这就是<b>内部碎片 + 外部碎片</b>。</p>
+    <p class="zh">新管理员学了操作系统的虚拟内存：仓库改成<b>按格子出租</b>（KV Block，每格装固定个数 token，vLLM 默认 16）。每张订单发一张<b>格子清单</b>（Block Table）：“第 0 段笔记在 5 号格，第 1 段在 12 号格……”。逻辑上连续，物理上随便放。写满一格再租下一格；订单完成，格子当场退回。浪费最多就是每单最后一格没写满的部分。</p>
+    <p class="zh">更妙的是：很多订单开头都抄着同一段<b>公司标准条款</b>（相同的 system prompt）。这几格笔记只记一次，多张订单的清单都指向它，门上挂个“引用 ×2”。谁要在共享格里改写，就先<b>复印一份</b>再改（Copy-on-Write）。这就是 <b>PagedAttention + Prefix Caching</b>。</p>
+    <p class="en">The warehouse (GPU memory) stores each order's notebook (KV cache). The old keeper's rule: when an order comes in, reserve a whole contiguous row of shelves for its <b>maximum possible length</b>. Nobody knows how long the order will end up: A wrote only 3 cells, C only 1, and the rest of each row sits empty and unusable by others. A new order arrives; there are plenty of empty cells, but no <b>whole contiguous row</b>, so the order is turned away. That is <b>internal + external fragmentation</b>.</p>
+    <p class="en">The new keeper borrows virtual memory from operating systems: the warehouse is <b>rented by the cell</b> (a KV block holding a fixed number of tokens; vLLM defaults to 16). Each order gets a <b>cell list</b> (block table): "notes part 0 are in cell 5, part 1 in cell 12…". Logically contiguous, physically anywhere. Fill a cell, rent the next; when the order is done, its cells go back at once. The most you waste is the unfilled part of each order's last cell.</p>
+    <p class="en">Better still: many orders start with the same <b>company boilerplate</b> (the same system prompt). Those cells are written once, several cell lists point to them, and the door gets a "refs ×2" tag. Anyone who wants to change a shared cell <b>photocopies it first</b> (copy-on-write). That is <b>PagedAttention + prefix caching</b>.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">推理系统</span><span class="en">Inference system</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">按最长长度预留整排货架</span><span class="en">Reserve a full row for max length</span></td><td><span class="zh">连续 KV 预分配</span><span class="en">Contiguous KV pre-allocation</span></td><td><span class="zh">内部碎片 + 外部碎片，并发上不去</span><span class="en">Internal + external fragmentation; low concurrency</span></td></tr>
+      <tr><td><span class="zh">一个格子</span><span class="en">One cell</span></td><td>KV Block / page</td><td><span class="zh">固定 token 数（如 16），按需分配</span><span class="en">Fixed tokens (e.g. 16), allocated on demand</span></td></tr>
+      <tr><td><span class="zh">格子清单</span><span class="en">Cell list</span></td><td>Block Table</td><td><span class="zh">逻辑块 → 物理块，像页表</span><span class="en">Logical → physical block, like a page table</span></td></tr>
+      <tr><td><span class="zh">按清单去各格取笔记的工人</span><span class="en">Worker who fetches notes by the list</span></td><td><span class="zh">PagedAttention kernel</span><span class="en">PagedAttention kernel</span></td><td><span class="zh">直接读非连续 KV，不用先拼接</span><span class="en">Reads non-contiguous KV directly, no gather copy</span></td></tr>
+      <tr><td><span class="zh">最后一格没写满</span><span class="en">Last cell not full</span></td><td><span class="zh">尾块内部碎片</span><span class="en">Tail-block fragmentation</span></td><td><span class="zh">每请求最多浪费 P−1 个 token</span><span class="en">At most P−1 tokens wasted per request</span></td></tr>
+      <tr><td><span class="zh">标准条款只记一次</span><span class="en">Boilerplate written once</span></td><td>Prefix caching</td><td><span class="zh">hash(前缀 + 本块 token) → 块；省 Prefill，降 TTFT</span><span class="en">hash(prefix + block tokens) → block; skips prefill, cuts TTFT</span></td></tr>
+      <tr><td><span class="zh">门上“引用 ×2”</span><span class="en">"Refs ×2" tag</span></td><td>Reference count</td><td><span class="zh">归零才可驱逐（LRU）</span><span class="en">Evictable only at zero (LRU)</span></td></tr>
+      <tr><td><span class="zh">先复印再改</span><span class="en">Photocopy before editing</span></td><td>Copy-on-Write</td><td><span class="zh">并行采样 / beam search 共享前缀</span><span class="en">Parallel sampling / beam search share prefixes</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：仓库从整排预留到按格出租</span><span class="en">Animation: from reserved rows to rented cells</span></h2>
+  <p class="zh">32 个格子 = 32 个物理 KV Block。实心 = 已写笔记；浅色虚框 = 预留但空着；白 = 空闲。格子角上的小数字是物理块号。</p>
+  <p class="en">32 cells = 32 physical KV blocks. Solid = written notes; pale dashed = reserved but empty; white = free. The small number in each corner is the physical block id.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 400" role="img" aria-label="Paged KV cache animation">
+      <g id="pg"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <h3><span class="zh">连续预留为什么浪费</span><span class="en">Why contiguous reservation wastes memory</span></h3>
+  <p class="zh">请求的输出长度事先未知。按最大长度 S<sub>max</sub> 预留会产生内部碎片；按当前长度频繁扩容又要复制大张量、产生外部碎片和地址变化。</p>
+  <p class="en">Output length is unknown up front. Reserving S<sub>max</sub> creates internal fragmentation; growing on demand means copying big tensors, external fragmentation and moving addresses.</p>
+  <div class="formula">Waste_contiguous = 1 − Σ S_i / (N · S_max)</div>
+  <h3><span class="zh">Paged KV 与 Block Table</span><span class="en">Paged KV and the block table</span></h3>
+  <pre><code>Request A logical blocks : [0,  1,  2]
+Physical block table     : [5, 12,  2]      # logically contiguous, physically anywhere
+Request B logical blocks : [0,  1,  2,  3,  4]
+Physical block table     : [0,  9, 17, 22, 30]</code></pre>
+  <div class="formula">Allocated_i = ⌈S_i / P⌉ · P,&nbsp;&nbsp; Waste_paged = 1 − Σ S_i / Σ Allocated_i</div>
+  <p class="zh">PagedAttention（vLLM，SOSP'23）的关键是<b>内存管理和 kernel 协同</b>：Attention kernel 拿着 Block Table 去非连续的物理块里读 K/V（按块遍历该序列的所有 KV Block，块内连续、块间间接寻址）。只有分页分配器、kernel 却要求连续张量，就仍然逃不掉拼接复制。vLLM 论文报告：已有系统中只有约 20%–38% 的 KV 显存真正存放 token 状态（即约 60%–80% 被浪费），vLLM 降到 4% 以下，同等延迟下吞吐提升 2–4 倍（以论文设置为准）。</p>
+  <p class="en">The key to PagedAttention (vLLM, SOSP'23) is <b>memory manager and kernel working together</b>: the attention kernel takes the block table and reads K/V from scattered physical blocks (walking all of a sequence's KV blocks one by one: contiguous inside a block, indirect between blocks). A paged allocator with a kernel that still wants contiguous tensors can't avoid gather copies. The vLLM paper reports that in earlier systems only about 20–38% of KV memory held actual token states (about 60–80% wasted), vLLM under 4%, giving 2–4× throughput at the same latency (in the paper's setup).</p>
+  <h3><span class="zh">Block 大小的取舍</span><span class="en">Choosing the block size</span></h3>
+  <p class="zh">Block 小：尾部浪费少，但 Block Table、哈希、调度和寻址开销大，kernel 效率可能降低；Block 大则相反，且前缀命中粒度变粗。要用真实长度分布扫描，不存在“越小越好”。</p>
+  <p class="en">Small blocks: less tail waste, but bigger tables, more hashing, scheduling and addressing cost, possibly slower kernels. Large blocks: the reverse, plus coarser prefix hits. Sweep with your real length distribution; smaller is not automatically better.</p>
+  <h3><span class="zh">Prefix Caching</span><span class="en">Prefix caching</span></h3>
+  <ul class="zh">
+    <li>vLLM 用哈希表管理块：<code>hash(prefix_tokens + block_tokens) → KV Block</code>。新请求到达先查表，命中就直接引用，跳过这段 Prefill。</li>
+    <li>命中按<b>完整块</b>算：HitTokens = ⌊SharedPrefix / P⌋ · P。共享 30 个 token、P = 16 时只命中 16 个。</li>
+    <li>主要改善 <b>TTFT</b> 和 Prefill FLOPs；之后的 decode 仍要逐 token 读 KV。</li>
+    <li>Key 必须以 <b>token</b> 为准并绑定模型/权重 revision、Tokenizer 与 Chat Template、LoRA/Adapter、多模态输入哈希和<b>租户 salt</b>；不能只用原始字符串，否则会串状态，命中时间还可能泄露别的租户用过什么 prompt。</li>
+    <li>引用计数为 0 的块才是驱逐候选（LRU / 优先级 / 重算成本感知）。看 <b>token 命中率</b>，不要只看请求命中率。</li>
+  </ul>
+  <ul class="en">
+    <li>vLLM manages blocks in a hash table: <code>hash(prefix_tokens + block_tokens) → KV block</code>. A new request looks up first; on a hit it just references the block and skips that prefill.</li>
+    <li>Hits count in <b>whole blocks</b>: HitTokens = ⌊SharedPrefix / P⌋ · P. With 30 shared tokens and P = 16, only 16 hit.</li>
+    <li>It mainly improves <b>TTFT</b> and prefill FLOPs; later decode still reads KV token by token.</li>
+    <li>The key must be based on <b>tokens</b> and bound to model/weight revision, tokenizer and chat template, LoRA/adapter, multimodal input hashes and a <b>tenant salt</b>. Raw strings won't do: states can mix, and hit timing can leak which prompts another tenant used.</li>
+    <li>Only blocks with ref count 0 are eviction candidates (LRU / priority / recompute-cost aware). Track the <b>token hit rate</b>, not just the request hit rate.</li>
+  </ul>
+  <p class="zh">Paged KV 不是零开销：仍有尾块、元数据、对齐、多个 KV Pool 和保留水位；但它让<b>按需增长、即时回收、前缀共享、抢占、Offload 和跨机传输</b>都变得容易，因此是 Continuous Batching 与 PD 分离的地基。</p>
+  <p class="en">Paged KV is not free: tail blocks, metadata, alignment, multiple KV pools and reserve watermarks remain. But it makes <b>on-demand growth, instant reclaim, prefix sharing, preemption, offload and cross-machine transfer</b> easy, which is why it underpins continuous batching and P/D disaggregation.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：三张订单的碎片账（示意）</span><span class="en">Example: the fragmentation bill for three orders (illustrative)</span></h2>
+  <pre><code># Illustrative: max_seq_len = 2048, actual lengths 300 / 1500 / 90
+contiguous : reserved 3 x 2048 = 6,144 tokens, used 1,890
+             waste = 1 - 1890 / 6144 = 69.2 %
+paged P=16 : ceil(300/16)=19, ceil(1500/16)=94, ceil(90/16)=6  -&gt; 119 blocks
+             allocated = 119 x 16 = 1,904 tokens
+             waste = 1 - 1890 / 1904 = 0.74 %   (14 tokens, all in tail blocks)
+
+# Prefix cache: 16 requests share a 512-token system prompt (P = 16, 128 KiB/token as in Llama-3-8B)
+saved KV   = 15 x 512 tokens x 128 KiB = 960 MiB, and 15 x 512 prefill tokens skipped</code></pre>
+  <p class="zh">同样的显存，连续预留只有约 31% 在真正装笔记；分页之后接近 100%，省下来的空间直接变成更多并发。前缀缓存再把 15 份重复的系统提示词笔记省掉，同时省掉它们的 Prefill 计算。</p>
+  <p class="en">With the same memory, contiguous reservation holds real notes in only about 31% of it; paging gets close to 100%, and the freed space turns directly into more concurrency. Prefix caching then removes 15 duplicate copies of the system prompt notes and their prefill compute.</p>
+  <pre><code>vllm serve "$MODEL" --enable-prefix-caching --gpu-memory-utilization 0.85
+# A/B: same long system prompt vs fully random prompts; warm the cache first,
+# report Cold / Warm-hit / Miss TTFT separately</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>“PagedAttention 是零浪费。”</b>仍有尾块碎片、Block Table 元数据和保留水位。</li>
+    <li><b>“Block 越小越好。”</b>尾部浪费降了，表、哈希、调度和 kernel 开销升了。</li>
+    <li><b>只测一次请求就说前缀缓存没用。</b>缓存要先被填充；Cold、Warm-hit、Miss 要分开测，随机 prompt 本来就不会命中。</li>
+    <li><b>前缀缓存跨租户共享不加 salt。</b>性能优化不能越过数据边界。</li>
+    <li><b>命中了但 TTFT 不降。</b>检查命中 token 是否太少、尾部不完整块被重算、队列是否主导 TTFT。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>"PagedAttention wastes nothing."</b> Tail blocks, block-table metadata and reserve watermarks remain.</li>
+    <li><b>"Smaller blocks are always better."</b> Tail waste drops; table, hashing, scheduling and kernel overheads rise.</li>
+    <li><b>Judging prefix caching on one request.</b> The cache must be filled first; measure cold, warm-hit and miss separately; random prompts never hit anyway.</li>
+    <li><b>Sharing prefix cache across tenants without a salt.</b> Performance work must not cross data boundaries.</li>
+    <li><b>Hit, but TTFT doesn't drop.</b> Check whether too few tokens hit, the partial tail block is recomputed, or the queue dominates TTFT.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：PagedAttention 相比传统 KV 布局有什么优势？</span><span class="en">Interview: what does PagedAttention gain over a traditional KV layout?</span></summary><div>
+    <p class="zh">把 KV 拆成按需分配的固定大小 Block，用 Block Table 做逻辑到物理的映射：消除按最大长度预留的内部碎片和找不到连续空间的外部碎片，提高显存利用率和并发；完成/取消后即时回收；通过块级共享（前缀缓存、并行采样）让多个请求复用同一份 KV；也让抢占、Offload 和跨机传输更灵活。代价是 Block Table 管理、寻址开销和尾块浪费。</p>
+    <p class="en">It splits KV into fixed-size blocks allocated on demand and maps logical to physical with a block table. That removes the internal fragmentation of max-length reservations and the external fragmentation of needing contiguous space, so memory use and concurrency go up; blocks are reclaimed right after finish or cancel; block-level sharing (prefix cache, parallel sampling) lets requests reuse one KV copy; and preemption, offload and transfer get easier. The costs are table management, indirection and tail-block waste.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：Prefix Cache 的 key 为什么不能只用文本？</span><span class="en">Interview: why can't the prefix-cache key be just the text?</span></summary><div>
+    <p class="zh">KV 由 token IDs、模型权重、位置编码、Chat Template、Adapter 和多模态输入共同决定，同样的文本可能产生不同的 token 和状态；另外要加租户 salt，防止跨租户复用和时间侧信道泄露。</p>
+    <p class="en">KV depends on token IDs, weights, positions, the chat template, adapters and multimodal inputs; the same text can produce different tokens and states. A tenant salt is also needed to prevent cross-tenant reuse and timing side channels.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">仓库按格子出租、发格子清单（Block Table），用多少租多少、用完当场退；标准条款大家共用一份，谁要改先复印。</p>
+  <p class="en">Rent the warehouse by the cell with a cell list (block table): rent what you use, return it the moment you're done; everyone shares one copy of the boilerplate, and whoever edits it photocopies first.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="kv-cache,continuous-batching,inference-arch,pd-disaggregation,flash-attention"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/2309.06180">Efficient Memory Management for Large Language Model Serving with PagedAttention</a> — Kwon et al., SOSP 2023</li><li><a href="https://docs.vllm.ai/">vLLM documentation (automatic prefix caching)</a> — vLLM project</li><li><a href="https://www.usenix.org/conference/osdi22/presentation/yu">Orca: A Distributed Serving System for Transformer-Based Generative Models</a> — Yu et al., OSDI 2022</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const g = document.getElementById('pg');
+  const en = () => FA.lang() === 'en';
+  const COL = { A: '#1d5fd6', B: '#0e7490', C: '#7a3fd1', D: '#c2410c', E: '#15803d', F: '#b45309', S: '#be185d', G: '#be185d', H: '#475569' };
+  const X0 = 30, Y0 = 60, CW = 58, CH = 54;
+  const title = S('text', { x: X0, y: 36, 'font-size': 15, 'font-weight': 700, fill: 'currentColor' }, g);
+  const cells = [];
+  for (let k = 0; k < 32; k++) {
+    const x = X0 + (k % 8) * CW, y = Y0 + Math.floor(k / 8) * CH;
+    const r = S('rect', { class: 'cell', x, y, width: CW - 6, height: CH - 6, rx: 5, fill: '#ffffff', stroke: '#9aa6b2' }, g);
+    const n = S('text', { x: x + 4, y: y + 13, 'font-size': 11, fill: '#5b6570', text: k }, g);
+    const t = S('text', { class: 'lbl', x: x + (CW - 6) / 2, y: y + 33, 'text-anchor': 'middle', 'font-size': 15, 'font-weight': 700, fill: '#fff' }, g);
+    cells.push({ r, t, n });
+  }
+  const side = S('g', {}, g);
+  const lines = [];
+  for (let k = 0; k < 9; k++) lines.push(S('text', { x: 520, y: 70 + k * 30, 'font-size': 14, fill: 'currentColor' }, side));
+  const foot = S('text', { x: X0, y: Y0 + 4 * CH + 32, 'font-size': 14, 'font-weight': 700, fill: '#d93a1f' }, g);
+  // states: map cell -> [owner, kind] kind: 'u' used, 'r' reserved-empty, 's' shared(refcount)
+  const contiguous = (rows) => { const m = {}; rows.forEach(([o, used], r) => { for (let c = 0; c < 8; c++) m[r * 8 + c] = [o, c < used ? 'u' : 'r']; }); return m; };
+  const paged = (tables) => { const m = {}; Object.entries(tables).forEach(([o, ids]) => ids.forEach(id => { m[id] = [o, 'u']; })); return m; };
+  const T1 = { A: [5, 12, 2], B: [0, 9, 17, 22, 30], C: [14], D: [7, 25] };
+  const T3 = Object.assign({}, T1, { E: [3, 11, 19, 27], F: [1, 20, 29] });
+  const T4 = Object.assign({}, T3, { A: [5, 12, 2, 24] });
+  const T5 = Object.assign({}, T4); delete T5.C;
+  const st = [
+    { m: contiguous([['A', 3], ['B', 5], ['C', 1]]), tb: null },
+    { m: contiguous([['A', 3], ['B', 5], ['C', 1], ['D', 2]]), tb: null, rej: true },
+    { m: paged(T1), tb: T1 },
+    { m: paged(T3), tb: T3 },
+    { m: paged(T4), tb: T4, hi: 24 },
+    { m: paged(T5), tb: T5, hi: 14 },
+    { m: Object.assign(paged(T5), { 10: ['S', 's2'], 18: ['S', 's2'] }), tb: Object.assign({}, T5, { G: [10, 18], H: [10, 18] }) },
+    { m: Object.assign(paged(T5), { 10: ['S', 's2'], 18: ['G', 'u'], 21: ['H', 'u'] }), tb: Object.assign({}, T5, { G: [10, 18], H: [10, 21] }), hi: 21 }
+  ];
+  const steps = [
+    { zh: '老办法：A、B、C 一进门各按最大长度预留一整排 8 格。实际只写了 3、5、1 格，其余浅色格子空着却被占着（内部碎片）。', en: 'Old way: A, B and C each reserve a whole row of 8 cells for max length. They actually wrote 3, 5 and 1; the pale cells are empty yet taken (internal fragmentation).' },
+    { zh: 'D 占了最后一排。新订单 E 来了：空格子有 21 个，却没有一整排连续空位，只好拒单。只有 11/32 ≈ 34% 的格子在装笔记。', en: 'D takes the last row. New order E arrives: 21 cells are empty, but there is no free contiguous row, so E is rejected. Only 11/32 ≈ 34% of cells hold notes.' },
+    { zh: '分页：同样的 A–D 只租实际需要的格子，物理位置随意。右边是每张订单的格子清单（Block Table），逻辑连续、物理分散。', en: 'Paged: the same A–D rent only the cells they need, anywhere. On the right are the cell lists (block tables): logically contiguous, physically scattered.' },
+    { zh: '还剩大量空格，E（4 格）和 F（3 格）直接进门。并发上去了，靠的不是更大的仓库，而是更少的浪费。', en: 'Lots of cells remain, so E (4 cells) and F (3 cells) get in right away. Concurrency rises not from a bigger warehouse but from less waste.' },
+    { zh: 'A 写满了最后一格，再租任意一个空格（24 号），清单追加一项。不需要搬动旧笔记。', en: 'A fills its last cell and rents any free one (cell 24); its list gains an entry. No old notes move.' },
+    { zh: 'C 完成了：它的 14 号格当场退回空闲池，下一轮就能给别的订单用。', en: 'C finishes: its cell 14 goes straight back to the free pool, ready for another order next step.' },
+    { zh: '前缀共享：G 和 H 开头是同一段系统提示词。10、18 号格只写一次，两张清单都指向它们，引用计数 = 2。省显存，也省 Prefill。', en: 'Prefix sharing: G and H start with the same system prompt. Cells 10 and 18 are written once and both lists point to them; ref count = 2. Saves memory and prefill.' },
+    { zh: 'Copy-on-Write：18 号格还没写满，H 要写下一个不同的 token。先把 18 号复印到 21 号再写，H 的清单改指 21；18 号引用计数降为 1，归 G 独用。', en: 'Copy-on-write: cell 18 isn\'t full and H wants to write a different next token. Cell 18 is copied to 21 first; H\'s list now points to 21; cell 18 drops to ref count 1, owned by G.' }
+  ];
+  const render = i => {
+    const s = st[i];
+    title.textContent = i < 2 ? (en() ? 'Contiguous reservation (one row per order)' : '连续预留（每单一整排）') : (en() ? 'Paged KV (rent by the cell)' : '分页 KV（按格出租）');
+    cells.forEach(({ r, t, n }, k) => {
+      const v = s.m[k];
+      n.setAttribute('fill', v && v[1] !== 'r' ? '#ffffff' : '#5b6570');
+      if (!v) { r.setAttribute('fill', '#ffffff'); r.setAttribute('stroke', k === s.hi ? '#d93a1f' : '#9aa6b2'); r.setAttribute('stroke-dasharray', ''); r.setAttribute('fill-opacity', 1); t.textContent = ''; return; }
+      const [o, kind] = v, c = COL[o];
+      r.setAttribute('fill', c); r.setAttribute('fill-opacity', kind === 'r' ? .15 : .9);
+      r.setAttribute('stroke', k === s.hi ? '#d93a1f' : c); r.setAttribute('stroke-width', k === s.hi ? 3 : 1.2);
+      r.setAttribute('stroke-dasharray', kind === 'r' ? '4 3' : '');
+      t.textContent = kind === 'r' ? '' : (kind === 's2' ? '×2' : o);
+    });
+    lines.forEach(l => { l.textContent = ''; l.setAttribute('fill', 'currentColor'); });
+    if (!s.tb) {
+      lines[0].textContent = en() ? 'Each order owns a full row:' : '每张订单独占一整排：';
+      ['A 3/8', 'B 5/8', 'C 1/8'].concat(i === 1 ? ['D 2/8'] : []).forEach((x, k) => { lines[k + 1].textContent = x + (en() ? ' cells used' : ' 格在用'); });
+      if (i === 1) { lines[6].textContent = en() ? 'E: no free row → rejected' : 'E：找不到整排空位 → 拒单'; lines[6].setAttribute('fill', '#d93a1f'); }
+    } else {
+      lines[0].textContent = en() ? 'Block tables (logical → physical):' : 'Block Table（逻辑 → 物理）：';
+      Object.entries(s.tb).forEach(([o, ids], k) => { if (k < 8) { lines[k + 1].textContent = o + ': [' + ids.join(', ') + ']'; lines[k + 1].setAttribute('fill', COL[o]); } });
+    }
+    const used = Object.keys(s.m).filter(k => s.m[k][1] !== 'r').length;
+    foot.textContent = i < 2 ? (en() ? `cells holding notes: ${used}/32` : `装着笔记的格子：${used}/32`) : (en() ? `cells in use: ${used}/32 · free: ${32 - used}` : `在用 ${used}/32 · 空闲 ${32 - used}`);
+  };
+  FA.player('#a1', { steps, render, interval: 3200 });
+}
+</script>
+</body>
+</html>

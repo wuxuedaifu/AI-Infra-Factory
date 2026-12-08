@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Shared Memory 与 Bank 冲突 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .ln{transform-origin:0 0;transition:transform .9s cubic-bezier(.4,.1,.2,1)}
+#a1 .dr{transition:fill .45s,stroke .45s}
+#a1 .wire{transition:opacity .4s}
+#a1 .hide{opacity:0}
+#a1 .mono{font-family:var(--mono)}
+</style>
+</head>
+<body data-topic="shared-memory">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">每个车间（SM）中间有一张<b>工作台</b>（Shared Memory）。班组（Block）先派人从远处的大仓库把一批料搬到工作台上，之后组里每个人都可以<b>反复</b>从台上取料，不用再跑大仓库——仓库来回要数百个周期，工作台只要几十个。这就是 Shared Memory 的价值：<b>数据复用</b>和<b>片上重排</b>。</p>
+    <p class="zh">工作台有 <b>32 个抽屉</b>（bank），按格子编号轮流放料：第 0 格进 0 号抽屉，第 1 格进 1 号抽屉……第 32 格又回到 0 号抽屉。每个抽屉每个周期只能给一个人开一次。一排 32 个工人同时来取料，如果每人去不同的抽屉，<b>一个周期</b>全部拿到；如果 32 人都挤到 0 号抽屉拿<b>不同</b>的料，只能<b>排队 32 轮</b>——这就是 <b>bank conflict</b>。（大家拿的是<b>同一件</b>料则没关系，抽屉打开一次大家一起看：广播。）</p>
+    <p class="zh">最常见的排队发生在“按列取料”：32×32 的料板，同一列的格子编号相差 32，全落在同一个抽屉。解决办法很便宜：每行多放<b>一格空位</b>（padding，32×33），同一列的格子就错开到 32 个不同抽屉，只多占 128 字节。</p>
+    <p class="en">Each workshop (SM) has a <b>workbench</b> in the middle (shared memory). The crew (block) first sends people to carry a batch of material from the distant warehouse to the bench; after that everyone in the crew can take from the bench <b>again and again</b> without walking to the warehouse. A warehouse round trip is several hundred cycles, the bench a few dozen. That's what shared memory is for: <b>data reuse</b> and <b>on-chip reordering</b>.</p>
+    <p class="en">The bench has <b>32 drawers</b> (banks), filled in turn: slot 0 goes in drawer 0, slot 1 in drawer 1, … slot 32 back in drawer 0. Each drawer opens for one person per cycle. When a row of 32 workers arrives and each goes to a different drawer, they're all served in <b>one cycle</b>. If all 32 crowd drawer 0 for <b>different</b> items, they <b>queue for 32 rounds</b>: a <b>bank conflict</b>. (If they all want the <b>same</b> item, no problem: the drawer opens once and everyone sees it — a broadcast.)</p>
+    <p class="en">The classic queue happens when reading “down a column”: in a 32×32 board, slots in one column are 32 apart, so they all land in the same drawer. The fix is cheap: leave <b>one empty slot</b> at the end of every row (padding, 32×33). Now a column spreads across all 32 drawers, at a cost of only 128 bytes.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>GPU / CUDA</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">车间工作台</span><span class="en">Workshop workbench</span></td><td><code>__shared__</code> Shared Memory</td><td><span class="zh">片上，几十个周期，同 Block 共享</span><span class="en">On-chip, tens of cycles, shared by one block</span></td></tr>
+      <tr><td><span class="zh">先搬一批料上台再反复用</span><span class="en">Bring a batch to the bench, reuse it</span></td><td>Tiling</td><td><span class="zh">GEMM 的 Global 读次数降为 1/TILE</span><span class="en">GEMM global reads drop by a factor of TILE</span></td></tr>
+      <tr><td><span class="zh">32 个抽屉</span><span class="en">32 drawers</span></td><td><span class="zh">32 个 bank，每个 4 B 宽</span><span class="en">32 banks, 4 B wide each</span></td><td><code>bank = (addr / 4) % 32</code></td></tr>
+      <tr><td><span class="zh">挤同一个抽屉拿不同的料</span><span class="en">Crowding one drawer for different items</span></td><td>N-way bank conflict</td><td><span class="zh">访问被拆成 N 轮串行</span><span class="en">The access is split into N serial rounds</span></td></tr>
+      <tr><td><span class="zh">同一件料大家一起看</span><span class="en">Everyone looks at the same item</span></td><td>Broadcast</td><td><span class="zh">同一地址不算冲突</span><span class="en">Same address is not a conflict</span></td></tr>
+      <tr><td><span class="zh">每行多放一格空位</span><span class="en">One empty slot per row</span></td><td>Padding <code>[32][33]</code></td><td><span class="zh">列访问错开到不同 bank</span><span class="en">Column access spreads over all banks</span></td></tr>
+      <tr><td><span class="zh">换一种摆放规则</span><span class="en">A different placement rule</span></td><td>Swizzle (XOR)</td><td><span class="zh">不浪费空间，CUTLASS/TMA 常用</span><span class="en">No wasted space; used by CUTLASS / TMA</span></td></tr>
+      <tr><td><span class="zh">“都放好了再开工”的哨声</span><span class="en">Whistle: “all loaded, start”</span></td><td><code>__syncthreads()</code></td><td><span class="zh">Block 内 barrier，保证台上数据可见</span><span class="en">Block-wide barrier; makes bench data visible</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：32 个抽屉前排不排队</span><span class="en">Animation: does anyone queue at the 32 drawers?</span></h2>
+  <p class="zh">上排是一个 Warp 的 32 个 lane，下方是工作台的 32 个抽屉（bank 0–31）。每个 lane 走到自己要访问的抽屉前；同一抽屉前站了几层，就要几个周期。</p>
+  <p class="en">Top: the 32 lanes of one warp. Bottom: the bench's 32 drawers (banks 0–31). Each lane walks to the drawer it needs; the depth of the queue at a drawer is the number of cycles.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 450" role="img" aria-label="Shared memory bank conflict animation">
+      <g id="wires"></g>
+      <text id="code" x="450" y="104" text-anchor="middle" font-size="17" font-weight="700" fill="#0f8a8a" class="mono"></text>
+      <g id="drawers"></g>
+      <g id="lanes"></g>
+      <text id="benchlab" x="28" y="398" font-size="13" fill="currentColor" opacity=".8"></text>
+      <text id="cyc" x="872" y="432" text-anchor="end" font-size="18" font-weight="700" fill="#15803d"></text>
+      <text id="calc" x="28" y="432" font-size="14" fill="currentColor" class="mono"></text>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>Shared Memory</b> 是每个 SM 内的片上存储，由程序员显式管理，生命周期与 Block 相同，同一 Block 的线程可见。它和 L1 共用一块 SRAM，可按 kernel 配置划分。访问延迟是几十个周期，比 Global Memory（数百个周期）快一个数量级左右。带宽可以这样估：每个 SM 每周期 32 个 bank × 4 B = 128 B；A100 有 108 个 SM、boost 频率约 1.41 GHz，合计约 108 × 128 B × 1.41 GHz ≈ <b>19.5 TB/s</b>（示意的理论上限），约为其 HBM 的 10 倍。</p>
+  <p class="en"><b>Shared memory</b> is on-chip storage inside each SM, managed explicitly by the programmer, living as long as the block and visible to its threads. It shares one SRAM with L1 and the split is configurable per kernel. Latency is tens of cycles, roughly an order of magnitude below global memory (several hundred cycles). Estimate the bandwidth: each SM serves 32 banks × 4 B = 128 B per cycle; an A100 has 108 SMs at about 1.41 GHz boost, so about 108 × 128 B × 1.41 GHz ≈ <b>19.5 TB/s</b> (an illustrative theoretical peak), about 10× its HBM.</p>
+  <div class="scroll"><table>
+    <thead><tr><th>GPU</th><th><span class="zh">每 SM L1+Shared 总量</span><span class="en">L1 + shared per SM</span></th><th><span class="zh">Shared 上限（每 SM）</span><span class="en">Max shared per SM</span></th></tr></thead>
+    <tbody>
+      <tr><td>V100 (sm_70)</td><td class="num">128 KB</td><td class="num">96 KB</td></tr>
+      <tr><td>A100 (sm_80)</td><td class="num">192 KB</td><td class="num">164 KB</td></tr>
+      <tr><td>H100 (sm_90)</td><td class="num">256 KB</td><td class="num">228 KB</td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">静态分配 <code>__shared__ float tile[32][33];</code>；动态分配 <code>extern __shared__ float s[];</code>，大小由 <code>&lt;&lt;&lt;grid, block, smemBytes&gt;&gt;&gt;</code> 第三个参数给出（超过 48 KB 需要 <code>cudaFuncSetAttribute</code> 显式开启）。</p>
+  <p class="en">Static: <code>__shared__ float tile[32][33];</code>. Dynamic: <code>extern __shared__ float s[];</code> with the size given as the third launch parameter <code>&lt;&lt;&lt;grid, block, smemBytes&gt;&gt;&gt;</code> (above 48 KB you must opt in with <code>cudaFuncSetAttribute</code>).</p>
+  <h3><span class="zh">三个用途</span><span class="en">Three uses</span></h3>
+  <ul class="zh">
+    <li><b>复用</b>：一个元素从 Global 读一次，在 Block 内被用 R 次（GEMM tiling、卷积、stencil halo）。</li>
+    <li><b>重排</b>：把跨步的 Global 访问变成合并访问（矩阵转置：合并读入 → 台上转置 → 合并写出）。</li>
+    <li><b>Block 内通信</b>：归约、scan、warp 之间交换部分结果。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Reuse</b>: read an element from global once and use it R times inside the block (GEMM tiling, convolution, stencil halos).</li>
+    <li><b>Reorder</b>: turn strided global access into coalesced access (transpose: coalesced read → transpose on chip → coalesced write).</li>
+    <li><b>Talk inside a block</b>: reductions, scans, exchanging partial results between warps.</li>
+  </ul>
+  <h3><span class="zh">Bank 规则</span><span class="en">Bank rules</span></h3>
+  <div class="formula">bank = (byte_address / 4) mod 32 &nbsp;&nbsp;→&nbsp;&nbsp; tile[r][c] in float tile[R][W]: bank = (r·W + c) mod 32</div>
+  <ul class="zh">
+    <li>一个 Warp 的 32 个请求落在 32 个不同 bank：1 个周期（无冲突）。</li>
+    <li>有 N 个线程访问<b>同一 bank 的不同地址</b>：N-way 冲突，拆成 N 次串行。</li>
+    <li>多个线程访问<b>同一地址</b>：广播，不算冲突。</li>
+    <li>冲突只影响<b>性能</b>，不影响结果正确性。</li>
+    <li>2 的幂次步长最危险：步长 s（以 4 B 字计）时冲突度 = gcd(s, 32)。步长 2 → 2-way，步长 32 → 32-way，奇数步长（如 33）→ 无冲突。</li>
+    <li>64/128 位访问、向量指令和不同架构会改变细节，“+1 padding” 是经典模式而非定律，用 Nsight Compute 的 shared bank conflict 指标验证。</li>
+  </ul>
+  <ul class="en">
+    <li>A warp's 32 requests in 32 different banks: 1 cycle (conflict-free).</li>
+    <li>N threads hitting <b>different addresses in one bank</b>: N-way conflict, split into N serial passes.</li>
+    <li>Several threads reading <b>the same address</b>: broadcast, no conflict.</li>
+    <li>Conflicts only cost <b>performance</b>; results stay correct.</li>
+    <li>Power-of-two strides are the dangerous ones: with stride s (in 4 B words) the conflict degree is gcd(s, 32). Stride 2 → 2-way, stride 32 → 32-way, odd strides (e.g. 33) → none.</li>
+    <li>64/128-bit accesses, vector instructions and architecture details change things; “+1 padding” is a classic pattern, not a law. Verify with Nsight Compute's shared bank-conflict metrics.</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：分块矩阵乘与 padding</span><span class="en">Example: tiled matmul and padding</span></h2>
+  <pre><code>#define TILE 16
+__global__ void tiledMatMul(const float* A, const float* B, float* C, int M, int N, int K) {
+    __shared__ float As[TILE][TILE];
+    __shared__ float Bs[TILE][TILE];
+    int row = blockIdx.y * TILE + threadIdx.y;
+    int col = blockIdx.x * TILE + threadIdx.x;
+    float sum = 0.0f;
+    for (int t = 0; t &lt; (K + TILE - 1) / TILE; ++t) {
+        int ak = t * TILE + threadIdx.x, bk = t * TILE + threadIdx.y;
+        As[threadIdx.y][threadIdx.x] = (row &lt; M &amp;&amp; ak &lt; K) ? A[row * K + ak] : 0.0f;
+        Bs[threadIdx.y][threadIdx.x] = (bk &lt; K &amp;&amp; col &lt; N) ? B[bk * N + col] : 0.0f;
+        __syncthreads();                 // 1: tile fully loaded before anyone computes
+        for (int k = 0; k &lt; TILE; ++k)
+            sum += As[threadIdx.y][k] * Bs[k][threadIdx.x];   // reused TILE times
+        __syncthreads();                 // 2: everyone done before the tile is overwritten
+    }
+    if (row &lt; M &amp;&amp; col &lt; N) C[row * N + col] = sum;
+}
+
+// Column reads of a 32x32 tile: all lanes in one bank. Pad one column:
+__shared__ float tile[32][33];   // bank of tile[lane][c] = (lane*33 + c) % 32 = (lane + c) % 32</code></pre>
+  <p class="zh"><b>复用算一算</b>：M = N = K = 1024。朴素版每个输出要读 K 个 A 和 K 个 B，共 2 × 1024³ ≈ 2.1 × 10⁹ 次 Global 读（约 8.6 GB）。TILE = 16 时每个元素从 Global 读一次后在台上被用 16 次，Global 读降为 1/16，约 1.3 × 10⁸ 次（约 0.54 GB）。实际加速比不等于 16：还取决于 L2 命中、Shared 带宽、同步开销和 occupancy，需要实测。</p>
+  <p class="en"><b>Reuse arithmetic</b>: M = N = K = 1024. The naive kernel reads K values of A and K of B per output: 2 × 1024³ ≈ 2.1 × 10⁹ global reads (about 8.6 GB). With TILE = 16 each element is read from global once and used 16 times from the bench, so global reads fall to 1/16: about 1.3 × 10⁸ (about 0.54 GB). The real speedup isn't simply 16×: it also depends on L2 hits, shared-memory bandwidth, sync overhead and occupancy, so measure it.</p>
+  <p class="zh"><b>padding 算一算</b>：<code>tile[32][32]</code> 按列读，lane k 的地址字号是 32k，bank = 32k mod 32 = 0，32 路冲突，一次读要 32 个周期。<code>tile[32][33]</code> 后字号 33k，bank = 33k mod 32 = k，32 个 lane 落在 32 个 bank，1 个周期。代价：32 × 4 B = 128 B。</p>
+  <p class="en"><b>Padding arithmetic</b>: reading a column of <code>tile[32][32]</code>, lane k's word index is 32k, bank = 32k mod 32 = 0: a 32-way conflict, 32 cycles per read. With <code>tile[32][33]</code> the word index is 33k, bank = 33k mod 32 = k: 32 lanes in 32 banks, 1 cycle. Cost: 32 × 4 B = 128 B.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>漏掉 <code>__syncthreads()</code>。</b>第一次缺失会读到还没写好的数据；第二次缺失会让快的线程覆盖别人还在用的 tile。</li>
+    <li><b>把 <code>__syncthreads()</code> 放进分支。</b>Block 内线程不能一致到达 barrier，可能挂死。边界用条件控制 load/store，barrier 留在一致控制流里。</li>
+    <li><b>把“多个线程读同一地址”当成冲突。</b>那是广播；冲突是同一 bank 的<b>不同</b>地址。</li>
+    <li><b>Tile 越大越好。</b>Shared 用量增大会减少每 SM 驻留的 Block 数（occupancy 下降），还要更长的寄存器生命周期和更复杂的边界处理，要扫描实测。</li>
+    <li><b>Padding 后用物理下标算逻辑位置。</b>多出来的一列不是矩阵数据，索引仍按逻辑 tile 坐标写。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Missing a <code>__syncthreads()</code>.</b> Without the first, threads read data not yet written; without the second, fast threads overwrite a tile others are still using.</li>
+    <li><b>Putting <code>__syncthreads()</code> inside a branch.</b> Threads don't all reach the barrier and the block can hang. Guard the loads/stores, keep the barrier in uniform control flow.</li>
+    <li><b>Treating “many threads read one address” as a conflict.</b> That's a broadcast; a conflict is <b>different</b> addresses in one bank.</li>
+    <li><b>“Bigger tiles are always better.”</b> More shared memory per block means fewer resident blocks (lower occupancy), longer register live ranges and harder edge handling. Sweep and measure.</li>
+    <li><b>Using padded indices as logical positions.</b> The extra column isn't matrix data; keep indexing by logical tile coordinates.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：分块矩阵乘为什么需要两次 __syncthreads()？</span><span class="en">Interview: why does tiled matmul need two __syncthreads()?</span></summary><div>
+    <p class="zh">第一次保证整块 tile 已经全部写进 Shared Memory 再开始计算；第二次保证所有线程都用完当前 tile，下一轮才开始覆盖它。少任何一次都是数据竞争。</p>
+    <p class="en">The first makes sure the whole tile is in shared memory before anyone computes; the second makes sure everyone has finished with the current tile before the next iteration overwrites it. Drop either and you have a race.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：不运行代码，怎么判断有没有 bank conflict？会导致程序出错吗？</span><span class="en">Interview: how do you spot a bank conflict without running code? Does it break results?</span></summary><div>
+    <p class="zh">对同一 Warp 的 32 个访问，算 <code>bank = (addr / 4) % 32</code>：多个线程落在同一 bank 的不同地址就是冲突，同一地址是广播。按字计的步长 s 的冲突度是 gcd(s, 32)。冲突不会导致结果错误，只会把访问串行化、变慢。</p>
+    <p class="en">For the 32 accesses of one warp compute <code>bank = (addr / 4) % 32</code>: several threads on different addresses in one bank is a conflict; the same address is a broadcast. For a word stride s the degree is gcd(s, 32). Conflicts never make results wrong; they serialize the access and slow it down.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：GEMM 优化的核心思路是什么？</span><span class="en">Interview: what's the core idea of GEMM optimization?</span></summary><div>
+    <p class="zh">分块（tiling）：把 A、B 的小块从 Global 合并地搬到 Shared Memory，在片上复用 TILE 次，把“Global → 计算”变成“Global → Shared → 寄存器 → 计算”；再消除 bank conflict、做寄存器分块、双缓冲/<code>cp.async</code> 隐藏搬运延迟，最后用 Tensor Core。</p>
+    <p class="en">Tiling: move small blocks of A and B from global to shared memory with coalesced loads and reuse them TILE times on chip, turning “global → compute” into “global → shared → registers → compute”. Then remove bank conflicts, add register blocking, double-buffer with <code>cp.async</code> to hide load latency, and finally use Tensor Cores.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">工作台有 32 个抽屉：一人一个抽屉一拍拿完，挤同一个抽屉就排队；每行多留一格空位，队伍就散开了。</p>
+  <p class="en">The bench has 32 drawers: one person per drawer is served in one beat, crowding one drawer means a queue; leave one empty slot per row and the queue disappears.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="memory-hierarchy,coalescing,occupancy,gemm,flash-attention,reduction"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://docs.nvidia.com/cuda/cuda-programming-guide/">CUDA C++ Programming Guide</a> — NVIDIA (living document)</li><li><a href="https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/">CUDA C++ Best Practices Guide</a> — NVIDIA (living document)</li><li><a href="https://docs.nvidia.com/cuda/ampere-tuning-guide/">NVIDIA Ampere GPU Architecture Tuning Guide</a> — NVIDIA</li><li><a href="https://docs.nvidia.com/cuda/hopper-tuning-guide/">NVIDIA Hopper GPU Architecture Tuning Guide</a> — NVIDIA</li><li>An Efficient Matrix Transpose in CUDA C/C++ — Mark Harris, NVIDIA Developer Blog, 2013</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const TEAL = '#0f8a8a', RED = '#d93a1f', GREEN = '#15803d', YEL = '#ffc400', GREY = '#9aa6b2';
+  const X = c => 40 + c * 26.4, HOMEY = 50, DY = 338;
+  const lanesG = document.getElementById('lanes'), drG = document.getElementById('drawers'), wiresG = document.getElementById('wires');
+  const codeT = document.getElementById('code'), cyc = document.getElementById('cyc'), calc = document.getElementById('calc'), benchlab = document.getElementById('benchlab');
+  // workbench + drawers
+  S('rect', { x: 20, y: 326, width: 860, height: 56, rx: 8, fill: '#22313f', opacity: .1 }, drG);
+  const drs = [];
+  for (let b = 0; b < 32; b++) {
+    const r = S('rect', { class: 'dr', x: X(b) - 12, y: DY, width: 24, height: 32, rx: 3, fill: '#fff', stroke: '#22313f', 'stroke-width': 1.2 }, drG);
+    S('rect', { x: X(b) - 5, y: DY + 6, width: 10, height: 3, rx: 1.5, fill: '#22313f' }, drG);
+    S('text', { x: X(b), y: DY + 27, 'text-anchor': 'middle', 'font-size': 11, fill: '#1b2026', text: b }, drG);
+    drs.push(r);
+  }
+  const wires = [];
+  for (let k = 0; k < 32; k++) wires.push(S('line', { class: 'wire', x1: X(k), y1: HOMEY + 11, x2: X(5), y2: DY, stroke: GREEN, 'stroke-width': 1.3, 'stroke-opacity': .6 }, wiresG));
+  const lanes = [];
+  for (let k = 0; k < 32; k++) {
+    const g = S('g', { class: 'ln' }, lanesG);
+    S('circle', { cx: 0, cy: 0, r: 10.5, fill: TEAL, stroke: '#fff', 'stroke-width': 1 }, g);
+    S('text', { x: 0, y: 4, 'text-anchor': 'middle', 'font-size': 11, 'font-weight': 700, fill: '#fff', text: k }, g);
+    lanes.push(g);
+  }
+  // each case: bank for lane k (null = stay home), broadcast flag
+  const cases = [
+    { code: 'bank = (address / 4) % 32', bank: null },
+    { code: 'tile[r][lane]        // row read', bank: k => k },
+    { code: 's[5]                 // same address', bank: null, bc: true },
+    { code: 's[lane * 2]          // stride 2', bank: k => (2 * k) % 32 },
+    { code: 'float tile[32][32];  tile[lane][0]', bank: k => 0 },
+    { code: 'float tile[32][33];  tile[lane][0]', bank: k => (33 * k) % 32 }
+  ];
+  const steps = [
+    { zh: '工作台有 32 个抽屉（bank 0–31），每个抽屉 4 B 宽。第 w 个字放在 w % 32 号抽屉。每个抽屉每周期只能为一个地址开一次。', en: 'The bench has 32 drawers (banks 0–31), each 4 B wide. Word w lives in drawer w % 32. Each drawer opens for one address per cycle.' },
+    { zh: '按行取 tile[r][lane]：lane k 去 k 号抽屉，32 人各去各的，1 个周期全部拿到。', en: 'Row read tile[r][lane]: lane k goes to drawer k. 32 people, 32 drawers, everyone served in 1 cycle.' },
+    { zh: '32 人都读同一个地址 s[5]：抽屉只开一次，大家一起看（广播），仍然 1 个周期，不算冲突。', en: 'All 32 read the same address s[5]: the drawer opens once and everyone sees it (broadcast). Still 1 cycle, not a conflict.' },
+    { zh: '步长 2（s[lane * 2]）：只用到偶数号抽屉，每个抽屉前站 2 人，要 2 轮：2-way 冲突，2 个周期。', en: 'Stride 2 (s[lane * 2]): only even drawers are used and two people queue at each: a 2-way conflict, 2 cycles.' },
+    { zh: '按列取 32×32 料板 tile[lane][0]：同列格子相差 32 个字，全落在 0 号抽屉，32 人排队，32 个周期！', en: 'Column read of a 32×32 board, tile[lane][0]: slots in a column are 32 words apart, so all land in drawer 0. 32 people queue: 32 cycles!' },
+    { zh: '每行多留一格（tile[32][33]）：lane k 的字号变成 33k，抽屉号 = 33k % 32 = k。队伍散开，回到 1 个周期，只多占 128 B。', en: 'Pad each row by one (tile[32][33]): lane k is at word 33k, drawer 33k % 32 = k. The queue spreads out, back to 1 cycle, for just 128 B extra.' }
+  ];
+  const render = i => {
+    const zh = FA.lang() === 'zh', cs = cases[i];
+    codeT.textContent = cs.code;
+    benchlab.textContent = zh ? '车间工作台：32 个抽屉 = 32 个 bank' : 'workbench: 32 drawers = 32 banks';
+    const q = new Array(32).fill(0);
+    lanes.forEach((g, k) => {
+      let x = X(k), y = HOMEY;
+      if (cs.bank) {
+        const b = cs.bank(k), pos = q[b]++;
+        if (i === 4) { x = X(1) + (pos % 8) * 24; y = DY - 22 - Math.floor(pos / 8) * 24; }
+        else { x = X(b); y = DY - 22 - pos * 24; }
+      }
+      g.style.transform = `translate(${x}px,${y}px)`;
+    });
+    wires.forEach(w => w.classList.toggle('hide', !cs.bc));
+    const deg = cs.bank ? Math.max(...q) : 1;
+    drs.forEach((d, b) => {
+      const n = cs.bc ? (b === 5 ? 1 : 0) : q[b];
+      d.setAttribute('fill', n === 0 ? '#fff' : (n > 1 ? '#ffd9cf' : (cs.bc ? '#d7f5e1' : '#fff3c4')));
+      d.setAttribute('stroke', n === 0 ? '#22313f' : (n > 1 ? RED : (cs.bc ? GREEN : '#b08800')));
+    });
+    if (i === 0) { cyc.textContent = ''; calc.textContent = 'tile[r][c] → bank (r·W + c) % 32'; return; }
+    cyc.setAttribute('fill', deg > 1 ? RED : GREEN);
+    cyc.textContent = deg > 1 ? (zh ? deg + '-way 冲突：' + deg + ' 个周期' : deg + '-way conflict: ' + deg + ' cycles') : (zh ? (cs.bc ? '广播：1 个周期' : '无冲突：1 个周期') : (cs.bc ? 'broadcast: 1 cycle' : 'conflict-free: 1 cycle'));
+    calc.textContent = i === 1 ? 'bank = lane' : i === 2 ? 'bank = 5 (one address)' : i === 3 ? 'bank = 2·lane % 32' : i === 4 ? 'bank = 32·lane % 32 = 0' : 'bank = 33·lane % 32 = lane';
+  };
+  FA.player('#a1', { steps, render, interval: 3000 });
+}
+</script>
+</body>
+</html>

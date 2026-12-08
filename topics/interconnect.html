@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NVLink、NVSwitch 与网络 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .crate{transform-origin:0 0;transition:transform 1.1s cubic-bezier(.4,.1,.2,1),opacity .4s}
+#a1 .bar{transform-box:fill-box;transform-origin:left center;transition:transform 1.1s cubic-bezier(.4,.1,.2,1)}
+#a1 .route{transition:opacity .4s}
+#a1 .fade{transition:opacity .5s}
+#a1 .hide{opacity:0}
+</style>
+</head>
+<body data-topic="interconnect">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">集团有很多<b>分厂（GPU）</b>，8 个分厂挤在一个<b>工业园区（节点 / 服务器）</b>里。每个分厂自己内部有极快的传送带（HBM，每秒 3 TB 多）。可大模型训练时，分厂之间要不停交换半成品和返修单：张量并行每一层都要对一次账，数据并行每一步都要把梯度汇总一遍。</p>
+    <p class="zh">园区里修了专用的<b>高速传送带（NVLink）</b>，中间有个<b>中央分拣枢纽（NVSwitch）</b>，任意两个分厂之间都能全速对发。没有专线的园区（比如插着 RTX 4090 的工作站）只能走<b>普通公路（PCIe）</b>，还要和网卡、硬盘的车抢道，有时甚至要绕到老板办公室（CPU）中转。出了园区，就得上<b>城际货运干线（InfiniBand / RoCE）</b>，每个分厂配一个物流站（网卡），一条干线 400 Gb/s，约是园区专线的九分之一。</p>
+    <p class="zh">所以排班有讲究：交换最频繁、最零碎的活（张量并行）要放在同一个园区的专线上；一步只汇总一次大包裹的活（数据并行）才放到城际干线上。多加分厂不等于多出货：<b>总产量由最窄的那座桥决定</b>。</p>
+    <p class="en">The group owns many <b>branch plants (GPUs)</b>, eight of them packed into one <b>industrial park (a node / server)</b>. Inside each plant there's a very fast conveyor (HBM, over 3 TB/s). But during large-model training, plants constantly swap work-in-progress and correction notes: tensor parallelism reconciles every layer, data parallelism sums gradients every step.</p>
+    <p class="en">The park has dedicated <b>high-speed conveyors (NVLink)</b> meeting at a <b>central sorting hub (NVSwitch)</b>, so any two plants can ship to each other at full speed. Parks without them (say, a workstation with RTX 4090s) use the <b>public road (PCIe)</b>, fighting NIC and disk traffic and sometimes detouring through the boss's office (the CPU). Leaving the park means the <b>intercity freight line (InfiniBand / RoCE)</b>: each plant gets a depot (a NIC) on a 400 Gb/s line, about a ninth of the in-park conveyor.</p>
+    <p class="en">So scheduling matters. The chattiest, most fine-grained work (tensor parallel) stays on one park's conveyors; work that ships one big parcel per step (data parallel) can take the intercity line. Adding plants doesn't add output by itself: <b>total output is set by the narrowest bridge</b>.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">互联</span><span class="en">Interconnect</span></th><th><span class="zh">要点（H100 时代，理论值）</span><span class="en">Why it matters (H100 era, nominal)</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">分厂内部传送带</span><span class="en">Conveyor inside a plant</span></td><td>HBM3</td><td><span class="zh">约 3.35 TB/s</span><span class="en">About 3.35 TB/s</span></td></tr>
+      <tr><td><span class="zh">园区内高速传送带</span><span class="en">In-park high-speed conveyor</span></td><td>NVLink 4</td><td><span class="zh">每 GPU 900 GB/s 双向（每方向 450）</span><span class="en">900 GB/s per GPU bidirectional (450 each way)</span></td></tr>
+      <tr><td><span class="zh">中央分拣枢纽</span><span class="en">Central sorting hub</span></td><td>NVSwitch</td><td><span class="zh">8 卡全互联，任意对全速</span><span class="en">All-to-all for 8 GPUs at full speed</span></td></tr>
+      <tr><td><span class="zh">普通公路</span><span class="en">Public road</span></td><td>PCIe 5.0 x16</td><td><span class="zh">约 64 GB/s 每方向（128 双向）</span><span class="en">About 64 GB/s each way (128 bidirectional)</span></td></tr>
+      <tr><td><span class="zh">城际货运干线</span><span class="en">Intercity freight line</span></td><td>InfiniBand NDR</td><td><span class="zh">400 Gb/s ≈ 50 GB/s 每端口，微秒级延迟，原生无损</span><span class="en">400 Gb/s ≈ 50 GB/s per port, microsecond-class latency, natively lossless</span></td></tr>
+      <tr><td><span class="zh">走普通高速的城际货运</span><span class="en">Freight on ordinary highways</span></td><td>RoCE v2</td><td><span class="zh">以太网上跑 RDMA，需 PFC/ECN，延迟通常略高于 IB</span><span class="en">RDMA over Ethernet, needs PFC/ECN, latency usually a bit above IB</span></td></tr>
+      <tr><td><span class="zh">货直接从分厂装上干线，不经老板</span><span class="en">Goods go plant → freight line, skipping the boss</span></td><td>GPUDirect RDMA</td><td><span class="zh">绕过 CPU 和主机内存</span><span class="en">Bypasses CPU and host memory</span></td></tr>
+      <tr><td><span class="zh">物流公司</span><span class="en">Logistics company</span></td><td>NCCL</td><td><span class="zh">按拓扑选 Ring/Tree、通道和协议</span><span class="en">Picks Ring/Tree, channels, protocol by topology</span></td></tr>
+      <tr><td><span class="zh">园区地图</span><span class="en">Park map</span></td><td><code>nvidia-smi topo -m</code></td><td>NV# / PIX / PXB / PHB / NODE / SYS</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：运 1 GB 货要多久</span><span class="en">Animation: how long to ship 1 GB?</span></h2>
+  <p class="zh">两个园区各画 4 个分厂（真实为 8 个）。下方时间条按理论单向带宽计算，实测会更低。</p>
+  <p class="en">Each park shows 4 of its 8 plants. The bars below use nominal one-way bandwidth; real measurements are lower.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 470" role="img" aria-label="Interconnect bandwidth animation">
+      <g id="map"></g>
+      <g id="routes"></g>
+      <g id="cr"></g>
+      <g id="race"></g>
+      <g id="note"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh">单卡性能回答“一个 GPU 能算多快”，互联性能回答“很多 GPU 能否像一个系统那样工作”。第一原则：<b>先画出真实数据路径，再测量路径</b>；不要从 GPU 型号推断拓扑，也不要从理论链路速率推断应用带宽。</p>
+  <p class="en">Single-GPU performance answers “how fast can one GPU compute”; interconnect answers “can many GPUs act as one system”. Rule one: <b>draw the real data path, then measure it</b>. Don't infer topology from the GPU model, and don't infer application bandwidth from nominal link rates.</p>
+  <h3>Scale-Up vs Scale-Out</h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">层</span><span class="en">Tier</span></th><th><span class="zh">技术</span><span class="en">Technology</span></th><th><span class="zh">规格例子（官方标称）</span><span class="en">Example specs (nominal)</span></th></tr></thead>
+    <tbody>
+      <tr><td>Scale-Up</td><td>NVLink + NVSwitch</td><td><span class="zh">A100 NVLink3 600 GB/s；H100 SXM NVLink4 900 GB/s（H100 NVL 600）；DGX H100 8 卡全互联；B200 NVLink5 每 GPU 1.8 TB/s；GB200 NVL72 的 72 卡域 130 TB/s 聚合</span><span class="en">A100 NVLink3 600 GB/s; H100 SXM NVLink4 900 GB/s (H100 NVL 600); DGX H100 8-GPU all-to-all; B200 NVLink5 1.8 TB/s per GPU; GB200 NVL72 72-GPU domain 130 TB/s aggregate</span></td></tr>
+      <tr><td><span class="zh">通用 I/O</span><span class="en">General I/O</span></td><td>PCIe</td><td><span class="zh">Gen5 x16 约 64 GB/s 每方向。RTX 3080/4090/5090、L40S 没有 NVLink</span><span class="en">Gen5 x16 about 64 GB/s each way. RTX 3080/4090/5090 and L40S have no NVLink</span></td></tr>
+      <tr><td>Scale-Out</td><td>InfiniBand / RoCE</td><td><span class="zh">NDR 400 Gb/s 每端口，常见每 GPU 一个网卡（多 Rail），胖树拓扑</span><span class="en">NDR 400 Gb/s per port, typically one NIC per GPU (multi-rail), fat-tree topology</span></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">这些是特定产品配置的<b>双向或聚合</b>规格，不能直接和一次单向 P2P 拷贝的实测带宽比较。比较前先统一：单向/双向、每 GPU/全系统、GB/s 与 GiB/s、Payload 与链路。</p>
+  <p class="en">These are <b>bidirectional or aggregate</b> figures for specific products; don't compare them directly with a measured one-way P2P copy. Normalise first: one-way vs two-way, per GPU vs whole system, GB/s vs GiB/s, payload vs link.</p>
+  <h3><span class="zh">读懂园区地图：nvidia-smi topo -m</span><span class="en">Reading the park map: nvidia-smi topo -m</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">标记</span><span class="en">Mark</span></th><th><span class="zh">含义</span><span class="en">Meaning</span></th><th><span class="zh">直觉</span><span class="en">Intuition</span></th></tr></thead>
+    <tbody>
+      <tr><td>NV#</td><td><span class="zh"># 条 NVLink 相连</span><span class="en"># NVLinks bonded</span></td><td><span class="zh">高速专线</span><span class="en">Dedicated conveyor</span></td></tr>
+      <tr><td>PIX</td><td><span class="zh">最多经过一个 PCIe Switch</span><span class="en">At most one PCIe switch</span></td><td><span class="zh">短公路</span><span class="en">Short road</span></td></tr>
+      <tr><td>PXB</td><td><span class="zh">经过多个 PCIe Bridge，不过 Host Bridge</span><span class="en">Several PCIe bridges, no host bridge</span></td><td><span class="zh">长一点，可能共享上行</span><span class="en">Longer, may share uplinks</span></td></tr>
+      <tr><td>PHB</td><td><span class="zh">经过 CPU 的 PCIe Host Bridge</span><span class="en">Through the CPU's PCIe host bridge</span></td><td><span class="zh">绕到老板办公室</span><span class="en">Detour via the boss's office</span></td></tr>
+      <tr><td>NODE</td><td><span class="zh">同 NUMA 内跨多个 Host Bridge</span><span class="en">Across host bridges within one NUMA node</span></td><td><span class="zh">更复杂</span><span class="en">More complex</span></td></tr>
+      <tr><td>SYS</td><td><span class="zh">还要跨 CPU 插槽互联（UPI 等）</span><span class="en">Also crosses the inter-socket link (UPI etc.)</span></td><td><span class="zh">最需警惕</span><span class="en">The one to worry about</span></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh"><code>torch.cuda.can_device_access_peer(0, 1) == True</code> 只说明 CUDA P2P 可用，<b>不证明有 NVLink</b>：PCIe P2P 同样返回 True。</p>
+  <p class="en"><code>torch.cuda.can_device_access_peer(0, 1) == True</code> only means CUDA P2P works; it <b>does not prove NVLink</b>: PCIe P2P returns True as well.</p>
+  <h3><span class="zh">三个模型</span><span class="en">Three models</span></h3>
+  <div class="formula">T_msg = α + S / B_eff</div>
+  <div class="formula">Ring AllReduce: V_per_rank = 2 (N − 1) / N · S,   T ≈ 2(N − 1)·α + 2 (N − 1)/N · S / B_eff</div>
+  <div class="formula">busbw = algbw × 2 (N − 1) / N</div>
+  <p class="zh">小消息由固定延迟 α 主导，大消息由带宽主导：1 GiB 测出的 GB/s 回答不了 4 KiB 控制消息的延迟。跨节点常用<b>分层 AllReduce</b>：节点内先用 NVLink 归约 → 节点间只走分片 → 节点内再广播。</p>
+  <p class="en">Small messages are dominated by the fixed latency α, large ones by bandwidth: GB/s measured with 1 GiB says nothing about a 4 KiB control message. Across nodes, <b>hierarchical AllReduce</b> is common: reduce inside the node over NVLink → send only shards between nodes → broadcast inside the node.</p>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">并行方式</span><span class="en">Parallelism</span></th><th><span class="zh">典型通信</span><span class="en">Typical comms</span></th><th><span class="zh">放在哪</span><span class="en">Where to place it</span></th></tr></thead>
+    <tbody>
+      <tr><td>Tensor Parallel</td><td><span class="zh">每层 AllReduce/AllGather</span><span class="en">AllReduce/AllGather every layer</span></td><td><span class="zh">同一 NVLink/NVSwitch 域</span><span class="en">Same NVLink/NVSwitch domain</span></td></tr>
+      <tr><td>Expert Parallel (MoE)</td><td>AllToAll</td><td><span class="zh">尽量在快速域，注意负载偏斜</span><span class="en">Fast domain if possible; watch skew</span></td></tr>
+      <tr><td>Pipeline Parallel</td><td><span class="zh">相邻 Stage 的激活 P2P</span><span class="en">Activation P2P between stages</span></td><td><span class="zh">相邻 Rank 走短路径，可跨节点</span><span class="en">Short paths for neighbours; can cross nodes</span></td></tr>
+      <tr><td>DDP / FSDP / ZeRO</td><td><span class="zh">梯度 AllReduce / ReduceScatter + AllGather</span><span class="en">Gradient AllReduce / ReduceScatter + AllGather</span></td><td><span class="zh">跨节点，靠大 Bucket 与重叠</span><span class="en">Across nodes, with big buckets and overlap</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：同步一次 7B 模型的梯度（示意）</span><span class="en">Example: syncing a 7B model's gradients once (illustrative)</span></h2>
+  <p class="zh">BF16 梯度 S = 7e9 × 2 B = 14 GB，8 卡 Ring AllReduce，每卡要收发 2 × 7/8 × 14 = <b>24.5 GB</b>。理论下限：</p>
+  <p class="en">BF16 gradients: S = 7e9 × 2 B = 14 GB. With an 8-GPU ring AllReduce each GPU sends and receives 2 × 7/8 × 14 = <b>24.5 GB</b>. Theoretical lower bounds:</p>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">路径</span><span class="en">Path</span></th><th><span class="zh">每方向带宽</span><span class="en">Per-direction bandwidth</span></th><th><span class="zh">时间下限</span><span class="en">Lower bound</span></th></tr></thead>
+    <tbody>
+      <tr><td>NVLink4 + NVSwitch (H100 SXM)</td><td>450 GB/s</td><td>24.5 / 450 ≈ <b>54 ms</b></td></tr>
+      <tr><td>PCIe 5.0 x16</td><td>64 GB/s</td><td>24.5 / 64 ≈ <b>383 ms</b></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">实测还要打折（协议开销、NCCL 通道数、拓扑），但量级差 7 倍不会变。如果一步计算只要 300 ms，走 PCIe 的通信就比计算还长，除非能和反向传播重叠，否则扩展效率 η ≈ T<sub>c</sub> / (T<sub>c</sub> + T<sub>comm</sub> − T<sub>overlap</sub>) 会掉到一半以下。</p>
+  <p class="en">Real numbers are lower (protocol overhead, NCCL channels, topology), but the 7× gap stays. If one step computes in 300 ms, PCIe comms take longer than the compute; unless overlapped with backward, scaling efficiency η ≈ T<sub>c</sub> / (T<sub>c</sub> + T<sub>comm</sub> − T<sub>overlap</sub>) drops below one half.</p>
+  <pre><code># 1) Draw the map
+nvidia-smi topo -m              # NV# / PIX / PXB / PHB / NODE / SYS
+nvidia-smi nvlink --status      # are the links actually up?
+numactl -H                      # which CPUs / memory are local to which GPU
+
+# 2) Measure the real collective (errors must be 0 before trusting numbers)
+git clone --depth 1 https://github.com/NVIDIA/nccl-tests.git
+make -C nccl-tests -j CUDA_HOME=/usr/local/cuda
+NCCL_DEBUG=INFO ./nccl-tests/build/all_reduce_perf -b 8 -e 1G -f 2 -g 8
+# read: size, time, algbw, busbw (= algbw * 2(N-1)/N), #wrong</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>看到 P2P = True 就宣布启用了 NVLink。</b>要同时看 topo、NVLink 状态和实测带宽。</li>
+    <li><b>用 RTX 4090/5090 做 NVLink 实验。</b>两者官方规格都不支持 NVLink；RTX 3090 只有装了桥且 topo 显示 NV# 才算。</li>
+    <li><b>拿双向聚合规格和单向拷贝比。</b>900 GB/s 是双向，单方向约 450。</li>
+    <li><b>busbw 比链路标称还高就认为测错。</b>busbw 是 Collective 归一化指标，不是单条链路计数器。</li>
+    <li><b>跨节点慢就只调 NCCL_ALGO。</b>先查 GPU-NIC 亲和、GPUDirect RDMA、MTU、Rail、交换机超售、PFC/ECN。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Declaring NVLink because P2P = True.</b> Check topo, NVLink status and measured bandwidth together.</li>
+    <li><b>Doing NVLink experiments on RTX 4090/5090.</b> Neither supports NVLink; an RTX 3090 counts only with a bridge installed and NV# in topo.</li>
+    <li><b>Comparing bidirectional aggregate specs with a one-way copy.</b> 900 GB/s is bidirectional; one direction is about 450.</li>
+    <li><b>Assuming busbw above the link rating is a measurement error.</b> busbw is a normalised collective metric, not a single-link counter.</li>
+    <li><b>Only tuning NCCL_ALGO when inter-node is slow.</b> First check GPU-NIC affinity, GPUDirect RDMA, MTU, rails, switch oversubscription, PFC/ECN.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：NVLink 和 NVSwitch 有什么区别？</span><span class="en">Interview: NVLink vs NVSwitch?</span></summary><div>
+    <p class="zh">NVLink 是端点之间的高速链路协议和物理连接；NVSwitch 是连接多条 NVLink、构建多 GPU Fabric 的交换芯片。少量 GPU 可点对点连接，更多 GPU 需要交换结构提高连接度。NVSwitch 不让多卡变成一块透明的大 GPU，也不让通信免费。</p>
+    <p class="en">NVLink is the point-to-point high-speed link and its protocol; NVSwitch is a switch chip joining many NVLinks into a multi-GPU fabric. A few GPUs can connect point-to-point; more need a switch for full connectivity. NVSwitch doesn't make many GPUs one transparent big GPU, and it doesn't make communication free.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：为什么张量并行偏好 NVLink，数据并行可以跨节点？</span><span class="en">Interview: why does TP want NVLink while DP can cross nodes?</span></summary><div>
+    <p class="zh">TP 在每个 Transformer 层内都要做 Collective，频率高、可隐藏窗口小，对延迟和带宽都极敏感，跨慢速网络会把每层同步累积成长尾。DP 每步只同步一次梯度，可以做大 Bucket 并和反向计算重叠，更能容忍 IB/RoCE 的带宽。</p>
+    <p class="en">TP runs collectives inside every transformer layer: frequent, with little room to hide them, so it's very sensitive to latency and bandwidth; over a slow network every layer's sync piles into a long tail. DP syncs gradients once per step, can use big buckets and overlap with backward, so it tolerates IB/RoCE bandwidth.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：InfiniBand 和 RoCE 怎么选？</span><span class="en">Interview: InfiniBand or RoCE?</span></summary><div>
+    <p class="zh">IB 原生无损（基于信用的流控）、延迟低，是大型 AI 训练集群最常见的选择，但生态较封闭、成本高；RoCE 在以太网上跑 RDMA，同速率下带宽相当、延迟通常略高，成本更低、兼容现有网络，但要配好 PFC/ECN 做无损。追求极致选 IB，平衡成本选 RoCE。</p>
+    <p class="en">IB is natively lossless (credit-based flow control) with low latency and is the most common choice for large AI training clusters, but it's a more closed ecosystem and costly. RoCE runs RDMA over Ethernet with similar bandwidth at the same line rate, usually slightly higher latency, lower cost and compatibility with existing networks, but needs PFC/ECN tuned for lossless. Pick IB for peak performance, RoCE for cost balance.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">园区内走 NVLink 传送带，出园区走 IB 干线，没专线只能挤 PCIe 公路：最频繁的对账放在最快的路上，总产量由最窄的那座桥决定。</p>
+  <p class="en">NVLink conveyors inside the park, IB freight lines between parks, the PCIe road if there's nothing better: put the chattiest traffic on the fastest path, because output is set by the narrowest bridge.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="collectives,ring-tree,nccl,cluster-network,tensor-parallel,cluster-env"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/">NCCL User Guide</a> — NVIDIA</li><li><a href="https://github.com/NVIDIA/nccl-tests">nccl-tests</a> (algbw / busbw definitions in its docs) — NVIDIA</li><li><a href="https://arxiv.org/abs/1909.08053">Megatron-LM: Training Multi-Billion Parameter Language Models Using Model Parallelism</a> — Shoeybi et al., 2019</li><li><a href="https://arxiv.org/abs/2104.04473">Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM</a> — Narayanan et al., 2021</li><li>NVIDIA H100 Tensor Core GPU Architecture (whitepaper) and DGX H100 datasheet — NVIDIA, 2022</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const $ = id => document.getElementById(id);
+  const L = (zh, en) => FA.lang() === 'en' ? en : zh;
+  const BLUE = '#1d5fd6', RED = '#d93a1f', YEL = '#ffc400', STEEL = '#22313f', GREEN = '#15803d', GREY = '#9aa6b2', ORG = '#c2410c';
+  const map = $('map'), routes = $('routes'), race = $('race'), note = $('note');
+  const gpus = {};
+  const park = (x0, tag) => {
+    S('rect', { x: x0, y: 14, width: 400, height: 214, rx: 12, fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-dasharray': '6 5', opacity: .5 }, map);
+    const t = S('text', { x: x0 + 12, y: 34, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: '' }, map);
+    for (let k = 0; k < 4; k++) {
+      const x = x0 + 18 + k * 94, y = 46;
+      const r = S('rect', { x: x, y: y, width: 76, height: 40, rx: 6, fill: BLUE, 'fill-opacity': .15, stroke: BLUE, 'stroke-width': 2 }, map);
+      S('text', { x: x + 38, y: y + 25, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: BLUE, text: 'GPU ' + k }, map);
+      S('line', { x1: x + 38, y1: y + 40, x2: x + 38, y2: 112, stroke: GREEN, 'stroke-width': 5 }, map);
+      gpus[tag + k] = { x: x, y: y, r: r };
+    }
+    S('rect', { x: x0 + 18, y: 112, width: 358, height: 22, rx: 4, fill: GREEN, 'fill-opacity': .8 }, map);
+    S('text', { x: x0 + 197, y: 128, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: '#ffffff', text: 'NVSwitch (NVLink)' }, map);
+    const cx = tag === 'A' ? x0 + 18 : x0 + 280, gx = tag === 'A' ? x0 + 30 : x0 + 370;
+    S('rect', { x: cx, y: 170, width: 96, height: 40, rx: 6, fill: STEEL }, map);
+    S('text', { x: cx + 48, y: 195, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#ffffff', text: 'CPU' }, map);
+    S('path', { d: `M${cx + 48} 170 L ${cx + 48} 150 L ${gx} 150 L ${gx} 86`, stroke: GREY, 'stroke-width': 3, fill: 'none', 'stroke-dasharray': '5 3' }, map);
+    S('text', { x: tag === 'A' ? cx + 106 : cx - 34, y: 162, 'font-size': 11, fill: 'currentColor', text: 'PCIe' }, map);
+    const nx = tag === 'A' ? x0 + 296 : x0 + 18;
+    S('rect', { x: nx, y: 170, width: 80, height: 40, rx: 6, fill: ORG, 'fill-opacity': .2, stroke: ORG, 'stroke-width': 2 }, map);
+    S('text', { x: nx + 40, y: 195, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: ORG, text: 'NIC' }, map);
+    return t;
+  };
+  const pA = park(14, 'A'), pB = park(486, 'B');
+  S('line', { x1: 390, y1: 190, x2: 504, y2: 190, stroke: ORG, 'stroke-width': 6 }, map);
+  S('text', { x: 450, y: 182, 'text-anchor': 'middle', 'font-size': 11, 'font-weight': 700, fill: ORG, text: 'InfiniBand' }, map);
+  // routes
+  const mkR = d => S('path', { class: 'route hide', d: d, stroke: RED, 'stroke-width': 4, fill: 'none', 'stroke-dasharray': '9 6' }, routes);
+  const rNV = mkR('M70 86 L 70 123 L 164 123 L 164 86');
+  const rPC = mkR('M44 86 L 44 150 L 80 150 L 80 170');
+  const rIB = mkR('M352 86 L 352 170 M 390 190 L 504 190 M 544 170 L 544 86');
+  // tp / dp rings
+  const tpRing = S('rect', { class: 'route hide', x: 24, y: 40, width: 380, height: 100, rx: 10, fill: 'none', stroke: GREEN, 'stroke-width': 4 }, routes);
+  const tpT = S('text', { class: 'route hide', x: 300, y: 158, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: GREEN, text: '' }, routes);
+  const dpT = S('text', { class: 'route hide', x: 447, y: 248, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: ORG, text: '' }, routes);
+  // crate
+  const crate = S('g', { class: 'crate' }, $('cr'));
+  S('rect', { x: 0, y: 0, width: 40, height: 24, rx: 3, fill: YEL, stroke: '#1b2026', 'stroke-width': 1.5 }, crate);
+  S('text', { x: 20, y: 16, 'text-anchor': 'middle', 'font-size': 11, 'font-weight': 700, fill: '#1b2026', text: '1 GB' }, crate);
+  // race bars: time in ms, scale 7.2 px/ms
+  const rows = [
+    ['HBM3', 'in-plant', 0.30, BLUE, '3.35 TB/s'],
+    ['NVLink4', 'GPU↔GPU', 2.2, GREEN, '450 GB/s'],
+    ['PCIe 5.0 x16', 'GPU↔CPU', 15.6, GREY, '64 GB/s'],
+    ['IB NDR', 'node↔node', 20, ORG, '50 GB/s'],
+    ['100 GbE', 'node↔node', 80, '#7a3fd1', '12.5 GB/s']
+  ];
+  const raceT = S('text', { x: 20, y: 266, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: '' }, race);
+  const bars = rows.map((r, k) => {
+    const y = 278 + k * 30;
+    const g = S('g', { class: 'fade' }, race);
+    S('text', { x: 20, y: y + 15, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: r[0] }, g);
+    S('text', { x: 126, y: y + 15, 'font-size': 11, fill: 'currentColor', text: r[4] }, g);
+    const b = S('rect', { class: 'bar', x: 200, y: y, width: Math.max(3, r[2] * 7.2), height: 20, rx: 3, fill: r[3] }, g);
+    const t = S('text', { x: 208 + Math.max(3, r[2] * 7.2), y: y + 15, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: '≈ ' + r[2] + ' ms' }, g);
+    return { g, b };
+  });
+  const n1 = S('text', { x: 20, y: 448, 'font-size': 13, 'font-weight': 700, fill: RED, text: '' }, note);
+  const place = (x, y) => { crate.style.transform = `translate(${x}px,${y}px)`; };
+  const steps = [
+    { zh: '两个工业园区（节点），每个园区 8 个分厂（GPU，这里各画 4 个），中间是 NVSwitch 分拣枢纽；老板（CPU）走 PCIe 公路，网卡连着城际干线 InfiniBand。', en: 'Two industrial parks (nodes), 8 plants (GPUs) each, 4 drawn here, joined by an NVSwitch hub. The boss (CPU) sits on the PCIe road; NICs connect to the InfiniBand freight line.' },
+    { zh: '1 GB 货在分厂内部传送带（HBM3，约 3.35 TB/s）上移动：约 0.3 ms。', en: 'Moving 1 GB on the in-plant conveyor (HBM3, about 3.35 TB/s): about 0.3 ms.' },
+    { zh: 'GPU 0 → GPU 1 经 NVLink/NVSwitch：900 GB/s 是双向，单方向约 450 GB/s，约 2.2 ms。', en: 'GPU 0 → GPU 1 over NVLink/NVSwitch: 900 GB/s is bidirectional, about 450 GB/s one way: about 2.2 ms.' },
+    { zh: '走 PCIe 5.0 x16 公路（GPU ↔ CPU，或没有 NVLink 的 4090/5090 多卡）：每方向约 64 GB/s，约 16 ms，慢 7 倍。', en: 'On the PCIe 5.0 x16 road (GPU ↔ CPU, or multi-GPU 4090/5090 boxes without NVLink): about 64 GB/s each way, about 16 ms, 7× slower.' },
+    { zh: '跨园区：GPU → 网卡 → InfiniBand NDR（400 Gb/s ≈ 50 GB/s）→ 对面 GPU，约 20 ms。GPUDirect RDMA 让货不必经过老板办公室。', en: 'Between parks: GPU → NIC → InfiniBand NDR (400 Gb/s ≈ 50 GB/s) → remote GPU: about 20 ms. GPUDirect RDMA keeps the goods away from the boss\'s office.' },
+    { zh: '但小包裹不看带宽看起步：T = α + S/B。4 KB 走 IB 只需约 0.08 µs 传输，固定延迟 α 却有微秒级。小消息要合并成大 Bucket。', en: 'Small parcels are about start-up, not bandwidth: T = α + S/B. 4 KB over IB needs ~0.08 µs of transfer but microseconds of fixed latency α. Merge small messages into big buckets.' },
+    { zh: '排班原则：张量并行（每层都对账）留在同一 NVLink 园区内；数据并行（一步汇总一次大包裹）跨园区走 IB。', en: 'Placement rule: tensor parallel (reconciles every layer) stays inside one NVLink park; data parallel (one big parcel per step) crosses parks over IB.' }
+  ];
+  const render = i => {
+    pA.textContent = L('节点 A（园区）', 'Node A (park)'); pB.textContent = L('节点 B（园区）', 'Node B (park)');
+    raceT.textContent = L('运 1 GB 所需时间（理论单向带宽）', 'Time to ship 1 GB (nominal one-way bandwidth)');
+    rNV.classList.toggle('hide', i !== 2); rPC.classList.toggle('hide', i !== 3); rIB.classList.toggle('hide', i !== 4);
+    [tpRing, tpT].forEach(e => e.classList.toggle('hide', i !== 6)); dpT.classList.toggle('hide', i !== 6);
+    tpT.textContent = L('TP 组：NVLink 域内', 'TP group: inside NVLink'); dpT.textContent = L('DP：跨节点走 IB', 'DP: across nodes over IB');
+    crate.classList.toggle('hide', i === 0 || i >= 5);
+    const pos = [[38, 52], [38, 52], [134, 52], [36, 176], [510, 52], [510, 52], [510, 52]][i];
+    place(pos[0], pos[1]);
+    bars.forEach((b, k) => { b.g.classList.toggle('hide', i < k + 1 && !(i >= 5)); b.b.style.transform = `scaleX(${i >= k + 1 || i >= 5 ? 1 : 0.01})`; });
+    bars[4].g.classList.toggle('hide', i < 5);
+    gpus.A0.r.setAttribute('stroke', i >= 1 && i <= 4 ? RED : BLUE);
+    n1.textContent = i === 5 ? 'T = α + S / B_eff   →   4 KB: α ≫ S/B;   1 GB: S/B ≫ α'
+      : i === 6 ? L('总产量由最窄的那座桥决定', 'Output is set by the narrowest bridge')
+      : i === 4 ? L('DGX H100：每 GPU 配一块 400 Gb/s 网卡（8 条 Rail 并行）', 'DGX H100: one 400 Gb/s NIC per GPU (8 rails in parallel)') : '';
+  };
+  FA.player('#a1', { steps, render, interval: 3000 });
+}
+</script>
+</body>
+</html>

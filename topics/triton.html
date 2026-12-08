@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Triton Kernel 开发 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .mv{transform-origin:0 0;transition:transform .9s cubic-bezier(.4,.1,.2,1),opacity .5s}
+#a1 .fade{transition:opacity .5s}
+#a1 .cell,#a1 .wk{transition:fill .4s,stroke .4s,opacity .4s}
+#a1 .hide{opacity:0}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.two pre{margin:0}
+.two h4{margin:.2em 0 .4em;font-size:14px}
+@media(max-width:760px){.two{grid-template-columns:1fr}}
+</style>
+</head>
+<body data-topic="triton">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">用 CUDA 写工单，就像给<b>每一个工人</b>写一张便条：“你是 1 号班组的 9 号，你的料在第 25 格，先检查格子有没有越界，再去取，取的时候和旁边 31 个人对齐……”。工单写得细，车间能被榨到极致，但写的人要懂每个工位、每个抽屉、每排齐步走的规矩。</p>
+    <p class="zh">Triton 换了个写法：工单<b>只写给班组</b>：“第 pid 号班组，负责第 pid×16 到 pid×16+15 这一整箱料，箱子里超出订单的格子打上封条（mask），整箱取、整箱加、整箱送回。” 班组里几排人怎么分、谁搬哪几件、要不要先放工作台、一次搬几件，都交给<b>车间调度系统（Triton 编译器）</b>按标准模块自动拼装。写的人只想“一块数据怎么处理”，再让<b>自动试产（autotune）</b>在几种箱子尺寸里挑出最快的一种。</p>
+    <p class="en">Writing a CUDA kernel is like writing a note for <b>every single worker</b>: “You are worker 9 of crew 1, your part is in slot 25, check the slot is in range before fetching, and line up with the 31 people next to you…” Detailed notes let you squeeze the workshop dry, but the writer must know every station, drawer and marching rule.</p>
+    <p class="en">Triton writes the order <b>for a crew</b> instead: “Crew number pid, you own the whole crate from slot pid×16 to pid×16+15; tape over slots past the end of the order (mask); fetch, add and ship the crate as a whole.” How the crew splits into rows, who carries what, whether to use the workbench, how many items per trip: the <b>workshop scheduler (the Triton compiler)</b> assembles that from standard modules. The writer only thinks about how one block of data is processed, and a <b>trial run (autotune)</b> picks the fastest crate size.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>Triton</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">给每个工人写便条</span><span class="en">A note for each worker</span></td><td>CUDA: <code>threadIdx</code>, <code>blockIdx</code></td><td><span class="zh">标量线程视角，控制最细</span><span class="en">Scalar per-thread view, finest control</span></td></tr>
+      <tr><td><span class="zh">只给班组写工单</span><span class="en">An order for the crew</span></td><td><code>@triton.jit</code> + <code>tl.program_id(0)</code></td><td><span class="zh">一个 program 处理一整块（不等于一个线程）</span><span class="en">One program handles a whole block (not one thread)</span></td></tr>
+      <tr><td><span class="zh">一整箱料的格子编号</span><span class="en">Slot numbers of one crate</span></td><td><code>offsets = pid*BLOCK + tl.arange(0, BLOCK)</code></td><td><span class="zh">Block Tensor，不是 Python list</span><span class="en">A block tensor, not a Python list</span></td></tr>
+      <tr><td><span class="zh">超出订单的格子贴封条</span><span class="en">Tape over slots past the end</span></td><td><code>mask = offsets &lt; n</code>, <code>other=</code></td><td><span class="zh">尾块正确性的基础</span><span class="en">The basis of tail correctness</span></td></tr>
+      <tr><td><span class="zh">整箱取、整箱送</span><span class="en">Fetch and ship whole crates</span></td><td><code>tl.load / tl.store</code></td><td><span class="zh">合并访存、向量化由编译器做</span><span class="en">Compiler handles coalescing and vectorization</span></td></tr>
+      <tr><td><span class="zh">箱子尺寸写在图纸上</span><span class="en">Crate size fixed on the blueprint</span></td><td><code>BLOCK_SIZE: tl.constexpr</code></td><td><span class="zh">编译期常量，每个值一个变体</span><span class="en">Compile-time constant; one variant per value</span></td></tr>
+      <tr><td><span class="zh">班组里分几排</span><span class="en">How many rows in the crew</span></td><td><code>num_warps</code>, <code>num_stages</code></td><td><span class="zh">4 warps = 128 线程；stages = 软件流水深度</span><span class="en">4 warps = 128 threads; stages = pipeline depth</span></td></tr>
+      <tr><td><span class="zh">自动试产选最快</span><span class="en">Trial runs pick the fastest</span></td><td><code>@triton.autotune(configs, key)</code></td><td><span class="zh">会多次执行 kernel，注意副作用</span><span class="en">Runs the kernel many times; beware side effects</span></td></tr>
+      <tr><td><span class="zh">车间调度系统</span><span class="en">Workshop scheduler</span></td><td>Triton IR → LLVM → PTX</td><td><span class="zh">首次调用 JIT 编译，之后命中缓存</span><span class="en">JIT compile on first call, cached afterwards</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：按工人想 vs 按班组想</span><span class="en">Animation: thinking per worker vs per crew</span></h2>
+  <p class="zh">示意例子：N = 42 个元素做 x + y，BLOCK_SIZE = 16，所以要 ⌈42/16⌉ = 3 个 program，最后一个只有 10 格有效。</p>
+  <p class="en">An illustrative example: x + y on N = 42 elements with BLOCK_SIZE = 16, so ⌈42/16⌉ = 3 programs, and the last one has only 10 valid slots.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 430" role="img" aria-label="CUDA per-thread vs Triton per-block animation">
+      <text id="trmode" x="40" y="40" font-size="16" font-weight="700" fill="#7a3fd1"></text>
+      <text id="trsub" x="40" y="62" font-size="13" fill="currentColor"></text>
+      <g id="trcrew"></g>
+      <g id="trwk"></g>
+      <g id="trarr"></g>
+      <g id="trcrate"></g>
+      <text id="trhl" x="40" y="128" font-size="14" font-weight="700" fill="#d93a1f"></text>
+      <g id="trtune" class="fade hide"></g>
+      <rect x="30" y="286" width="840" height="130" rx="8" fill="#22313f"/>
+      <g id="trcode"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>Triton</b> 是 OpenAI 开源的 Python DSL，用来写 GPU kernel。CUDA 把 GPU 暴露为 Thread、Warp、Block、Shared Memory；Triton 把“并行处理的一块数据”提升为语言里的一等对象：每个 <b>Program Instance</b> 处理一个 Block/Tile，由一个或多个 Warp 协同执行，编译器负责把块操作映射到线程、向量指令、寄存器、Shared Memory 和 Tensor Core。它降低的是“表达高性能数据流”的门槛，<b>不是</b>取消性能工程：数据布局、Tiling、Mask、Reduction、寄存器、Occupancy、Roofline 你仍然要懂。</p>
+  <p class="en"><b>Triton</b> is OpenAI's open-source Python DSL for writing GPU kernels. CUDA exposes the GPU as threads, warps, blocks and shared memory; Triton makes “a block of data processed in parallel” a first-class object. Each <b>program instance</b> handles one block/tile and runs on one or more warps; the compiler maps block operations onto threads, vector instructions, registers, shared memory and Tensor Cores. It lowers the barrier to <i>expressing</i> a fast data flow; it does <b>not</b> remove performance engineering. You still need to understand layout, tiling, masks, reductions, registers, occupancy and the roofline.</p>
+  <h3><span class="zh">五个核心组件</span><span class="en">Five building blocks</span></h3>
+  <ul class="zh">
+    <li><code>@triton.jit</code>：把受 Triton 语义约束的 Python 函数编译成 GPU kernel（函数体不是普通 Python 运行时）。</li>
+    <li><b>Launch Grid</b>：<code>grid = lambda meta: (triton.cdiv(n, meta["BLOCK_SIZE"]),)</code>，最多 3 个 axis，<code>tl.program_id(axis)</code> 读取编号。</li>
+    <li><b>Block Tensor</b>：<code>tl.arange(0, BLOCK)</code>；2D 用 <code>rows[:, None] * stride_m + cols[None, :] * stride_n</code> 构造指针块。</li>
+    <li><b>Masked load/store</b>：<code>mask = offsets &lt; n</code>；归约的 <code>other</code> 必须是单位元（sum 用 0，max 用 −inf）。</li>
+    <li><b>Meta-parameter</b>：<code>tl.constexpr</code> 编译期已知，决定 Block 形状、静态分支、展开；不同值生成不同 kernel 变体。</li>
+  </ul>
+  <ul class="en">
+    <li><code>@triton.jit</code>: compiles a Python function written in Triton's restricted semantics into a GPU kernel (the body is not ordinary Python at runtime).</li>
+    <li><b>Launch grid</b>: <code>grid = lambda meta: (triton.cdiv(n, meta["BLOCK_SIZE"]),)</code>, up to 3 axes, read with <code>tl.program_id(axis)</code>.</li>
+    <li><b>Block tensors</b>: <code>tl.arange(0, BLOCK)</code>; in 2D build pointer blocks with <code>rows[:, None] * stride_m + cols[None, :] * stride_n</code>.</li>
+    <li><b>Masked load/store</b>: <code>mask = offsets &lt; n</code>; for reductions <code>other</code> must be the identity (0 for sum, −inf for max).</li>
+    <li><b>Meta-parameters</b>: <code>tl.constexpr</code> values are known at compile time and fix block shapes, static branches and unrolling; each value makes a separate kernel variant.</li>
+  </ul>
+  <div class="formula">N_program = ⌈N / B⌉　　η_tail = N / (N_program × B)　　BW_eff = Bytes_useful / T</div>
+  <h3><span class="zh">调参旋钮</span><span class="en">Tuning knobs</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">旋钮</span><span class="en">Knob</span></th><th><span class="zh">调大的好处</span><span class="en">Bigger helps</span></th><th><span class="zh">调大的代价</span><span class="en">Bigger costs</span></th></tr></thead>
+    <tbody>
+      <tr><td><code>BLOCK_SIZE</code></td><td><span class="zh">摊薄 program 开销，给归约更大范围</span><span class="en">Amortizes per-program overhead; bigger reduction range</span></td><td><span class="zh">寄存器↑、Occupancy↓、尾部浪费↑</span><span class="en">More registers, lower occupancy, more tail waste</span></td></tr>
+      <tr><td><code>num_warps</code></td><td><span class="zh">复杂 Tile/归约协作更好（如 8）</span><span class="en">Better for complex tiles/reductions (e.g. 8)</span></td><td><span class="zh">简单 Pointwise 未必有收益</span><span class="en">Often no gain for simple pointwise</span></td></tr>
+      <tr><td><code>num_stages</code></td><td><span class="zh">矩阵乘循环中加载/计算重叠更多</span><span class="en">More load/compute overlap in matmul loops</span></td><td><span class="zh">占用更多片上内存</span><span class="en">Uses more on-chip memory</span></td></tr>
+      <tr><td><code>GROUP_M</code><span class="zh">（matmul）</span><span class="en"> (matmul)</span></td><td><span class="zh">按组重排 program 的执行顺序，让相邻 program 共用 A/B 分块，提高 L2 命中率（见 Triton 官方 matmul 教程）</span><span class="en">Grouped program ordering lets neighbouring programs share A/B tiles and raises the L2 hit rate (see the official Triton matmul tutorial)</span></td><td><span class="zh">多一个调优维度</span><span class="en">One more dimension to tune</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">选型：什么时候用 Triton</span><span class="en">When to pick Triton</span></h3>
+  <p class="zh">推荐顺序：框架 / 厂商库（cuBLAS、cuDNN、flash-attn）→ <code>torch.compile</code>（Inductor 默认生成 Triton）→ 热点仍不够时手写 Triton（特殊融合、Layout、Pointwise/Reduction、定制或分组 matmul）→ 需要特殊指令、复杂同步或极致控制时 CUDA C++ / CUTLASS → 极少数情况 PTX/SASS。同样的算子，Triton 代码通常比 CUDA 短得多，主线支持 NVIDIA CC 8.0+（V100 不在主线范围），也支持部分 AMD。</p>
+  <p class="en">Recommended order: framework / vendor libraries (cuBLAS, cuDNN, flash-attn) → <code>torch.compile</code> (Inductor emits Triton by default) → hand-written Triton for remaining hotspots (special fusion, layouts, pointwise/reduction, custom or grouped matmul) → CUDA C++ / CUTLASS when you need special instructions, complex sync or full control → PTX/SASS very rarely. Triton code for the same op is usually much shorter than CUDA; mainline supports NVIDIA CC 8.0+ (V100 is out) and some AMD GPUs.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：同一个融合算子，两种写法</span><span class="en">Example: the same fused op, two ways</span></h2>
+  <p class="zh">out = relu(x·y + bias)，FP32。两者追求的数据流一样：读 2 次、写 1 次、中间值留在片上。</p>
+  <p class="en">out = relu(x·y + bias) in FP32. Both aim for the same data flow: two reads, one write, intermediates on chip.</p>
+  <div class="two">
+    <div><h4>CUDA C++ <span class="zh">（每个线程一个元素）</span><span class="en">(one element per thread)</span></h4>
+<pre><code>__global__ void fused(const float* x, const float* y,
+                      float bias, float* out, int64_t n) {
+  int64_t i = (int64_t)blockIdx.x * blockDim.x
+            + threadIdx.x;             // my badge
+  if (i &lt; n) {                         // bounds check
+    float v = x[i] * y[i] + bias;
+    out[i] = v &gt; 0.f ? v : 0.f;
+  }
+}
+// launch: you pick block size by hand
+int threads = 256;
+int blocks = (n + threads - 1) / threads;
+fused&lt;&lt;&lt;blocks, threads&gt;&gt;&gt;(x, y, bias, out, n);</code></pre></div>
+    <div><h4>Triton <span class="zh">（每个 program 一整块）</span><span class="en">(one block per program)</span></h4>
+<pre><code>@triton.autotune(configs=[
+    triton.Config({"BLOCK_SIZE": 512},  num_warps=4),
+    triton.Config({"BLOCK_SIZE": 1024}, num_warps=4),
+    triton.Config({"BLOCK_SIZE": 2048}, num_warps=8)],
+  key=["n_elements"])
+@triton.jit
+def fused(x_ptr, y_ptr, out_ptr, n_elements, bias,
+          BLOCK_SIZE: tl.constexpr):
+    pid = tl.program_id(axis=0)        # my crew
+    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offs &lt; n_elements           # tape the tail
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0)
+    y = tl.load(y_ptr + offs, mask=mask, other=0.0)
+    v = x * y + bias
+    tl.store(out_ptr + offs, tl.where(v &gt; 0, v, 0.0), mask=mask)
+
+grid = lambda meta: (triton.cdiv(n, meta["BLOCK_SIZE"]),)
+fused[grid](x, y, out, n, bias)</code></pre></div>
+  </div>
+  <p class="zh"><b>算一算（示意）：</b>N = 42、BLOCK = 16 → ⌈42/16⌉ = 3 个 program，共 48 个逻辑 lane，最后一个 program 10 个有效、6 个被 mask，η_tail = 42/48 = 87.5%。N = 3000、BLOCK = 1024 → 3 个 program，3000…3071 被 mask，η_tail = 3000/3072 ≈ 97.7%。N 越大，尾部浪费越可以忽略。N = 2²⁴ 时有用流量 12 B × N ≈ 201 MB，算术强度约 2/12 ≈ 0.17 FLOP/B，仍是 Memory-Bound：要比的是有效带宽 12N / T，而不是 FLOPS。</p>
+  <p class="en"><b>Do the math (illustrative):</b> N = 42, BLOCK = 16 → ⌈42/16⌉ = 3 programs, 48 logical lanes; the last program has 10 active and 6 masked lanes, η_tail = 42/48 = 87.5%. N = 3000, BLOCK = 1024 → 3 programs, 3000…3071 masked, η_tail = 3000/3072 ≈ 97.7%. The larger N is, the less the tail matters. At N = 2²⁴ the useful traffic is 12 B × N ≈ 201 MB and the intensity is about 2/12 ≈ 0.17 FLOP/B, still memory-bound: compare effective bandwidth 12N / T, not FLOPS.</p>
+  <p class="zh"><b>Fused Softmax 的 Triton 思维：</b>一个 program 处理一行，整行 <code>tl.load</code>（padding lane 用 <code>other=-inf</code>）→ <code>tl.max</code> → <code>tl.exp</code> → <code>tl.sum</code> → 一次写回。Triton 官方 fused softmax 教程的估算：naive PyTorch 要读 5MN+2M、写 3MN+2M 个元素，融合后只读 MN、写 MN，理论上约快 4 倍（(8MN+4M)/2MN）。行太宽装不下时要分块或多阶段算法。</p>
+  <p class="en"><b>Fused softmax, Triton-style:</b> one program per row: load the row (padding lanes get <code>other=-inf</code>) → <code>tl.max</code> → <code>tl.exp</code> → <code>tl.sum</code> → one write. The official Triton fused-softmax tutorial estimates it: naive PyTorch reads 5MN+2M and writes 3MN+2M elements, while the fused kernel reads MN and writes MN, so about 4× in theory ((8MN+4M)/2MN). If a row doesn't fit, you need tiling or a multi-pass algorithm.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>把 <code>tl.program_id(0)</code> 当成 <code>threadIdx.x</code>。</b>它是班组编号，一个 program 处理整块数据，背后是 num_warps×32 个线程。</li>
+    <li><b>漏写 mask。</b>用 100003 这种非整倍数 shape 测，配合 <code>TRITON_INTERPRET=1</code> 和 compute-sanitizer。</li>
+    <li><b>把首次调用时间算进 benchmark。</b>首次有 JIT 编译和 autotune，要分开 cold / warm / steady-state。</li>
+    <li><b>autotune 原地修改或 atomic 的 kernel。</b>每个候选都会真跑一遍，结果会被累加多次；用 <code>reset_to_zero</code> / <code>restore_value</code>。</li>
+    <li><b>FP32 <code>tl.dot</code> 只比速度不比误差。</b>默认可能走 TF32，必须记录 <code>input_precision</code>。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Treating <code>tl.program_id(0)</code> as <code>threadIdx.x</code>.</b> It's a crew number; one program handles a whole block, backed by num_warps×32 threads.</li>
+    <li><b>Forgetting the mask.</b> Test with awkward shapes like 100003, plus <code>TRITON_INTERPRET=1</code> and compute-sanitizer.</li>
+    <li><b>Counting the first call in the benchmark.</b> The first call includes JIT compile and autotuning; separate cold, warm and steady state.</li>
+    <li><b>Autotuning an in-place or atomic kernel.</b> Every candidate really runs, so results get applied several times; use <code>reset_to_zero</code> / <code>restore_value</code>.</li>
+    <li><b>Comparing FP32 <code>tl.dot</code> on speed only.</b> It may default to TF32; record <code>input_precision</code> and check the error.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：Triton Program Instance 和 CUDA Thread 有什么区别？</span><span class="en">Interview: how is a Triton program instance different from a CUDA thread?</span></summary><div>
+    <p class="zh">Program Instance 处理一个 Block/Tile，由一个或多个 Warp 协同执行；CUDA Thread 执行标量线程逻辑。Triton 编译器负责把 Block Tensor 操作映射到线程、向量指令、寄存器和 Shared Memory，所以它更接近 CUDA 的“一个 Block”，但不用手管 threadIdx 和 Shared Memory。</p>
+    <p class="en">A program instance processes one block/tile and runs on one or more warps; a CUDA thread runs scalar per-thread logic. The Triton compiler maps block-tensor operations onto threads, vector instructions, registers and shared memory, so a program is closer to a CUDA block, without managing threadIdx or shared memory by hand.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：Triton 能替代 cuBLAS 吗？为什么适合做 Kernel Fusion？</span><span class="en">Interview: can Triton replace cuBLAS, and why is it good for fusion?</span></summary><div>
+    <p class="zh">标准 GEMM 优先用厂商库。Triton 适合特殊 Layout、融合 Epilogue、分组/稀疏、库覆盖不到的 Shape，快不快要实测。它适合融合，是因为一个 program 内就能 load 一块、做 elementwise / reduction / <code>tl.dot</code> 和 epilogue，只写回最终结果，比逐线程 CUDA 更紧凑地表达数据复用。</p>
+    <p class="en">For standard GEMM, use vendor libraries first. Triton suits special layouts, fused epilogues, grouped/sparse patterns and shapes the libraries don't cover; measure to know. It's good for fusion because one program can load a block, do elementwise / reduction / <code>tl.dot</code> and an epilogue, and write only the final result, expressing data reuse more compactly than per-thread CUDA.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：Triton kernel 怎么调试？</span><span class="en">Interview: how do you debug a Triton kernel?</span></summary><div>
+    <p class="zh">先有 PyTorch reference 和不规则 shape；<code>TRITON_INTERPRET=1</code> 在 CPU 上顺序模拟每个 program，可用 print/pdb（不支持 BF16 等）；<code>static_assert</code> / <code>device_assert</code>（需 <code>TRITON_DEBUG=1</code>）；compute-sanitizer 查越界；最后 Nsight Systems 看 kernel 数，Nsight Compute 看 DRAM 字节、寄存器、Occupancy。</p>
+    <p class="en">Start with a PyTorch reference and odd shapes; <code>TRITON_INTERPRET=1</code> simulates each program sequentially on CPU so print/pdb work (no BF16, among other limits); <code>static_assert</code> / <code>device_assert</code> (needs <code>TRITON_DEBUG=1</code>); compute-sanitizer for out-of-bounds; then Nsight Systems for kernel counts and Nsight Compute for DRAM bytes, registers and occupancy.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">CUDA 给每个工人写便条，Triton 只给班组写工单：pid 定箱、arange 编号、mask 封尾，剩下的拼装交给编译器和自动试产。</p>
+  <p class="en">CUDA writes a note for every worker; Triton writes one order per crew: pid picks the crate, arange numbers it, mask tapes the tail, and the compiler plus autotune assemble the rest.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="cuda-kernel,kernel-fusion,gemm,flash-attention,torch-compile,occupancy"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://triton-lang.org/main/index.html">Triton documentation and tutorials</a> (vector add, fused softmax, matrix multiplication) — Triton project</li><li>Triton: An Intermediate Language and Compiler for Tiled Neural Network Computations — Tillet, Kung, Cox, MAPL 2019</li><li><a href="https://github.com/triton-lang/triton">triton-lang/triton</a> (code) — Triton project</li><li><a href="https://docs.pytorch.org/docs/stable/torch.compiler.html">torch.compiler</a> (Inductor generates Triton) — PyTorch docs</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const $ = id => document.getElementById(id);
+  const zh = () => FA.lang() !== 'en';
+  const L = (a, b) => zh() ? a : b;
+  const N = 42, B = 16, TOT = 48, HL = 25;
+  const cols = ['#1d5fd6', '#0f8a8a', '#7a3fd1'];
+  const crewG = $('trcrew'), wkG = $('trwk'), crateG = $('trcrate'), code = $('trcode'), tune = $('trtune');
+  const cx = k => 40 + k * 17 + Math.floor(k / 16) * 14;
+  // array cells
+  const cells = [];
+  const arrG = S('g', {}, $('trarr'));
+  for (let k = 0; k < TOT; k++) {
+    cells.push(S('rect', { class: 'cell', x: cx(k), y: 200, width: 15, height: 30, rx: 2, fill: k < N ? '#e8eef9' : '#ffffff', stroke: k < N ? '#9aa6b2' : '#d93a1f', 'stroke-dasharray': k < N ? '' : '3 2' }, arrG));
+  }
+  [[0, '0'], [16, '16'], [32, '32'], [42, '42 = N']].forEach(([k, t]) => S('text', { x: cx(k), y: 248, 'font-size': 12, fill: 'currentColor', text: t }, arrG));
+  const xyLab = S('text', { x: 868, y: 220, 'text-anchor': 'end', 'font-size': 12, fill: 'currentColor', text: '' }, arrG);
+  // CUDA workers: one per element
+  const W = [];
+  for (let k = 0; k < TOT; k++) W.push(S('circle', { class: 'wk', cx: cx(k) + 7.5, cy: 178, r: 6.5, fill: '#ffffff', stroke: cols[Math.floor(k / 16)], 'stroke-width': 2 }, wkG));
+  const blkLab = [0, 1, 2].map(b => S('text', { x: cx(b * 16), y: 160, 'font-size': 12, 'font-weight': 700, fill: cols[b], text: 'block ' + b }, wkG));
+  // Triton crews: boxes around groups
+  const crews = [0, 1, 2].map(b => {
+    const g = S('g', { class: 'fade' }, crewG);
+    const x = cx(b * 16) - 6, w = 16 * 17 + 10;
+    S('rect', { x, y: 146, width: w, height: 94, rx: 10, fill: cols[b], 'fill-opacity': .08, stroke: cols[b], 'stroke-width': 2 }, g);
+    S('circle', { cx: x + 16, cy: 164, r: 9, fill: '#ffc400', stroke: '#22313f', 'stroke-width': 1.5 }, g);
+    S('text', { x: x + 32, y: 169, 'font-size': 13, 'font-weight': 700, fill: cols[b], text: 'pid = ' + b }, g);
+    const sub = S('text', { x: x + w - 8, y: 169, 'text-anchor': 'end', 'font-size': 12, fill: 'currentColor', text: '' }, g);
+    // 4 warp bars (num_warps = 4)
+    const warps = S('g', { class: 'fade hide' }, g);
+    for (let w4 = 0; w4 < 4; w4++) S('rect', { x: x + 10 + w4 * ((w - 20) / 4), y: 178, width: (w - 20) / 4 - 4, height: 14, rx: 3, fill: cols[b], opacity: .55 }, warps);
+    S('text', { x: x + w / 2, y: 189, 'text-anchor': 'middle', 'font-size': 11, fill: '#ffffff', text: 'warp 0 · 1 · 2 · 3' }, warps);
+    return { g, sub, warps, x, w };
+  });
+  // crate (tile) for pid 1
+  const crate = S('g', { class: 'mv' }, crateG);
+  S('rect', { x: 0, y: 0, width: 16 * 17 - 2, height: 30, rx: 4, fill: '#0f8a8a', opacity: .75 }, crate);
+  S('text', { x: (16 * 17 - 2) / 2, y: 20, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#ffffff', text: 'x[16:32]  (1 block tensor)' }, crate);
+  // code lines
+  const codeLines = [];
+  for (let k = 0; k < 5; k++) codeLines.push(S('text', { x: 48, y: 312 + k * 22, 'font-size': 14, 'font-family': 'ui-monospace,Menlo,Consolas,monospace', fill: '#e6edf3', text: '' }, code));
+  const setCode = (lines, hl) => codeLines.forEach((t, k) => { t.textContent = lines[k] || ''; t.setAttribute('fill', k === hl ? '#ffc400' : '#e6edf3'); });
+  const CU = ['__global__ void add(float* x, float* y, float* o, int n) {', '  int i = blockIdx.x * blockDim.x + threadIdx.x;', '  if (i < n) o[i] = x[i] + y[i];', '}', 'add<<<3, 16>>>(x, y, o, 42);'];
+  const TR = ['pid = tl.program_id(0)', 'offs = pid * BLOCK + tl.arange(0, BLOCK)', 'mask = offs < n', 'x = tl.load(x_ptr + offs, mask=mask)  # y too', 'tl.store(o_ptr + offs, x + y, mask=mask)'];
+  // autotune panel
+  const cfg = [['BLOCK 512 · 4 warps', .78], ['BLOCK 1024 · 4 warps', .55], ['BLOCK 2048 · 8 warps', .66]];
+  const tuneT = S('text', { x: 520, y: 84, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: '' }, tune);
+  cfg.forEach(([n, v], k) => {
+    S('text', { x: 520, y: 104 + k * 18, 'font-size': 12, fill: 'currentColor', text: n }, tune);
+    S('rect', { x: 680, y: 94 + k * 18, width: v * 150, height: 12, rx: 3, fill: k === 1 ? '#15803d' : '#9aa6b2' }, tune);
+  });
+  const best = S('text', { x: 680 + .55 * 150 + 8, y: 122, 'font-size': 12, 'font-weight': 700, fill: '#15803d', text: '' }, tune);
+
+  const steps = [
+    { zh: '任务：x + y，N = 42 个元素。下面是仓库里的 48 个格子（3 箱 × 16），红色虚线格超出订单范围。', en: 'Task: x + y on N = 42 elements. Below are 48 warehouse slots (3 crates × 16); the red dashed slots are past the end of the order.' },
+    { zh: 'CUDA 视角：给每个工人写便条。3 个 Block × 16 个线程，每人只管一个元素，自己算胸牌号：Block 1 的 9 号 → i = 1×16 + 9 = 25。', en: 'CUDA view: a note for every worker. 3 blocks × 16 threads, one element each; each computes its badge: thread 9 of block 1 → i = 1×16 + 9 = 25.' },
+    { zh: 'CUDA 的边界：if (i < n)。第 42–47 号这 6 个工人站着不动，否则就写出界了。每个细节都要你亲手写。', en: 'CUDA bounds: if (i < n). Workers 42–47 (6 of them) stand still, or they would write out of bounds. You write every detail yourself.' },
+    { zh: 'Triton 视角：只给班组写工单。3 个 program（pid 0、1、2），每个负责一整箱 16 格；你不再写 threadIdx。', en: 'Triton view: one order per crew. 3 programs (pid 0, 1, 2), each owning a whole crate of 16 slots; no threadIdx anywhere.' },
+    { zh: 'offs = pid × 16 + arange(16)：pid 1 拿到编号 16…31 的一整个 Block Tensor，tl.load 整箱取进来，整箱相加。', en: 'offs = pid × 16 + arange(16): pid 1 gets the whole block tensor 16…31; tl.load brings the crate in and adds it as one unit.' },
+    { zh: 'mask = offs < 42：pid 2 的箱子里只有 10 格有效，6 格贴上封条，读不进来也写不出去。尾部效率 42/48 = 87.5%。', en: 'mask = offs < 42: pid 2\'s crate has only 10 valid slots; 6 are taped over, never read or written. Tail efficiency 42/48 = 87.5%.' },
+    { zh: '班组里面怎么干，交给编译器：num_warps = 4 即 128 个线程协同一个 program，合并访存、向量化、要不要用 Shared Memory 都由编译器决定。', en: 'Inside the crew, the compiler decides: num_warps = 4 means 128 threads cooperate on one program; coalescing, vectorization and shared-memory use are the compiler\'s job.' },
+    { zh: '自动试产：@triton.autotune 按 key（如 n_elements）把几个配置都真跑一遍，挑最快的缓存起来。所以首次调用慢；有副作用的 kernel 要 reset/restore。（条形长度为示意）', en: 'Trial runs: @triton.autotune really runs every config for each key (e.g. n_elements) and caches the fastest. That\'s why the first call is slow, and side-effecting kernels need reset/restore. (Bar lengths are illustrative.)' }
+  ];
+  const render = i => {
+    const tri = i >= 3;
+    $('trmode').textContent = i === 0 ? L('任务：o = x + y，N = 42', 'Task: o = x + y, N = 42') : tri ? L('Triton：一个 program = 一整块', 'Triton: one program = one block') : L('CUDA：一个线程 = 一个元素', 'CUDA: one thread = one element');
+    $('trsub').textContent = i === 0 ? 'BLOCK = 16 → ⌈42/16⌉ = 3' : tri ? L('你写“这一箱怎么处理”', 'you write how one crate is processed') : L('你写“这一个工人做什么”', 'you write what one worker does');
+    wkG.classList.toggle('hide', tri || i === 0);
+    W.forEach((c, k) => {
+      const b = Math.floor(k / 16);
+      let f = '#ffffff';
+      if (i === 1) f = k === HL ? '#ffc400' : (k < N ? cols[b] : cols[b]);
+      if (i === 2) f = k < N ? cols[b] : '#9aa6b2';
+      c.setAttribute('fill', f); c.setAttribute('fill-opacity', i === 1 && k !== HL ? .35 : 1);
+      c.setAttribute('stroke', i === 2 && k >= N ? '#9aa6b2' : cols[b]);
+    });
+    crews.forEach((c, b) => {
+      c.g.classList.toggle('hide', !tri);
+      c.sub.textContent = b === 1 && i >= 4 ? 'offs 16…31' : (b === 2 && i >= 5 ? L('10 有效 · 6 mask', '10 live · 6 masked') : '');
+      c.warps.classList.toggle('hide', i !== 6);
+    });
+    cells.forEach((r, k) => {
+      const inP1 = k >= 16 && k < 32;
+      let f = k < N ? '#e8eef9' : '#ffffff';
+      if (i === 1 && k === HL) f = '#ffc400';
+      if (i === 4 && inP1) f = '#0f8a8a';
+      if (i >= 5 && k >= 32) f = k < N ? '#7a3fd1' : '#f3d3cc';
+      r.setAttribute('fill', f);
+    });
+    $('trhl').textContent = i === 1 ? 'i = blockIdx.x × blockDim.x + threadIdx.x = 1 × 16 + 9 = 25' : (i === 2 ? L('42…47：if (i < n) 不成立，空转', '42…47: if (i < n) is false, idle') : (i === 5 ? 'η_tail = 42 / 48 = 87.5%' : ''));
+    // crate motion
+    const x1 = cx(16);
+    if (i === 4) { crate.style.transition = 'none'; crate.style.transform = `translate(${x1}px,200px)`; crate.getBoundingClientRect(); crate.style.transition = ''; requestAnimationFrame(() => { crate.style.transform = `translate(${x1}px,96px)`; }); crate.classList.remove('hide'); }
+    else { crate.style.transform = `translate(${x1}px,200px)`; crate.classList.add('hide'); }
+    xyLab.textContent = '';
+    // code
+    if (i === 0) setCode(['# same job, two ways of writing it', '# CUDA: per thread    Triton: per block', '', '', ''], -1);
+    else if (!tri) setCode(CU, i === 1 ? 1 : 2);
+    else setCode(TR, { 3: 0, 4: 1, 5: 2, 6: 3, 7: -1 }[i]);
+    if (i === 6) codeLines[4].textContent = '# compiled with num_warps=4 → 128 threads / program';
+    if (i === 7) setCode(['@triton.autotune(configs=[...], key=["n_elements"])', '@triton.jit', 'def add(x_ptr, y_ptr, o_ptr, n, BLOCK: tl.constexpr): ...', '# TRITON_PRINT_AUTOTUNING=1 shows the winner', ''], 0);
+    tune.classList.toggle('hide', i !== 7);
+    tuneT.textContent = L('autotune：每个配置试跑一次（耗时）', 'autotune: time each config');
+    best.textContent = L('✓ 最快，缓存', '✓ fastest, cached');
+  };
+  FA.player('#a1', { steps, render, interval: 3400 });
+}
+</script>
+</body>
+</html>

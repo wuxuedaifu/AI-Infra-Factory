@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>序列并行与长上下文 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .kv{transform-origin:0 0;transition:transform 1s cubic-bezier(.4,.1,.2,1),opacity .5s}
+#a1 .cellr{transition:fill .5s,opacity .5s}
+#a1 .fade{transition:opacity .5s}
+#a1 .hide{opacity:0}
+#a1 .flow{stroke-dasharray:8 6;animation:spflow .9s linear infinite}
+@keyframes spflow{to{stroke-dashoffset:-14}}
+@media (prefers-reduced-motion:reduce){#a1 .flow{animation:none}}
+</style>
+</head>
+<body data-topic="sequence-parallel">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">客户要一匹<b>超长的布</b>（128K tokens 的序列）。这匹布有个怪要求：每一段的花纹都要和<b>全匹布所有其他段</b>对得上（Attention：每个 token 要看所有 token）。布长翻一倍，要比对的次数翻四倍，一台织机的台面（显存）很快放不下。</p>
+    <p class="zh">于是把布切成 4 段，交给 4 台织机（GPU），每台只织自己那段（Q 块）。可对花纹需要别人的<b>花样卡</b>（K/V 块）。办法是让花样卡<b>沿着一个环传</b>：每台织机先用自己的卡比对，然后把卡递给下一台、同时接过上一台的卡继续比对。传 3 次，每台织机都和全部 4 张卡比过了，自己那段的结果也就完整了（Ring Attention）。</p>
+    <p class="zh">巧在“边织边递”：比对一张卡的工作量随段长平方增长，递卡的工作量只随段长线性增长，所以递卡时间能藏在比对时间里。代价是：要是只能往前看（因果 mask），排在后面的织机活多、前面的活少，得重新安排谁织哪几段（zigzag 切分）。</p>
+    <p class="en">A customer orders an <b>extremely long cloth</b> (a 128K-token sequence) with a strange rule: the pattern of every segment must line up with <b>every other segment of the whole cloth</b> (attention: every token looks at every token). Double the length and the comparisons quadruple, so one loom's table (memory) quickly runs out.</p>
+    <p class="en">So the cloth is cut into 4 segments for 4 looms (GPUs), each weaving only its own segment (its Q block). But matching patterns needs the others' <b>pattern cards</b> (K/V blocks). The trick is to pass the cards <b>around a ring</b>: each loom first checks against its own card, then hands it to the next loom while taking the previous loom's card and checking again. After 3 passes every loom has checked all 4 cards and its segment's result is complete (Ring Attention).</p>
+    <p class="en">The clever part is "weave while passing": checking one card costs work that grows with the square of the segment length, while passing a card grows only linearly, so the passing hides behind the checking. The price: if you may only look backwards (causal mask), later looms have more work than earlier ones, and the segments must be reassigned (zigzag split).</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">技术概念</span><span class="en">Tech term</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">超长的一匹布</span><span class="en">An extremely long cloth</span></td><td><span class="zh">长序列，长度 N</span><span class="en">Long sequence of length N</span></td><td><span class="zh">Attention 计算与（朴素）显存 O(N²)</span><span class="en">Attention compute and (naive) memory O(N²)</span></td></tr>
+      <tr><td><span class="zh">每台织机织一段</span><span class="en">Each loom weaves one segment</span></td><td><span class="zh">沿序列维切分，每卡持有 Q_i</span><span class="en">Split along the sequence, each GPU owns Q_i</span></td><td><span class="zh">激活按 1/P 分摊</span><span class="en">Activations shared 1/P each</span></td></tr>
+      <tr><td><span class="zh">花样卡</span><span class="en">Pattern cards</span></td><td><span class="zh">K/V 块</span><span class="en">K/V blocks</span></td><td><span class="zh">别人的 K/V 才能算完整注意力</span><span class="en">Others' K/V are needed for full attention</span></td></tr>
+      <tr><td><span class="zh">花样卡沿环传递</span><span class="en">Cards passed around a ring</span></td><td><span class="zh">Ring Attention / Context Parallel（P2P）</span><span class="en">Ring Attention / context parallel (P2P)</span></td><td><span class="zh">P−1 次传递，与计算重叠</span><span class="en">P−1 passes overlapped with compute</span></td></tr>
+      <tr><td><span class="zh">边比对边记账</span><span class="en">Keep a running tally</span></td><td><span class="zh">online softmax（running max / sum）</span><span class="en">Online softmax (running max / sum)</span></td><td><span class="zh">分块结果可以精确合并</span><span class="en">Block results merge exactly</span></td></tr>
+      <tr><td><span class="zh">换个分法：每台织机负责几种花色的整匹布</span><span class="en">Other split: each loom owns some colours of the whole cloth</span></td><td><span class="zh">DeepSpeed-Ulysses（All-to-All 换成按 head 切）</span><span class="en">DeepSpeed-Ulysses (All-to-All to a head split)</span></td><td><span class="zh">并行度 ≤ head 数</span><span class="en">Degree ≤ number of heads</span></td></tr>
+      <tr><td><span class="zh">合伙切钢板时顺便分摊辅料</span><span class="en">Share the trimmings while splitting the sheet</span></td><td><span class="zh">Megatron SP（配合 TP，切 LayerNorm/Dropout 激活）</span><span class="en">Megatron SP (with TP, shards LayerNorm/Dropout activations)</span></td><td><span class="zh">不是 CP 的旧名字</span><span class="en">Not an old name for CP</span></td></tr>
+      <tr><td><span class="zh">只能往前看，后面的织机活多</span><span class="en">Look back only; later looms work more</span></td><td><span class="zh">因果 mask 导致负载不均</span><span class="en">Causal mask → load imbalance</span></td><td><span class="zh">zigzag / striped 切分</span><span class="en">Zigzag / striped split</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：花样卡在环上传一圈（Ring Attention）</span><span class="en">Animation: pattern cards go around the ring (Ring Attention)</span></h2>
+  <p class="zh">4 张 GPU，序列切 4 段。左边是环，右边是 4×4 的注意力分块矩阵（行 = 谁的 Q，列 = 用了谁的 K/V），格子颜色表示哪张卡算的。</p>
+  <p class="en">4 GPUs, the sequence cut in 4. Left: the ring. Right: the 4×4 grid of attention blocks (row = whose Q, column = whose K/V); a cell's colour shows which GPU computed it.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 450" role="img" aria-label="Ring attention animation">
+      <defs>
+        <marker id="spah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#15803d"/></marker>
+      </defs>
+      <g id="cloth"></g>
+      <g id="boxes"></g>
+      <g id="ring" class="fade"></g>
+      <g id="kvs"></g>
+      <g id="mat"></g>
+      <text id="st" x="450" y="432" text-anchor="middle" font-size="15" font-weight="700" fill="#d93a1f"></text>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh">标准 Self-Attention 对长度 N 的序列要算 N×N 的分数矩阵，计算 O(N²)，朴素显存 O(N²)；即使用 FlashAttention 不落地分数矩阵，每层激活仍随 N 线性增长（128K 的激活约是 8K 的 16 倍）。DP 不拆单条序列；TP 能分摊 head，但其通信量随序列线性增长，而且并行度受 head 数和单节点卡数限制；PP 按层切，解决不了单层内的 O(N²)。所以需要第四个维度：<b>沿序列切</b>。</p>
+  <p class="en">Standard self-attention over N tokens computes an N×N score matrix: O(N²) compute and O(N²) naive memory. Even with FlashAttention, which never materialises the scores, activations per layer still grow linearly with N (128K needs about 16× the activations of 8K). DP doesn't split a single sequence; TP spreads heads but its traffic grows linearly with sequence length and its degree is capped by heads and GPUs per node; PP splits layers and can't touch the O(N²) inside a layer. Hence a fourth dimension: <b>split along the sequence</b>.</p>
+  <h3><span class="zh">三个容易混的名字</span><span class="en">Three easily confused names</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th></th><th>Megatron SP</th><th>DeepSpeed-Ulysses</th><th>Ring Attention / CP</th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">切什么</span><span class="en">What is split</span></td><td><span class="zh">TP 区域外的 LayerNorm/Dropout 激活，沿序列切</span><span class="en">LayerNorm/Dropout activations outside the TP region, along the sequence</span></td><td><span class="zh">输入按序列切；Attention 前换成按 head 切</span><span class="en">Input by sequence; switched to heads before attention</span></td><td><span class="zh">Q/K/V 都按序列切，K/V 轮转</span><span class="en">Q/K/V split by sequence, K/V rotate</span></td></tr>
+      <tr><td><span class="zh">通信</span><span class="en">Communication</span></td><td><span class="zh">All-Reduce 拆成 Reduce-Scatter + All-Gather，总量不变</span><span class="en">All-Reduce becomes Reduce-Scatter + All-Gather, same volume</span></td><td>All-to-All ×2</td><td><span class="zh">P2P 环形传 K/V，P−1 次</span><span class="en">P2P ring of K/V, P−1 passes</span></td></tr>
+      <tr><td><span class="zh">限制</span><span class="en">Limit</span></td><td><span class="zh">必须和 TP 一起用</span><span class="en">Only together with TP</span></td><td><span class="zh">并行度 ≤ head 数（GQA 更少）</span><span class="en">Degree ≤ heads (fewer with GQA)</span></td><td><span class="zh">因果 mask 负载不均；需要重叠</span><span class="en">Causal imbalance; needs overlap</span></td></tr>
+      <tr><td><span class="zh">解决的问题</span><span class="en">Solves</span></td><td><span class="zh">TP 中的激活冗余</span><span class="en">Redundant activations under TP</span></td><td><span class="zh">长序列；N 与 P 同比增长时通信量不变</span><span class="en">Long sequences; traffic constant when N and P grow together</span></td><td><span class="zh">超长上下文，可扩展到很多卡</span><span class="en">Very long context, scales to many GPUs</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">Ring Attention 五步</span><span class="en">Ring Attention in five steps</span></h3>
+  <ol class="zh">
+    <li>序列切成 P 块，每卡持有自己的 Q_i、K_i、V_i。</li>
+    <li>用本地 K_i、V_i 计算 Q_i 的部分注意力。</li>
+    <li>把 K/V 发给环上的下一张卡，同时从上一张卡接收（与第 2 步重叠）。</li>
+    <li>每收到一个 K/V 块就算一次，用 online softmax 累加（记录 running max 和分母）。重复 P−1 次。</li>
+    <li>每卡得到自己 Q 块对应的完整注意力输出。</li>
+  </ol>
+  <ol class="en">
+    <li>Split the sequence into P blocks; each GPU owns its Q_i, K_i, V_i.</li>
+    <li>Compute Q_i's partial attention with the local K_i, V_i.</li>
+    <li>Send K/V to the next GPU on the ring while receiving from the previous one (overlapped with step 2).</li>
+    <li>For each K/V block received, compute and accumulate with online softmax (running max and denominator). Repeat P−1 times.</li>
+    <li>Each GPU ends with the full attention output for its Q block.</li>
+  </ol>
+  <div class="formula">compute / step ∝ (N/P)² · h &nbsp;&nbsp; comm / step ∝ (N/P) · h &nbsp;→ &nbsp;N/P 越大越好藏 / larger N/P hides better</div>
+  <h3><span class="zh">取舍与实践</span><span class="en">Trade-offs in practice</span></h3>
+  <ul class="zh">
+    <li><b>用通信换显存</b>：SP/CP 度越大，每卡激活越少，但每层多出的通信也越多；只在单卡确实放不下序列时再加。</li>
+    <li><b>Ulysses vs Ring</b>：Ulysses 实现简单、每卡通信量在 N 与 P 同比增长时保持不变，但并行度受 head 数限制；Ring Attention 能放大到很多卡（论文中可处理的序列长度随设备数线性增长），代价是 P2P 次数多、需要精心重叠。二者可以叠加：先按 head 切，再在序列维上成环。</li>
+    <li><b>不一定要成环</b>：Llama 3 训练长上下文时用的 CP 是对 K/V 做 All-Gather，再按 zigzag 分块平衡因果 mask 的负载。</li>
+    <li><b>上下文扩展是算法 + 系统协同</b>：位置插值（PI）、YaRN 等 RoPE 缩放方法解决位置外推；FlashAttention + SP/CP 解决显存与计算。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Trading communication for memory</b>: a larger SP/CP degree means fewer activations per GPU but more communication per layer; add it only when one GPU truly can't hold the sequence.</li>
+    <li><b>Ulysses vs Ring</b>: Ulysses is simple and keeps per-GPU traffic constant when N and P grow together, but its degree is capped by the head count; Ring Attention scales to many devices (in the paper the feasible sequence length grows linearly with device count), at the cost of more P2P steps that must be overlapped carefully. They stack: split by heads first, then form a ring along the sequence.</li>
+    <li><b>A ring isn't mandatory</b>: for long-context training Llama 3 used CP that All-Gathers K/V, with a zigzag-style chunking to balance causal-mask load.</li>
+    <li><b>Context extension needs both algorithm and system</b>: RoPE scaling methods such as position interpolation (PI) and YaRN handle position extrapolation; FlashAttention + SP/CP handle memory and compute.</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：128K 上下文，8 卡环</span><span class="en">Example: 128K context on a ring of 8</span></h2>
+  <p class="zh"><b>如果把分数矩阵落地</b>：N = 131072，N² ≈ 1.72×10¹⁰ 个元素 × 2 B（BF16）≈ <b>34 GB，只是一个 head、一条样本</b>；32 个 head 就上 TB。所以必须分块计算（FlashAttention）并沿序列切。</p>
+  <p class="en"><b>If the score matrix were materialised</b>: N = 131072, N² ≈ 1.72×10¹⁰ elements × 2 B (BF16) ≈ <b>34 GB for just one head of one sample</b>; 32 heads reach terabytes. Hence blockwise compute (FlashAttention) plus a sequence split.</p>
+  <p class="zh"><b>每一轮的账</b>（示意，不计因果 mask；P = 8，每卡 N/P = 16384 tokens，h = 4096，MHA）：传一个 K+V 块 = 16384 × 4096 × 2 × 2 B ≈ <b>268 MB</b>；用它算一次 QKᵀ 和 PV ≈ 4 × 16384² × 4096 ≈ <b>4.4×10¹² FLOPs</b>。按 H100 实际约 400 TFLOPS 算约 11 ms；传输走 NVLink（有效约 300 GB/s）约 0.9 ms，走跨机 IB（约 40 GB/s）约 6.7 ms，都小于 11 ms，能被完全藏住。卡数翻倍、N/P 减半时，计算降到 1/4 而通信只降到 1/2，迟早藏不住，这就是 SP 度不能无限加的原因。</p>
+  <p class="en"><b>Per-round bill</b> (illustrative, no causal mask; P = 8, N/P = 16384 tokens per GPU, h = 4096, MHA): one K+V block = 16384 × 4096 × 2 × 2 B ≈ <b>268 MB</b>; using it for QKᵀ and PV ≈ 4 × 16384² × 4096 ≈ <b>4.4×10¹² FLOPs</b>. At about 400 TFLOPS achieved on an H100 that is about 11 ms; the transfer takes about 0.9 ms over NVLink (≈300 GB/s effective) or 6.7 ms over cross-node IB (≈40 GB/s), both under 11 ms, so fully hidden. Double the GPUs and halve N/P: compute falls to 1/4 but communication only to 1/2, so eventually it can't hide. That is why the SP degree can't grow forever.</p>
+  <pre><code># Ring attention forward on rank r (sketch; real kernels fuse this with FlashAttention)
+q, k, v = local_q, local_k, local_v            # my sequence block
+out = zeros_like(q); m = full(-inf); l = zeros  # online-softmax state
+for step in range(P):
+    if step &lt; P - 1:
+        nxt = ring_send_recv(k, v)              # async P2P: send to r+1, recv from r-1
+    s = q @ k.T / sqrt(d)                       # (N/P) x (N/P) block, never full N x N
+    if causal: s = apply_block_mask(s, r, (r - step) % P)
+    m_new = maximum(m, s.max(-1))
+    p = exp(s - m_new[:, None])
+    l = l * exp(m - m_new) + p.sum(-1)
+    out = out * exp(m - m_new)[:, None] + p @ v
+    m = m_new
+    if step &lt; P - 1:
+        k, v = nxt.wait()                       # the next card has arrived
+out = out / l[:, None]</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>把 SP 和 CP 当同义词。</b>Megatron SP 只配合 TP 切 LayerNorm/Dropout 的激活；CP 才是把整条长上下文跨卡分担。</li>
+    <li><b>以为 FlashAttention 就够了。</b>它消掉的是 N² 分数矩阵，但每层激活仍 ∝ N，超长序列单卡还是放不下。</li>
+    <li><b>Ulysses 度开得比 head 数还大。</b>按 head 切的维度不够分；GQA/MQA 的 KV head 更少。</li>
+    <li><b>因果 mask 下按顺序均分。</b>最后一张卡活最多，要用 zigzag（每卡拿一前一后两段）平衡。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Treating SP and CP as synonyms.</b> Megatron SP only shards LayerNorm/Dropout activations alongside TP; CP is what spreads a whole long context across GPUs.</li>
+    <li><b>Thinking FlashAttention is enough.</b> It removes the N² score matrix, but per-layer activations still ∝ N, so very long sequences still don't fit one GPU.</li>
+    <li><b>Ulysses degree above the head count.</b> There aren't enough heads to split; GQA/MQA have even fewer KV heads.</li>
+    <li><b>Splitting in order under a causal mask.</b> The last GPU gets the most work; use zigzag (each GPU takes one early and one late chunk) to balance.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：Sequence Parallel 和 Context Parallel 有什么区别？</span><span class="en">Interview: how do sequence parallel and context parallel differ?</span></summary><div>
+    <p class="zh">SP（Megatron 语义）配合 TP，把 TP 区域外原本重复保存的 LayerNorm、Dropout 激活沿序列切开，通信由 All-Reduce 变为 Reduce-Scatter + All-Gather，总量不变、激活显存降为 1/TP。CP 把完整长序列的 Q/K/V 沿 token 维分到多卡，在 Attention 中交换 K/V（Ring）或做 All-to-All（Ulysses），解决的是序列本身太长。</p>
+    <p class="en">SP (Megatron sense) works with TP: it splits the LayerNorm and Dropout activations that TP would otherwise duplicate along the sequence, turning All-Reduce into Reduce-Scatter + All-Gather with the same volume and 1/TP activation memory. CP spreads a whole long sequence's Q/K/V across GPUs along tokens and exchanges K/V in attention (Ring) or uses All-to-All (Ulysses); it addresses the sequence itself being too long.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：Ring Attention 为什么能把通信藏起来？什么时候藏不住？</span><span class="en">Interview: why can Ring Attention hide its communication, and when can't it?</span></summary><div>
+    <p class="zh">每一轮计算量 ∝ (N/P)²·h，传输量 ∝ (N/P)·h，块越大计算越占优，传下一块 K/V 和算当前块可以并发。当 N/P 太小（卡太多或序列不够长）、或链路太慢（跨机）、或因果 mask 让某些轮次几乎无计算时，就藏不住。</p>
+    <p class="en">Per round, compute ∝ (N/P)²·h while transfer ∝ (N/P)·h, so bigger blocks favour compute and sending the next K/V block runs concurrently with the current one. It stops hiding when N/P is too small (too many GPUs or too short a sequence), links are slow (cross-node), or the causal mask leaves some rounds with almost no compute.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">序列并行 = 超长布分段织，花样卡（K/V）沿环传一圈，边织边递；比对量按平方涨、递卡量按线性涨，所以递卡能藏进织布里。</p>
+  <p class="en">Sequence parallelism = weave the long cloth in segments and pass the pattern cards (K/V) around a ring while weaving; checking grows with the square, passing only linearly, so the passing hides inside the weaving.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="flash-attention,tensor-parallel,recompute,collectives,hybrid-parallel,memory-breakdown"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/2310.01889">Ring Attention with Blockwise Transformers for Near-Infinite Context</a> — H. Liu, M. Zaharia, P. Abbeel, 2023</li><li><a href="https://arxiv.org/abs/2309.14509">DeepSpeed Ulysses: System Optimizations for Enabling Training of Extreme Long Sequence Transformer Models</a> — S. A. Jacobs et al., 2023</li><li><a href="https://arxiv.org/abs/2205.05198">Reducing Activation Recomputation in Large Transformer Models (Megatron sequence parallelism)</a> — V. Korthikanti et al., 2022</li><li><a href="https://arxiv.org/abs/2205.14135">FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness</a> — T. Dao et al., 2022</li><li><a href="https://arxiv.org/abs/2407.21783">The Llama 3 Herd of Models</a> — Llama Team, Meta, 2024</li><li><a href="https://arxiv.org/abs/2309.00071">YaRN: Efficient Context Window Extension of Large Language Models</a> — B. Peng et al., 2023</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const cols = ['#1d5fd6', '#0f8a8a', '#7a3fd1', '#c2410c'];
+  const cloth = document.getElementById('cloth'), boxes = document.getElementById('boxes'), ring = document.getElementById('ring');
+  const kvsG = document.getElementById('kvs'), mat = document.getElementById('mat'), st = document.getElementById('st');
+  // cloth strip
+  S('text', { x: 40, y: 22, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'sequence N = 128K tokens' }, cloth);
+  const segs = [0, 1, 2, 3].map(i => S('rect', { class: 'cellr', x: 40 + i * 112, y: 30, width: 112, height: 26, fill: '#9aa6b2', stroke: '#fff', 'stroke-width': 2 }, cloth));
+  const segT = [0, 1, 2, 3].map(i => S('text', { class: 'fade', x: 96 + i * 112, y: 48, 'text-anchor': 'middle', 'font-size': 12, fill: '#fff', text: (i * 32) + 'K–' + (i * 32 + 32) + 'K' }, cloth));
+  // GPU boxes on a ring
+  const pos = [[40, 86], [290, 86], [290, 256], [40, 256]];
+  const qBlk = [];
+  pos.forEach(([x, y], i) => {
+    S('rect', { x, y, width: 200, height: 130, rx: 12, fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-dasharray': '6 5', opacity: .5 }, boxes);
+    S('text', { x: x + 10, y: y + 20, 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: 'GPU ' + i }, boxes);
+    const g = S('g', { class: 'fade' }, boxes);
+    S('rect', { x: x + 14, y: y + 32, width: 70, height: 84, rx: 4, fill: cols[i] }, g);
+    S('text', { x: x + 49, y: y + 79, 'text-anchor': 'middle', 'font-size': 15, 'font-weight': 700, fill: '#fff', text: 'Q' + i }, g);
+    qBlk.push(g);
+  });
+  // ring arrows (clockwise 0→1→2→3→0)
+  const A = (d) => S('path', { class: 'flow', d, stroke: '#15803d', 'stroke-width': 3, fill: 'none', 'marker-end': 'url(#spah)' }, ring);
+  A('M244 150 L 286 150'); A('M390 220 L 390 252'); A('M286 322 L 244 322'); A('M140 252 L 140 220');
+  // K/V cards
+  const kv = [0, 1, 2, 3].map(j => {
+    const g = S('g', { class: 'kv' }, kvsG);
+    S('rect', { x: 0, y: 0, width: 84, height: 66, rx: 6, fill: '#fff8d6', stroke: cols[j], 'stroke-width': 3 }, g);
+    S('text', { x: 42, y: 30, 'text-anchor': 'middle', 'font-size': 14, 'font-weight': 700, fill: '#1b2026', text: 'K' + j + ' V' + j }, g);
+    S('text', { x: 42, y: 50, 'text-anchor': 'middle', 'font-size': 12, fill: '#5b6570', text: 'card ' + j }, g);
+    return g;
+  });
+  // attention block grid
+  const MX = 600, MY = 110, C = 62;
+  S('text', { x: MX, y: 78, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'attention blocks' }, mat);
+  const cells = [];
+  for (let r = 0; r < 4; r++) {
+    S('text', { x: MX - 8, y: MY + r * C + 36, 'text-anchor': 'end', 'font-size': 13, 'font-weight': 700, fill: cols[r], text: 'Q' + r }, mat);
+    S('text', { x: MX + r * C + C / 2, y: MY - 8, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: cols[r], text: 'KV' + r }, mat);
+    const row = [];
+    for (let c = 0; c < 4; c++) {
+      const rc = S('rect', { class: 'cellr', x: MX + c * C, y: MY + r * C, width: C - 4, height: C - 4, rx: 4, fill: '#9aa6b2', opacity: .15 }, mat);
+      const tx = S('text', { class: 'fade', x: MX + c * C + C / 2 - 2, y: MY + r * C + 36, 'text-anchor': 'middle', 'font-size': 14, 'font-weight': 700, fill: '#fff', text: '' }, mat);
+      row.push({ rc, tx });
+    }
+    cells.push(row);
+  }
+  const nn = S('text', { class: 'fade', x: MX + 2 * C - 2, y: MY + 2 * C + 5, 'text-anchor': 'middle', 'font-size': 22, 'font-weight': 800, fill: '#d93a1f', text: 'N × N' }, mat);
+  const work = [0, 1, 2, 3].map(r => S('text', { class: 'fade', x: MX + 4 * C + 8, y: MY + r * C + 36, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: '' }, mat));
+
+  const steps = [
+    { zh: '一匹 128K token 的布。完整的注意力是 N×N：长度翻倍，比对量和朴素显存翻四倍，单卡扛不住。', en: 'A cloth of 128K tokens. Full attention is N×N: double the length and comparisons and naive memory quadruple. One GPU can\'t cope.' },
+    { zh: '沿序列切 4 段：GPU i 拿到自己那段的 Q_i，以及同段的花样卡 K_i、V_i。', en: 'Split along the sequence into 4: GPU i gets its segment\'s Q_i and that segment\'s pattern card K_i, V_i.' },
+    { zh: '第 0 轮：每张卡用自己的卡算 Q_i 对 K_i/V_i 的注意力块，对角线 4 格完成。', en: 'Round 0: each GPU computes Q_i against its own K_i/V_i; the 4 diagonal blocks are done.' },
+    { zh: '传卡：每张卡把 K/V 递给环上的下一张，同时接住上一张的卡。实际中这一步和上一轮计算同时进行。', en: 'Pass: each GPU hands its K/V to the next on the ring and takes the previous one\'s card. In practice this overlaps the previous round\'s compute.' },
+    { zh: '第 1 轮：GPU i 用刚到的 K_{i−1}/V_{i−1} 再算一块，用 online softmax 把结果和之前的累加起来。', en: 'Round 1: GPU i computes another block with the newly arrived K_{i−1}/V_{i−1} and merges it with online softmax.' },
+    { zh: '第 2 轮：卡再往前传一站，又算一块。每卡同一时刻只存 1 个 Q 块和 1～2 张卡，从不存完整的 N×N。', en: 'Round 2: the cards move one more station and another block is computed. Each GPU only ever holds one Q block and one or two cards, never the full N×N.' },
+    { zh: '第 3 轮（共 P−1 次传递）：16 块全部算完，每张卡得到自己那段完整的注意力输出。', en: 'Round 3 (P−1 passes in total): all 16 blocks are done and every GPU has the complete attention output for its segment.' },
+    { zh: '因果 mask：只能往前看，右上角的块不用算。按顺序切时 GPU 0 只做 1 块、GPU 3 做 4 块，负载不均；zigzag 切分（每卡拿一前一后两段）可以拉平。', en: 'Causal mask: tokens only look back, so upper-right blocks are skipped. With an in-order split GPU 0 does 1 block and GPU 3 does 4. A zigzag split (each GPU takes one early and one late chunk) evens it out.' }
+  ];
+  const render = i => {
+    const split = i >= 1;
+    segs.forEach((s, k) => s.setAttribute('fill', split ? cols[k] : '#9aa6b2'));
+    segT.forEach(t => t.classList.toggle('hide', !split));
+    qBlk.forEach(g => g.classList.toggle('hide', !split));
+    const rounds = [0, 0, 1, 1, 2, 3, 4, 4][i];       // blocks finished per row
+    const hold = [0, 0, 0, 1, 1, 2, 3, 3][i];         // ring offset of the cards
+    kv.forEach((g, j) => {
+      const h = (j + hold) % 4, [x, y] = pos[h];
+      g.style.transform = `translate(${x + 104}px,${y + 40}px)`;
+      g.classList.toggle('hide', !split);
+    });
+    ring.classList.toggle('hide', !(i === 3 || i === 5 || i === 6));
+    nn.classList.toggle('hide', i !== 0);
+    for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) {
+      const off = (r - c + 4) % 4, done = off < rounds;
+      const masked = i === 7 && c > r;
+      const { rc, tx } = cells[r][c];
+      rc.setAttribute('fill', i === 0 ? '#d93a1f' : (done && !masked ? cols[r] : '#9aa6b2'));
+      rc.setAttribute('opacity', i === 0 ? .25 : (done && !masked ? .9 : .15));
+      tx.textContent = masked ? '×' : (done ? 'r' + off : '');
+      tx.setAttribute('fill', masked ? '#d93a1f' : '#fff');
+      tx.classList.toggle('hide', !(done || masked));
+    }
+    work.forEach((t, r) => { t.textContent = i === 7 ? (r + 1) + ' blk' : ''; t.classList.toggle('hide', i !== 7); });
+    st.textContent = ['O(N²): 128K² ≈ 1.7×10¹⁰ scores per head', 'P = 4 segments of 32K', 'round 0: diagonal', 'send K/V → next GPU (P2P)', 'round 1 + online softmax', 'round 2', 'P−1 = 3 passes: done', 'causal: work 1 / 2 / 3 / 4 blocks → use zigzag'][i];
+  };
+  FA.player('#a1', { steps, render, interval: 3000 });
+}
+</script>
+</body>
+</html>

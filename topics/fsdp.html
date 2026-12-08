@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FSDP 全分片数据并行 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .t{transition:fill .5s,fill-opacity .5s,stroke .4s}
+#a1 .fade{transition:opacity .5s}
+#a1 .hide{opacity:0}
+</style>
+</head>
+<body data-topic="fsdp">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">4 个分厂合做一个超大产品，整套模具一家仓库根本放不下。于是每道工序（每个 Transformer Block）的模具都被切成 4 块，每家只存 1 块。平时仓库里只有“自己那 1/4”，很省地方。</p>
+    <p class="zh">轮到第 0 道工序开工前，4 家互相快递，各自凑齐整套第 0 道模具（<b>All-Gather</b>），装到工作台上加工；一干完马上把借来的 3 块拆掉（<b>Reshard</b>），工作台腾给下一道。聪明的车间主任在加工第 0 道时就<b>提前打电话</b>把第 1 道的模具叫过来（prefetch），机器不用停下来等快递。</p>
+    <p class="zh">返修（反向）时再借一次模具。每家都写出一整套返修单，但只需要汇总自己负责的那 1/4：大家把返修单按片寄给主人并求和（<b>Reduce-Scatter</b>），最后各家只用自己的账本改自己那 1/4 模具。仓库省了，代价是快递跑得更勤。</p>
+    <p class="en">Four branch plants build one huge product together, and no single warehouse can hold the full set of molds. So each station's molds (each Transformer block) are cut into 4 pieces and each plant stores one. At rest a plant only holds “its own quarter”, which saves a lot of space.</p>
+    <p class="en">Before station 0 starts, the four plants ship pieces to each other and every plant assembles the full station-0 mold (<b>All-Gather</b>) on its workbench. As soon as the work is done the 3 borrowed pieces are taken off (<b>reshard</b>) and the bench is freed for the next station. A smart foreman <b>phones ahead</b> for station 1's molds while station 0 is still running (prefetch), so the machines never wait for the courier.</p>
+    <p class="en">For rework (backward) the molds are borrowed again. Every plant writes a full set of correction notes, but only needs the totals for the quarter it owns: notes are mailed piece by piece to their owners and summed (<b>Reduce-Scatter</b>). Finally each plant fixes its own quarter of the molds with its own ledger. Warehouses are spared; the courier works harder.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>PyTorch FSDP</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">每家只存每道工序模具的 1/4</span><span class="en">Each plant stores 1/4 of every mold</span></td><td><span class="zh">参数分片（FSDP2：沿第 0 维切的 DTensor）</span><span class="en">Sharded params (FSDP2: DTensor split on dim 0)</span></td><td><span class="zh">常驻状态 ≈ 16Φ/N</span><span class="en">Resident state ≈ 16Φ/N</span></td></tr>
+      <tr><td><span class="zh">一道工序 = 一个借还单位</span><span class="en">One station = one borrow unit</span></td><td><span class="zh">分片组 / wrap 单位（通常一个 Block）</span><span class="en">Shard group / wrap unit (usually one block)</span></td><td><span class="zh">最关键的性能旋钮</span><span class="en">The key performance knob</span></td></tr>
+      <tr><td><span class="zh">开工前凑齐整套模具</span><span class="en">Assemble the full mold before work</span></td><td>All-Gather</td><td><span class="zh">前向、反向各一次</span><span class="en">Once in forward, once in backward</span></td></tr>
+      <tr><td><span class="zh">干完就拆掉借来的块</span><span class="en">Remove borrowed pieces after use</span></td><td><code>reshard_after_forward=True</code></td><td><span class="zh">峰值低，但反向要再借</span><span class="en">Lower peak, but backward borrows again</span></td></tr>
+      <tr><td><span class="zh">提前打电话叫下一道模具</span><span class="en">Phone ahead for the next mold</span></td><td>forward / backward prefetch</td><td><span class="zh">通信藏在计算后面</span><span class="en">Hides communication behind compute</span></td></tr>
+      <tr><td><span class="zh">返修单按片寄给主人求和</span><span class="en">Mail notes to owners and sum</span></td><td>Reduce-Scatter</td><td><span class="zh">每家只留 1/4 梯度</span><span class="en">Each keeps 1/4 of the gradient</span></td></tr>
+      <tr><td><span class="zh">各改各的那 1/4</span><span class="en">Each fixes its own quarter</span></td><td><span class="zh">本地 optimizer.step（分片状态）</span><span class="en">Local optimizer.step on shards</span></td><td><span class="zh">这一步无需通信</span><span class="en">No communication here</span></td></tr>
+      <tr><td><span class="zh">园区内分片、园区间复制</span><span class="en">Shard inside a park, replicate across</span></td><td>HSDP (HYBRID_SHARD)</td><td><span class="zh">高频通信留在 NVLink 内</span><span class="en">Keeps chatty traffic on NVLink</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：一次 FSDP 迭代</span><span class="en">Animation: one FSDP iteration</span></h2>
+  <p class="zh">4 张卡、4 个 Block（L0–L3）。上方每个分厂：工作台（凑齐的整套参数 + 梯度条）和货架（自己保管的 1/4 分片）。下方是时间线：上排通信、下排计算。</p>
+  <p class="en">4 GPUs, 4 blocks (L0–L3). Top, each plant: the workbench (assembled full params + gradient strip) and the shelf (the 1/4 shards it owns). Bottom, the timeline: communication above, compute below.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 440" role="img" aria-label="FSDP all-gather, compute, reshard and reduce-scatter timeline">
+      <g id="plants"></g>
+      <g id="gantt"></g>
+      <text id="note" x="450" y="430" text-anchor="middle" font-size="14" font-weight="700" fill="#d93a1f"></text>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>FSDP（Fully Sharded Data Parallel）</b>是 PyTorch 原生的全分片数据并行，功能上相当于 ZeRO-3：参数、梯度、优化器状态都按 rank 分片，计算某个分片组前 All-Gather 完整参数，算完释放，反向后 Reduce-Scatter 梯度。<b>DDP 用显存换简单的通信；FSDP 用更频繁的参数通信换显存容量。</b></p>
+  <p class="en"><b>FSDP (Fully Sharded Data Parallel)</b> is PyTorch's native fully sharded data parallelism, functionally like ZeRO-3: params, grads and optimizer states are sharded across ranks; before a shard group runs its full params are all-gathered and then freed; after backward the grads are reduce-scattered. <b>DDP trades memory for simple communication; FSDP trades more frequent parameter traffic for memory capacity.</b></p>
+  <h3><span class="zh">生命周期</span><span class="en">Lifecycle</span></h3>
+  <pre><code>forward : shard --All-Gather--> full block params --compute--> free full params
+backward: shard --All-Gather--> full block params --compute grads
+          full grads --Reduce-Scatter--> my grad shard --> free full params
+optim   : each rank updates only its param shard + optimizer-state shard</code></pre>
+  <h3><span class="zh">显存与通信的粗估公式</span><span class="en">Rough memory and traffic formulas</span></h3>
+  <div class="formula">M_peak ≈ M_state/N + M_active_group + M_prefetch + M_act + M_comm + M_fragment</div>
+  <div class="formula">V_FSDP ≈ 3·(N−1)/N·P·b_comm &nbsp;&nbsp; vs &nbsp;&nbsp; V_DDP ≈ 2·(N−1)/N·P·b_grad</div>
+  <div class="formula">T_step = T_compute + T_comm − T_hidden + T_other</div>
+  <p class="zh">FSDP 把常驻状态除以 N，但<b>不会</b>把激活、临时张量、当前正在算的完整参数组除以 N。目标不是让通信消失，而是让被隐藏的部分 T_hidden 尽量接近 T_comm。</p>
+  <p class="en">FSDP divides resident state by N but does <b>not</b> divide activations, temporaries, or the full param group being computed. The goal is not zero communication but T_hidden as close to T_comm as possible.</p>
+  <h3><span class="zh">策略对照</span><span class="en">Strategy map</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th>FSDP</th><th><span class="zh">等价</span><span class="en">Equivalent</span></th><th><span class="zh">说明</span><span class="en">Notes</span></th></tr></thead>
+    <tbody>
+      <tr><td><code>FULL_SHARD</code> / <code>fully_shard(reshard_after_forward=True)</code></td><td>ZeRO-3</td><td><span class="zh">最省显存</span><span class="en">Lowest memory</span></td></tr>
+      <tr><td><code>SHARD_GRAD_OP</code> / <code>reshard_after_forward=False</code></td><td>ZeRO-2 <span class="zh">类</span><span class="en">-like</span></td><td><span class="zh">前向后保留完整参数，少一次 All-Gather</span><span class="en">Keeps full params after forward, one fewer All-Gather</span></td></tr>
+      <tr><td><code>NO_SHARD</code></td><td>DDP</td><td>—</td></tr>
+      <tr><td><code>HYBRID_SHARD</code> (HSDP)</td><td><span class="zh">节点内 ZeRO-3 + 节点间复制</span><span class="en">ZeRO-3 in node + replicate across nodes</span></td><td><span class="zh">节点间带宽慢时用</span><span class="en">When inter-node links are slow</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3>FSDP1 vs FSDP2</h3>
+  <ul class="zh">
+    <li><b>FSDP1</b>：<code>FullyShardedDataParallel</code> 包装 Module，把一组参数展平成 FlatParameter 再切；配置项有 <code>auto_wrap_policy</code>、<code>MixedPrecision</code>、<code>BackwardPrefetch</code>、<code>CPUOffload</code>、<code>limit_all_gathers</code>。</li>
+    <li><b>FSDP2</b>：<code>fully_shard(module)</code> 原地改造，参数是逐参数切分的 DTensor，名字不变，更容易和 TP 等 DTensor 并行组合。新项目优先用它。</li>
+    <li><b>分组显式化</b>：每次调用 <code>fully_shard</code> 就是一个通信组。要 <b>bottom-up</b>：先每个 Block，再根模块。只包根 = 一个巨大的组，没有层间重叠。</li>
+    <li>组太小：collective 次数多，启动延迟累积；组太大：峰值高、难重叠。Transformer 默认“一个 Block 一组”，再按 profile 调。</li>
+  </ul>
+  <ul class="en">
+    <li><b>FSDP1</b>: <code>FullyShardedDataParallel</code> wraps a module and flattens a group of params into a FlatParameter before sharding. Knobs: <code>auto_wrap_policy</code>, <code>MixedPrecision</code>, <code>BackwardPrefetch</code>, <code>CPUOffload</code>, <code>limit_all_gathers</code>.</li>
+    <li><b>FSDP2</b>: <code>fully_shard(module)</code> changes the module in place; params become per-parameter DTensors with unchanged names, which compose easily with TP and other DTensor parallelism. Prefer it for new projects.</li>
+    <li><b>Explicit groups</b>: each <code>fully_shard</code> call is one communication group. Go <b>bottom-up</b>: every block first, then the root. Wrapping only the root makes one giant group with no layer-to-layer overlap.</li>
+    <li>Groups too small: many collectives and launch latency adds up. Too big: high peak and poor overlap. For Transformers start with “one block per group”, then tune from the profile.</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：7B 模型、8 卡的粗估（示意）</span><span class="en">Example: rough plan for 7B on 8 GPUs (illustrative)</span></h2>
+  <p class="zh">示意假设：每参数 16 字节（FP32 参数 4 + FP32 梯度 4 + Adam 8），通信用 BF16（2 字节），最大分片组 512 MiB（按 FP32 计），预取 1 组，激活 4 GiB，碎片 10%。聚合成 BF16 后一组约 256 MiB，“当前组 + 预取组”共 0.5 GiB。</p>
+  <p class="en">Illustrative assumptions: 16 bytes per param (FP32 params 4 + FP32 grads 4 + Adam 8), BF16 communication (2 bytes), largest group 512 MiB (in FP32), 1 group prefetched, 4 GiB activations, 10% fragmentation. Gathered in BF16 a group is about 256 MiB, so “current + prefetched” is 0.5 GiB.</p>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">项目</span><span class="en">Item</span></th><th><span class="zh">算式</span><span class="en">Arithmetic</span></th><th class="num"><span class="zh">结果</span><span class="en">Result</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">完整模型状态</span><span class="en">Full model state</span></td><td>7×10⁹ × 16 B</td><td class="num">104.3 GiB</td></tr>
+      <tr><td><span class="zh">DDP 单卡</span><span class="en">DDP per GPU</span></td><td>104.3 + 4</td><td class="num">108.3 GiB ✗</td></tr>
+      <tr><td><span class="zh">FSDP 单卡峰值</span><span class="en">FSDP per-GPU peak</span></td><td>(104.3/8 + 0.5 + 4) × 1.1</td><td class="num">≈ 19.3 GiB ✓</td></tr>
+      <tr><td><span class="zh">DDP 每 rank 每步通信</span><span class="en">DDP traffic per rank/step</span></td><td>2 × 7/8 × 7×10⁹ × 4 B</td><td class="num">45.6 GiB</td></tr>
+      <tr><td><span class="zh">FSDP 每 rank 每步通信</span><span class="en">FSDP traffic per rank/step</span></td><td>3 × 7/8 × 7×10⁹ × 2 B</td><td class="num">34.2 GiB</td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">注意最后两行：FSDP 次数多（3 次），但因为通信用 BF16 而 DDP 这里按 FP32 梯度算，字节数反而少。如果两边都用同样的字节数，FSDP 是 DDP 的 1.5 倍。这类结论一定要写清假设。</p>
+  <p class="en">Look at the last two rows: FSDP communicates 3 times instead of 2, but since it sends BF16 while DDP here sends FP32 grads, it moves fewer bytes. With equal bytes per element FSDP is 1.5× DDP. Always state the assumptions behind such claims.</p>
+  <pre><code>from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.fsdp import fully_shard, MixedPrecisionPolicy
+
+mesh = init_device_mesh("cuda", (world_size,))
+mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16,   # gathered params for compute
+                          reduce_dtype=torch.float32)   # reduce-scatter dtype (stability)
+for block in model.blocks:                  # bottom-up: one group per block
+    fully_shard(block, mesh=mesh, mp_policy=mp, reshard_after_forward=True)
+fully_shard(model, mesh=mesh, mp_policy=mp)  # root last
+optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)  # AFTER fully_shard
+
+for micro in range(accum):                  # gradient accumulation
+    model.set_requires_gradient_sync(micro == accum - 1)  # only sync on the last one
+    (model(x[micro]).float().pow(2).mean() / accum).backward()
+optimizer.step(); optimizer.zero_grad()</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>只对根模块 fully_shard。</b>所有参数成了一个大组：前向开头一次大 All-Gather，峰值高、没有重叠。</li>
+    <li><b>在 fully_shard 之前创建 optimizer。</b>optimizer 会绑定未分片的旧参数。</li>
+    <li><b>以为分片后就不会 OOM。</b>激活、当前完整组、预取组、初始化时整模先落卡、碎片都不除以 N。</li>
+    <li><b>梯度累积每个 micro-batch 都同步。</b>通信重复 K 次；非最后一个 micro-batch 要关掉梯度同步。</li>
+    <li><b>rank 0 聚合完整 state_dict 再保存。</b>大模型会 OOM 或长时间卡住；用 Distributed Checkpoint 分片保存。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Calling fully_shard only on the root.</b> All params form one big group: one huge All-Gather at the start, high peak, no overlap.</li>
+    <li><b>Creating the optimizer before fully_shard.</b> It binds to the old, unsharded params.</li>
+    <li><b>Assuming sharding rules out OOM.</b> Activations, the current full group, prefetched groups, putting the whole model on each GPU at init, and fragmentation are not divided by N.</li>
+    <li><b>Syncing on every micro-batch during accumulation.</b> That repeats communication K times; disable grad sync except on the last micro-batch.</li>
+    <li><b>Gathering the full state_dict on rank 0 to save.</b> Large models OOM or stall; save shards with Distributed Checkpoint.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：FSDP 为什么可能比 DDP 慢？</span><span class="en">Interview: why can FSDP be slower than DDP?</span></summary><div>
+    <p class="zh">FSDP 多了参数 All-Gather（前向、反向各一次），还有分片、reshard 和 hook 调度开销。模型本来放得下、网络只有 PCIe、分片粒度不当或通信没能和计算重叠时，容量收益不会变成吞吐收益。能放下时先跑 DDP 基线。</p>
+    <p class="en">FSDP adds parameter All-Gathers (forward and backward) plus sharding, reshard and hook overhead. If the model already fits, the links are only PCIe, the granularity is wrong or comm doesn't overlap with compute, the capacity gain doesn't turn into throughput. If it fits, measure a DDP baseline first.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：reshard_after_forward=True 的代价是什么？FSDP 能降激活吗？</span><span class="en">Interview: what does reshard_after_forward=True cost? Does FSDP reduce activations?</span></summary><div>
+    <p class="zh">前向后立刻释放完整参数，峰值最低，但反向前要再 All-Gather 一次；关掉则少一次通信、参数驻留更久。普通 FSDP 只分片模型状态，不分片激活；激活要靠 activation checkpointing、减 micro-batch、序列/上下文并行。</p>
+    <p class="en">Freeing full params right after forward gives the lowest peak, but backward must All-Gather again; turning it off saves one round of traffic but keeps params longer. Plain FSDP shards model states, not activations; for those use activation checkpointing, smaller micro-batches, or sequence/context parallelism.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">模具分开存，开工前 All-Gather 凑齐、干完就拆，返修单 Reduce-Scatter 寄给主人；一道工序一个借还单位，边干边提前叫下一道。</p>
+  <p class="en">Store molds in pieces, All-Gather them just before work and take them apart after, Reduce-Scatter the notes to their owners; one station per borrow unit, and phone ahead for the next.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="zero,memory-breakdown,data-parallel,collectives,comm-overlap,recompute,checkpoint"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/2304.11277">PyTorch FSDP: Experiences on Scaling Fully Sharded Data Parallel</a> — Zhao et al. (Meta), 2023</li><li><a href="https://arxiv.org/abs/1910.02054">ZeRO: Memory Optimizations Toward Training Trillion Parameter Models</a> — Rajbhandari et al. (Microsoft), 2019</li><li><a href="https://docs.pytorch.org/docs/stable/">PyTorch documentation</a> (torch.distributed.fsdp, fully_shard, Distributed Checkpoint) — PyTorch</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const L = (zh, en) => FA.lang() === 'en' ? en : zh;
+  const LC = ['#1d5fd6', '#0f8a8a', '#7a3fd1', '#c2410c'];
+  const PX = k => 20 + k * 218;
+  const plants = document.getElementById('plants');
+  const G = [];
+  for (let k = 0; k < 4; k++) {
+    const x = PX(k), o = { bench: [], gb: [], shelf: [], gs: [] };
+    S('rect', { x, y: 8, width: 204, height: 192, rx: 12, fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-dasharray': '6 5', opacity: .5 }, plants);
+    S('text', { x: x + 10, y: 28, 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: 'GPU ' + k }, plants);
+    o.bl = S('text', { x: x + 8, y: 62, 'font-size': 12, 'font-weight': 700, fill: 'currentColor', text: '' }, plants);
+    for (let q = 0; q < 4; q++) {
+      o.bench.push(S('rect', { class: 't', x: x + 62 + q * 34, y: 40, width: 30, height: 26, rx: 4, fill: '#9aa6b2', 'fill-opacity': .08, stroke: '#9aa6b2', 'stroke-dasharray': '3 3' }, plants));
+      o.gb.push(S('rect', { class: 't', x: x + 62 + q * 34, y: 70, width: 30, height: 8, rx: 2, fill: '#15803d', 'fill-opacity': 0 }, plants));
+    }
+    S('line', { x1: x + 8, y1: 88, x2: x + 196, y2: 88, stroke: 'currentColor', opacity: .25 }, plants);
+    for (let r = 0; r < 4; r++) {
+      const y = 96 + r * 25;
+      S('text', { x: x + 14, y: y + 14, 'font-size': 12, 'font-weight': 700, fill: LC[r], text: 'L' + r }, plants);
+      const row = [];
+      for (let q = 0; q < 4; q++) row.push(S('rect', { class: 't', x: x + 62 + q * 34, y, width: 30, height: 16, rx: 3, fill: LC[r], 'fill-opacity': q === k ? 1 : 0, stroke: LC[r], 'stroke-opacity': q === k ? 1 : .3, 'stroke-dasharray': q === k ? '' : '2 3' }, plants));
+      o.shelf.push(row);
+      o.gs.push(S('rect', { class: 't', x: x + 62 + k * 34, y: y + 17, width: 30, height: 4, fill: '#15803d', 'fill-opacity': 0 }, plants));
+    }
+    G.push(o);
+  }
+  S('text', { x: 20, y: 62, 'font-size': 1, fill: 'none', text: '' }, plants);
+  // gantt
+  const gantt = document.getElementById('gantt');
+  const T0 = 150, PXU = 730 / 36;
+  const lane = (y, zh, en) => { const t = S('text', { x: 140, y: y + 18, 'text-anchor': 'end', 'font-size': 12, 'font-weight': 700, fill: 'currentColor' }, gantt); t.zh = zh; t.en = en; S('line', { x1: T0, y1: y + 28, x2: 880, y2: y + 28, stroke: 'currentColor', opacity: .2 }, gantt); return t; };
+  const lanes = [lane(220, '通信 NCCL', 'comm (NCCL)'), lane(256, '计算', 'compute'), lane(306, '只包根: 串行', 'root-only: serial')];
+  const ev = [];
+  const E = (lan, a, b, lab, col, sh) => {
+    const y = [220, 256, 306][lan];
+    const g = S('g', { class: 'fade' }, gantt);
+    S('rect', { x: T0 + a * PXU, y, width: (b - a) * PXU - 1.5, height: 26, rx: 3, fill: col, opacity: .9 }, g);
+    S('text', { x: T0 + (a + b) / 2 * PXU, y: y + 17, 'text-anchor': 'middle', 'font-size': lan === 0 ? 9.5 : 11, 'font-weight': 700, fill: '#fff', text: lab }, g);
+    ev.push({ g, end: b, sh: sh || 0 });
+  };
+  const gray = '#9aa6b2', red = '#d93a1f', green = '#15803d';
+  E(0, 0, 1, 'AG0', LC[0]); E(1, 1, 3, 'F0', LC[0]); E(0, 1, 2, 'AG1', LC[1]); E(1, 3, 5, 'F1', LC[1]);
+  E(0, 3, 4, 'AG2', LC[2]); E(1, 5, 7, 'F2', LC[2]); E(0, 5, 6, 'AG3', LC[3]); E(1, 7, 9, 'F3', LC[3]);
+  E(0, 9, 10, 'AG3', LC[3]); E(1, 10, 14, 'B3', LC[3]); E(0, 10, 11, 'AG2', LC[2]); E(0, 14, 15, 'RS3', green);
+  E(1, 14, 18, 'B2', LC[2]); E(0, 15, 16, 'AG1', LC[1]); E(1, 18, 22, 'B1', LC[1]); E(0, 18, 19, 'RS2', green);
+  E(0, 19, 20, 'AG0', LC[0]); E(1, 22, 26, 'B0', LC[0]); E(0, 22, 23, 'RS1', green); E(0, 26, 27, 'RS0', green); E(1, 27, 28, 'opt', '#b45309');
+  E(2, 0, 4, 'AG all', red, 1); E(2, 4, 12, 'F all', gray, 1); E(2, 12, 16, 'AG all', red, 1); E(2, 16, 32, 'B all', gray, 1); E(2, 32, 36, 'RS', green, 1);
+  const lanes2 = lanes[2];
+  const legT = S('text', { x: 450, y: 372, 'text-anchor': 'middle', 'font-size': 13, fill: 'currentColor', opacity: .8 }, gantt);
+  const note = document.getElementById('note');
+  // bench state per step: [layer on bench or -1, gradFull, gradShards (rows done), updated]
+  const B = [[-1, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [3, 0, 0, 0], [3, 1, 0, 0], [2, 0, 1, 0], [-1, 0, 4, 1], [-1, 0, 4, 1]];
+  const TT = [0, 1, 3, 9, 14, 15, 28, 28];
+  const steps = [
+    { zh: '静止状态：每张卡只存每个 Block 的 1/4 分片（实心格），常驻显存 ≈ 16Φ/N。工作台是空的。', en: 'At rest: each GPU stores only 1/4 of every block (solid slots); resident memory ≈ 16Φ/N. The workbench is empty.' },
+    { zh: '前向 L0 之前：All-Gather，4 家互相寄分片，每家工作台上都凑齐完整的 L0 参数。', en: 'Before forward L0: All-Gather. The 4 plants swap shards and every workbench now holds the full L0 params.' },
+    { zh: '计算 L0（F0）的同时，提前 All-Gather L1（prefetch）：通信藏在计算后面，机器不用等快递。', en: 'While computing L0 (F0), L1 is all-gathered ahead of time (prefetch): communication hides behind compute and the machines never wait.' },
+    { zh: '每层算完立即 reshard，释放借来的 3/4。整个前向工作台上最多只有“当前层 + 预取层”，这里正在算 L3。', en: 'Each layer is resharded right after it runs, freeing the borrowed 3/4. During forward the bench holds at most “current + prefetched” layers; here L3 is running.' },
+    { zh: '反向 L3：因为前向后已经释放，要再 All-Gather 一次 L3，算出完整的 L3 梯度（工作台下的绿条）。', en: 'Backward L3: the params were freed after forward, so L3 is all-gathered again and the full L3 gradient is computed (green strip under the bench).' },
+    { zh: 'Reduce-Scatter：把 L3 梯度按片寄给主人并求和，每家只留自己那 1/4（货架下的绿线），释放完整参数和梯度。同时 B2 已经开算。', en: 'Reduce-Scatter: the L3 gradient is mailed to its owners in pieces and summed; each plant keeps only its 1/4 (green line under the shelf) and frees the full params and grads. Meanwhile B2 is already running.' },
+    { zh: '反向全部完成，每家都有自己分片的梯度。optimizer.step 只更新自己的参数分片和账本分片（黄框），这一步无需通信。', en: 'Backward is done and every plant holds the gradient for its shards. optimizer.step updates only its own param and ledger shards (yellow frame); no communication needed.' },
+    { zh: '对比“只对根模块 fully_shard”：一个巨大的组，开头一次大 All-Gather、无法和逐层计算重叠，峰值高、step 更长。所以要按 Block bottom-up 分组。', en: 'Compare wrapping only the root: one giant group, one huge All-Gather up front that cannot overlap with per-layer compute, a higher peak and a longer step. That is why you shard per block, bottom-up.' }
+  ];
+  const render = i => {
+    const [lay, gf, gsN, upd] = B[i];
+    G.forEach((o, k) => {
+      o.bench.forEach((r, q) => {
+        const on = lay >= 0;
+        r.setAttribute('fill', on ? LC[lay] : '#9aa6b2');
+        r.setAttribute('fill-opacity', on ? (q === k ? 1 : .55) : .08);
+        r.setAttribute('stroke', on ? LC[lay] : '#9aa6b2');
+      });
+      o.gb.forEach(r => r.setAttribute('fill-opacity', gf ? 1 : 0));
+      o.bl.textContent = lay >= 0 ? 'L' + lay : '';
+      o.gs.forEach((r, row) => r.setAttribute('fill-opacity', (gsN === 4 || (gsN === 1 && row === 3)) ? 1 : 0));
+      o.shelf.forEach(row => row.forEach((r, q) => {
+        r.setAttribute('stroke', q === k && upd ? '#ffc400' : r.getAttribute('fill'));
+        r.setAttribute('stroke-width', q === k && upd ? 3 : 1);
+      }));
+    });
+    ev.forEach(e => e.g.classList.toggle('hide', e.sh ? i !== 7 : e.end > TT[i]));
+    lanes.forEach(t => t.textContent = L(t.zh, t.en));
+    legT.textContent = L('AG = All-Gather 借齐参数 · RS = Reduce-Scatter 梯度 · F/B = 前向/反向 · 横轴为示意时间', 'AG = All-Gather params · RS = Reduce-Scatter grads · F/B = forward/backward · time axis is schematic');
+    lanes2.classList.toggle('hide', i !== 7);
+    note.textContent = i === 7 ? L('分块 + 预取：28 个时间单位；只包根：36 个', 'per-block + prefetch: 28 time units; root-only: 36') : (i === 3 ? L('前向：AG 与计算重叠', 'forward: AG overlaps compute') : '');
+  };
+  FA.player('#a1', { steps, render, interval: 3200 });
+}
+</script>
+</body>
+</html>

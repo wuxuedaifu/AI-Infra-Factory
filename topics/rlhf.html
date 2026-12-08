@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RLHF 与 DPO 训练 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .hide,#a2 .hide{opacity:0}
+#a1 .fade,#a2 .fade{transition:opacity .5s}
+#a1 .resp,#a1 .lane,#a2 .bar{transition:width .9s cubic-bezier(.4,.1,.2,1),x .9s,fill .4s}
+#a1 .mdl rect{transition:fill .4s,stroke .4s}
+#a1 .crate{transition:transform .9s cubic-bezier(.4,.1,.2,1),opacity .5s;transform-origin:0 0}
+</style>
+</head>
+<body data-topic="rlhf">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">新产品线上，<b>学徒（Actor）</b>已经会照着订单做件（SFT 之后能回答问题），但做出来的东西“对不对客户胃口”还不行。客户的口味说不清，只能让他们<b>两两比较</b>：“这两件，哪件更好？”工厂把这几万次比较教给一个<b>记分员（Reward Model）</b>，让他能给任意一件成品打一个分。</p>
+    <p class="zh">于是每一轮：学徒先接一批订单<b>做件</b>（生成）；记分员给每件成品<b>打总分</b>；<b>质检员（Critic）</b>在半成品阶段就预估“这件最后大概能得几分”，实际得分减去预估就是“比预期好多少”（优势）；旁边还坐着学徒的<b>原师傅（Reference）</b>，他按老手艺做同样的件，如果学徒的手法偏离师傅太远（KL 太大），就扣分，免得学徒为了讨好记分员学会“钻空子”。最后学徒和质检员按这些分数<b>小步改进手艺</b>（PPO，每次改动幅度有上限）。</p>
+    <p class="en">On a new product line, the <b>apprentice (the Actor)</b> can already make items from orders (after SFT it answers questions), but whether they suit the customers' taste is another matter. Taste is hard to describe, so customers only <b>compare pairs</b>: “which of these two is better?” The factory teaches tens of thousands of such comparisons to a <b>scorekeeper (the Reward Model)</b>, who can then give any finished item a single score.</p>
+    <p class="en">Each round, the apprentice takes a batch of orders and <b>makes the items</b> (generation). The scorekeeper gives each one a <b>total score</b>. The <b>inspector (the Critic)</b> looks at half-made items and predicts what they will score; actual minus predicted is “how much better than expected” (the advantage). The apprentice's <b>original teacher (the Reference)</b> sits nearby: if the apprentice drifts too far from the teacher's way of working (large KL), points are deducted, so the apprentice can't learn to game the scorekeeper. Finally the apprentice and the inspector <b>improve in small steps</b> (PPO caps how much each update can change).</p>
+    <p class="zh">问题在于车间里要同时养<b>四个大师傅</b>，而且“做件 → 打分 → 改进”是<b>串行</b>的：做件阶段是推理（一件一件出货，长短不一），改进阶段是训练。最长的那件没做完，后面所有人都在等。<b>DPO</b> 则是省掉记分员：直接拿“这件比那件好”的对比，让学徒提高好件、降低差件的概率，只需要学徒和原师傅两个人。</p>
+    <p class="en">The catch: the workshop must host <b>four big masters</b> at once, and “make → score → improve” runs <b>in sequence</b>. Making is inference (items come out one token at a time, with very different lengths); improving is training. Until the longest item is finished, everyone downstream waits. <b>DPO</b> drops the scorekeeper: it uses the “this one beats that one” pairs directly, raising the probability of the better item and lowering the worse, with only the apprentice and the teacher.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>RLHF</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">学徒</span><span class="en">Apprentice</span></td><td>Actor <span class="zh">（策略模型）</span><span class="en">(policy)</span></td><td><span class="zh">可训练；既要生成又要训练</span><span class="en">Trainable; both generates and trains</span></td></tr>
+      <tr><td><span class="zh">质检员（预估最终得分）</span><span class="en">Inspector (predicts the final score)</span></td><td>Critic <span class="zh">（价值模型）</span><span class="en">(value model)</span></td><td><span class="zh">可训练；用于算优势 A</span><span class="en">Trainable; used to compute advantage A</span></td></tr>
+      <tr><td><span class="zh">记分员</span><span class="en">Scorekeeper</span></td><td>Reward Model</td><td><span class="zh">冻结；每个回答输出一个标量分</span><span class="en">Frozen; one scalar per response</span></td></tr>
+      <tr><td><span class="zh">原师傅</span><span class="en">Original teacher</span></td><td>Reference <span class="zh">（SFT 副本）</span><span class="en">(SFT copy)</span></td><td><span class="zh">冻结；KL 惩罚的基准</span><span class="en">Frozen; anchor for the KL penalty</span></td></tr>
+      <tr><td><span class="zh">客户两两比较</span><span class="en">Customers compare pairs</span></td><td><span class="zh">偏好数据 (x, y<sub>w</sub>, y<sub>l</sub>)</span><span class="en">Preference data (x, y<sub>w</sub>, y<sub>l</sub>)</span></td><td><span class="zh">RLHF 的“燃料”，如 HH-RLHF</span><span class="en">The fuel of RLHF, e.g. HH-RLHF</span></td></tr>
+      <tr><td><span class="zh">做件 → 打分 → 改进</span><span class="en">Make → score → improve</span></td><td>Generation → Scoring → Training</td><td><span class="zh">三段串行，段间有屏障</span><span class="en">Three serial stages with barriers between them</span></td></tr>
+      <tr><td><span class="zh">长件拖住全组</span><span class="en">One long item holds up the crew</span></td><td><span class="zh">生成长尾</span><span class="en">Generation long tail</span></td><td><span class="zh">GPU 等最长的回答，利用率低</span><span class="en">GPUs wait for the longest response</span></td></tr>
+      <tr><td><span class="zh">每次改手艺有上限</span><span class="en">Capped change per update</span></td><td>PPO clip (ε ≈ 0.2)</td><td><span class="zh">防止一步改崩</span><span class="en">Prevents one update from breaking the policy</span></td></tr>
+      <tr><td><span class="zh">不请记分员，直接学对比</span><span class="en">No scorekeeper, learn from pairs</span></td><td>DPO</td><td><span class="zh">2 个模型、1 个阶段、离线数据</span><span class="en">2 models, 1 stage, offline data</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 1：PPO 的一轮“做件—打分—改进”</span><span class="en">Animation 1: one PPO round of make, score, improve</span></h2>
+  <p class="zh">左边是订单和学徒，中间是三位“评委”，右边是经验货架；底部是这一轮 4 条生成通道（GPU 槽位）的时间线。</p>
+  <p class="en">Left: orders and the apprentice. Middle: the three “judges”. Right: the experience shelf. Bottom: the timeline of 4 generation lanes (GPU slots) for this round.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 440" role="img" aria-label="PPO RLHF loop animation">
+      <defs>
+        <marker id="rlah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#57534e"/></marker>
+        <pattern id="rlh" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" fill="#f1f1ef"/><line x1="0" y1="0" x2="0" y2="6" stroke="#9aa6b2" stroke-width="3"/></pattern>
+      </defs>
+      <g id="orders"></g>
+      <g id="models"></g>
+      <g id="resps"></g>
+      <g id="links"></g>
+      <g id="shelf"></g>
+      <g id="gantt"></g>
+      <text id="note" x="450" y="300" text-anchor="middle" font-size="14" font-weight="700" fill="#be123c"></text>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 2：DPO 只看“好件 vs 差件”</span><span class="en">Animation 2: DPO only looks at “better vs worse”</span></h2>
+  <div class="anim" id="a2"><div class="stage">
+    <svg viewBox="0 0 900 300" role="img" aria-label="DPO animation">
+      <g id="dpo"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <h3><span class="zh">RLHF 三阶段</span><span class="en">The three stages of RLHF</span></h3>
+  <ol class="zh">
+    <li><b>SFT</b>：用高质量“问题—答案”对微调预训练模型，从“续写文本”变成“回答问题”。</li>
+    <li><b>奖励模型（RM）</b>：标注者对同一问题的多个回答两两比较；RM 通常从 SFT 模型初始化，把词表输出头换成标量头（InstructGPT 中 Critic 又从 RM 初始化）。损失让好回答分数高于差回答。</li>
+    <li><b>RL 微调</b>：用 PPO 以 RM 分数为目标继续微调 SFT 模型，同时用 KL 惩罚约束它别离 SFT 太远。</li>
+  </ol>
+  <ol class="en">
+    <li><b>SFT</b>: fine-tune the pretrained model on curated question–answer pairs so it answers instead of merely continuing text.</li>
+    <li><b>Reward model (RM)</b>: annotators compare pairs of answers to the same prompt; the RM usually starts from the SFT model with the vocabulary head swapped for a scalar head (in InstructGPT the Critic is in turn initialized from the RM). Its loss pushes better answers above worse ones.</li>
+    <li><b>RL fine-tuning</b>: PPO keeps tuning the SFT model to maximise the RM score, with a KL penalty that keeps it close to SFT.</li>
+  </ol>
+  <div class="formula">L_RM = −log σ( r(x, y_w) − r(x, y_l) )</div>
+
+  <h3><span class="zh">PPO 的目标</span><span class="en">The PPO objective</span></h3>
+  <p class="zh">每个 token 的奖励 = 最后一个 token 拿到的 RM 分 − β × 每个 token 的 KL 项；优势 A 用 GAE 由奖励和 Critic 的价值估计算出；再用裁剪的目标更新 Actor，用价值回归更新 Critic。同一批经验通常训练几个 epoch（常见 1–4）（分 mini-batch），提高样本效率，靠裁剪保证不越界。</p>
+  <p class="en">Per-token reward = the RM score (given at the last token) − β × a per-token KL term. The advantage A comes from rewards and the Critic's values via GAE. The Actor is updated with the clipped objective and the Critic with value regression. Each batch of experience is reused for a few epochs (commonly 1–4) in mini-batches for sample efficiency, and clipping keeps updates in bounds.</p>
+  <div class="formula">R(x, y) = r_φ(x, y) − β · log( π_θ(y|x) / π_ref(y|x) )</div>
+  <div class="formula">L_clip = E[ min( ρ_t·A_t , clip(ρ_t, 1−ε, 1+ε)·A_t ) ],　ρ_t = π_θ(a_t|s_t) / π_old(a_t|s_t),　ε ≈ 0.2</div>
+
+  <h3><span class="zh">四个模型和它们的状态</span><span class="en">The four models and their state</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">模型</span><span class="en">Model</span></th><th><span class="zh">作用</span><span class="en">Role</span></th><th><span class="zh">状态</span><span class="en">State</span></th><th><span class="zh">要做的计算</span><span class="en">Work it does</span></th></tr></thead>
+    <tbody>
+      <tr><td>Actor</td><td><span class="zh">生成回答，是被训练的目标</span><span class="en">Generates; the model being trained</span></td><td><span class="zh">训练（参数+梯度+优化器）</span><span class="en">Training (weights + grads + optimizer)</span></td><td><span class="zh">生成（decode）+ 前向反向</span><span class="en">Generation (decode) + fwd/bwd</span></td></tr>
+      <tr><td>Critic</td><td><span class="zh">估计状态价值 V(s)</span><span class="en">Estimates state value V(s)</span></td><td><span class="zh">训练</span><span class="en">Training</span></td><td><span class="zh">前向 + 前向反向</span><span class="en">Forward + fwd/bwd</span></td></tr>
+      <tr><td>Reward</td><td><span class="zh">给整段回答打分</span><span class="en">Scores the whole response</span></td><td><span class="zh">冻结（只推理）</span><span class="en">Frozen (inference)</span></td><td><span class="zh">前向</span><span class="en">Forward</span></td></tr>
+      <tr><td>Reference</td><td><span class="zh">KL 基准</span><span class="en">KL anchor</span></td><td><span class="zh">冻结（只推理）</span><span class="en">Frozen (inference)</span></td><td><span class="zh">前向（算 log-prob）</span><span class="en">Forward (log-probs)</span></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">Actor 与 Reference 初始时完全相同；Critic 与 Reward 结构可相同但用途不同。70B 模型仅四份 BF16 参数就要 4 × 70B × 2 B ≈ <b>560 GB</b>，远超单卡，必须 TP/PP + ZeRO 分布式部署。</p>
+  <p class="en">The Actor and Reference start identical; the Critic and Reward can share an architecture but serve different purposes. For a 70B model, four BF16 copies of the weights alone take 4 × 70B × 2 B ≈ <b>560 GB</b>, far beyond one GPU, so TP/PP and ZeRO are mandatory.</p>
+
+  <h3><span class="zh">三大系统挑战与对策</span><span class="en">Three system challenges and the fixes</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">挑战</span><span class="en">Challenge</span></th><th><span class="zh">原因</span><span class="en">Cause</span></th><th><span class="zh">常见对策</span><span class="en">Common fixes</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">生成长尾</span><span class="en">Generation long tail</span></td><td><span class="zh">回答长度差异巨大，GPU 等最长的那条</span><span class="en">Response lengths vary wildly; GPUs wait for the longest</span></td><td><span class="zh">用 vLLM 等推理引擎（continuous batching）做生成；限制最大长度；把超长样本留到下一轮继续生成（部分 rollout，带来轻微 off-policy）</span><span class="en">Generate with an inference engine such as vLLM (continuous batching); cap the max length; carry very long samples over to the next round (partial rollouts, slightly off-policy)</span></td></tr>
+      <tr><td><span class="zh">阶段气泡</span><span class="en">Stage bubbles</span></td><td><span class="zh">生成→评分→训练有数据和权重依赖，上游没完下游空等</span><span class="en">Data and weight dependencies between stages; downstream idles</span></td><td><span class="zh">按样本流水：先生成完的样本立刻去打分、进入训练队列；或异步 RL：生成用上一版权重，与训练并行（以少量 off-policy 换利用率）</span><span class="en">Pipeline by sample: finished samples go straight to scoring and the training queue; or asynchronous RL: generate with the previous weights while training runs (trading a little off-policyness for utilization)</span></td></tr>
+      <tr><td><span class="zh">四模型调度</span><span class="en">Scheduling four models</span></td><td><span class="zh">四个模型共置在同一组 GPU 上，模型一大显存就不够</span><span class="en">Co-locating all four models on one GPU group runs out of memory as models grow</span></td><td><span class="zh">分离部署：例如 OpenRLHF 用 Ray 把生成放到 vLLM 引擎、训练放到 DeepSpeed，各自用最合适的并行方式；代价是跨组通信与每轮权重同步</span><span class="en">Decoupled placement: e.g. OpenRLHF uses Ray to run generation on vLLM engines and training on DeepSpeed, each with its best parallel layout; the cost is cross-group traffic and weight sync every round</span></td></tr>
+    </tbody>
+  </table></div>
+
+  <h3>DPO</h3>
+  <p class="zh">DPO 利用一个闭式关系：KL 约束下的最优策略 π* ∝ π_ref · exp(r / β)，所以奖励可以写成策略的函数 r = β·log(π/π_ref) + 常数。代入 RM 的对比损失，就得到只依赖策略和参考模型的单阶段损失，不需要显式 RM，也不需要 PPO 的采样循环。</p>
+  <p class="en">DPO uses a closed-form fact: under the KL constraint the optimal policy is π* ∝ π_ref · exp(r / β), so the reward can be written as a function of the policy, r = β·log(π/π_ref) + const. Plug that into the RM's pairwise loss and you get a single-stage loss that needs only the policy and the reference: no explicit RM and no PPO sampling loop.</p>
+  <div class="formula">L_DPO = −log σ( β·[ log π_θ(y_w|x)/π_ref(y_w|x) − log π_θ(y_l|x)/π_ref(y_l|x) ] )</div>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">维度</span><span class="en">Aspect</span></th><th>PPO-RLHF</th><th>DPO</th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">模型数</span><span class="en">Models</span></td><td>4 (Actor, Critic, Reference, Reward)</td><td>2 (Policy, Reference)</td></tr>
+      <tr><td><span class="zh">阶段</span><span class="en">Stages</span></td><td><span class="zh">2（训 RM + RL）</span><span class="en">2 (train RM + RL)</span></td><td><span class="zh">1（直接优化）</span><span class="en">1 (direct)</span></td></tr>
+      <tr><td><span class="zh">实现复杂度 / 稳定性</span><span class="en">Complexity / stability</span></td><td><span class="zh">高 / 需精细调参</span><span class="en">High / needs careful tuning</span></td><td><span class="zh">低 / 相对稳定</span><span class="en">Low / fairly stable</span></td></tr>
+      <tr><td><span class="zh">数据</span><span class="en">Data</span></td><td><span class="zh">可在线采集（生成→打分→训练）</span><span class="en">Can collect online (generate → score → train)</span></td><td><span class="zh">主要依赖离线偏好对</span><span class="en">Mostly offline preference pairs</span></td></tr>
+      <tr><td><span class="zh">系统负载</span><span class="en">System load</span></td><td><span class="zh">推理 + 训练混合</span><span class="en">Mixed inference + training</span></td><td><span class="zh">像普通 SFT（多一次参考前向）</span><span class="en">Like SFT (plus one reference forward)</span></td></tr>
+    </tbody>
+  </table></div>
+  <div class="callout note"><b><span class="zh">补充</span><span class="en">Side note</span></b><span class="zh">GRPO（DeepSeekMath / R1 使用）去掉了 Critic：对同一 prompt 采样一组回答，用组内平均分作为基线算优势，进一步省显存，但生成量更大、长尾问题更突出。</span><span class="en">GRPO (used by DeepSeekMath / R1) drops the Critic: it samples a group of answers per prompt and uses the group's mean score as the baseline, saving memory but generating even more and making the long tail worse.</span></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：7B 模型做 PPO 和 DPO 要多少显存</span><span class="en">Example: memory for PPO vs DPO on a 7B model</span></h2>
+  <p class="zh">按混合精度 AdamW 每参数约 16 字节（BF16 参数 2 + 梯度 2 + FP32 主权重 4 + Adam m、v 各 4）算训练态，冻结模型只算 BF16 参数 2 字节：</p>
+  <p class="en">Use ~16 bytes per parameter for a model in mixed-precision AdamW training (BF16 weights 2 + grads 2 + FP32 master 4 + Adam m and v 4 each) and 2 bytes per parameter for a frozen BF16 model:</p>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">模型</span><span class="en">Model</span></th><th><span class="zh">状态</span><span class="en">State</span></th><th class="num">PPO</th><th class="num">DPO</th></tr></thead>
+    <tbody>
+      <tr><td>Actor / Policy 7B</td><td><span class="zh">训练</span><span class="en">train</span></td><td class="num">7B × 16 = 112 GB</td><td class="num">112 GB</td></tr>
+      <tr><td>Critic 7B</td><td><span class="zh">训练</span><span class="en">train</span></td><td class="num">112 GB</td><td class="num">—</td></tr>
+      <tr><td>Reference 7B</td><td><span class="zh">冻结</span><span class="en">frozen</span></td><td class="num">14 GB</td><td class="num">14 GB</td></tr>
+      <tr><td>Reward 7B</td><td><span class="zh">冻结</span><span class="en">frozen</span></td><td class="num">14 GB</td><td class="num">—</td></tr>
+      <tr><td><b><span class="zh">静态合计</span><span class="en">Static total</span></b></td><td></td><td class="num"><b>252 GB</b></td><td class="num"><b>126 GB</b></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">PPO 还要再加：训练时的激活、生成时的 KV Cache（推理引擎通常要预留大块显存）、生成引擎里的一份 Actor 权重副本。所以 7B 的 PPO 在 8×80GB 上也需要 ZeRO-3 分片或分离部署；DPO 的静态需求只有一半左右，接近普通 SFT。</p>
+  <p class="en">PPO also needs activations for training, KV cache for generation (inference engines usually reserve a big chunk of memory), and a copy of the Actor weights inside the generation engine. So 7B PPO needs ZeRO-3 sharding or decoupled placement even on 8×80 GB; DPO needs about half the static memory, close to plain SFT.</p>
+  <pre><code># One PPO iteration (pseudo-code)
+prompts   = sample(prompt_dataset)
+responses = actor_engine.generate(prompts)               # vLLM: decode, long tail
+with torch.no_grad():
+    logp_old = actor.logprobs(prompts, responses)
+    logp_ref = reference.logprobs(prompts, responses)
+    score    = reward_model(prompts, responses)          # one scalar per response
+    values   = critic(prompts, responses)                # one value per token
+rewards = -beta * (logp_old - logp_ref); rewards[:, -1] += score
+adv, returns = gae(rewards, values, gamma=1.0, lam=0.95)
+for epoch in range(4):                                   # reuse the experience
+    for mb in minibatches(prompts, responses, adv, returns, logp_old):
+        ratio = (actor.logprobs(mb) - mb.logp_old).exp()
+        loss_pi = -torch.min(ratio * mb.adv, ratio.clamp(0.8, 1.2) * mb.adv).mean()
+        loss_v  = (critic(mb) - mb.returns).pow(2).mean()
+        (loss_pi + 0.5 * loss_v).backward(); opt.step(); opt.zero_grad()
+actor_engine.load_weights(actor.state_dict())            # sync to the generator</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>把 RLHF 当成普通训练来优化。</b>它是推理（生成）+ 训练的混合负载，生成往往占大头，要用推理优化（continuous batching、KV Cache）去解决。</li>
+    <li><b>忽略 KL 惩罚。</b>没有 KL 约束，Actor 会学会“讨好” RM 的漏洞（reward hacking），分数涨、质量降。</li>
+    <li><b>以为 DPO 全面取代 PPO。</b>DPO 简单稳定，但依赖离线数据；PPO 能在线采样新数据，这是在线 RL 仍被广泛使用的原因之一。</li>
+    <li><b>忘了权重同步成本。</b>分离部署时每轮都要把新 Actor 权重送到生成引擎，70B 级别是上百 GB 的搬运。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Optimizing RLHF like ordinary training.</b> It's a mix of inference (generation) and training, and generation often dominates; inference tricks (continuous batching, KV cache) are what help.</li>
+    <li><b>Ignoring the KL penalty.</b> Without it the Actor learns to exploit the RM's blind spots (reward hacking): scores go up, quality goes down.</li>
+    <li><b>Thinking DPO fully replaces PPO.</b> DPO is simple and stable but relies on offline data; PPO can sample fresh data online, one reason online RL is still widely used.</li>
+    <li><b>Forgetting weight-sync cost.</b> With decoupled placement, new Actor weights must reach the generation engine every round: 100+ GB of traffic at 70B scale.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：PPO 为什么需要四个模型？各自是否训练？</span><span class="en">Interview: why does PPO need four models, and which ones train?</span></summary><div>
+    <p class="zh">Actor 生成并被优化（训练）；Critic 估计价值以计算优势、降低方差（训练）；Reward 按人类偏好给回答打分（冻结）；Reference 是 SFT 副本，用于 KL 惩罚防止偏离（冻结）。所以显存上是两个训练态 + 两个推理态模型，70B 规模仅参数就约 560 GB。</p>
+    <p class="en">The Actor generates and is optimized (trains); the Critic estimates values to compute advantages and cut variance (trains); the Reward model scores answers by human preference (frozen); the Reference is an SFT copy used for the KL penalty (frozen). Memory-wise that's two training-state models plus two inference-state models: about 560 GB of weights alone at 70B.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：RLHF 训练为什么 GPU 利用率低？怎么优化？</span><span class="en">Interview: why is GPU utilization low in RLHF, and how do you fix it?</span></summary><div>
+    <p class="zh">三个原因：生成阶段长尾（等最长回答）、生成/评分/训练三阶段串行产生气泡、四模型共置导致显存紧张只能用小 batch。对策：用 vLLM 等推理引擎生成；分离部署（如 OpenRLHF + Ray）让生成和训练各用最合适的并行方式；按样本流水、异步 RL 让各阶段重叠；把超长生成留到下一轮；必要时考虑 DPO 或去掉 Critic 的方法降低负载。</p>
+    <p class="en">Three causes: the generation long tail (waiting for the longest answer), bubbles from the serial generate/score/train stages, and co-located models squeezing memory so batches stay small. Fixes: generate with an inference engine like vLLM; decouple placement (e.g. OpenRLHF + Ray) so generation and training each use their best parallel layout; per-sample pipelining or asynchronous RL to overlap the stages; carry very long generations over to the next round; and where it fits, DPO or critic-free methods to cut the load.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：DPO 和 PPO 怎么选？</span><span class="en">Interview: DPO or PPO?</span></summary><div>
+    <p class="zh">偏好数据固定、资源有限、要快速稳定出结果：DPO（2 个模型、1 阶段，近似 SFT 成本）。需要在线探索、持续用新样本改进、或奖励来自规则/验证器（如数学、代码）：PPO 类在线方法。工程上 OpenRLHF 等框架两者都支持，常见做法是先 DPO 快速对齐，再用在线 RL 精修。</p>
+    <p class="en">Fixed preference data, limited resources, need a fast stable result: DPO (2 models, 1 stage, about SFT cost). Need online exploration, continual improvement on fresh samples, or rewards from rules/verifiers (math, code): online PPO-style methods. Frameworks like OpenRLHF support both; a common recipe is DPO for quick alignment, then online RL for refinement.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">PPO：学徒做件、记分员打分、质检员估分、原师傅拉住别跑偏，四个人串行忙，最长的那件拖住全场；DPO：只拿“好件 vs 差件”教学徒，两个人就够。</p>
+  <p class="en">PPO: the apprentice makes, the scorekeeper scores, the inspector predicts, the teacher keeps him from drifting; four people in sequence, held up by the longest item. DPO: teach from “better vs worse” pairs, and two people are enough.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="llm-training-basics,inference-arch,continuous-batching,kv-cache,zero,pipeline-parallel,hybrid-parallel"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://arxiv.org/abs/2203.02155">Training language models to follow instructions with human feedback (InstructGPT)</a> — Ouyang et al., OpenAI, 2022</li><li><a href="https://arxiv.org/abs/1707.06347">Proximal Policy Optimization Algorithms</a> — Schulman et al., 2017</li><li><a href="https://arxiv.org/abs/2305.18290">Direct Preference Optimization: Your Language Model is Secretly a Reward Model</a> — Rafailov et al., 2023</li><li><a href="https://arxiv.org/abs/2402.03300">DeepSeekMath (introduces GRPO)</a> — Shao et al., DeepSeek, 2024</li><li>High-Dimensional Continuous Control Using Generalized Advantage Estimation — Schulman et al., 2015</li><li><a href="https://github.com/OpenRLHF/OpenRLHF">OpenRLHF</a> — open-source RLHF framework (Ray + vLLM + DeepSpeed)</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const $ = id => document.getElementById(id);
+  // orders tray
+  const og = $('orders');
+  S('rect', { x: 16, y: 40, width: 92, height: 196, rx: 8, fill: 'none', stroke: 'currentColor', opacity: .35, 'stroke-dasharray': '5 4' }, og);
+  S('text', { x: 62, y: 32, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: 'prompts' }, og);
+  const slips = [0, 1, 2, 3].map(k => {
+    const g = S('g', { class: 'crate' }, og);
+    S('rect', { x: 0, y: 0, width: 64, height: 34, rx: 3, fill: '#fff8d6', stroke: '#1b2026' }, g);
+    S('text', { x: 32, y: 22, 'text-anchor': 'middle', 'font-size': 12, fill: '#1b2026', text: 'x' + (k + 1) }, g);
+    return g;
+  });
+  // models
+  const mg = $('models');
+  const model = (x, y, w, name, col, trainable) => {
+    const g = S('g', { class: 'mdl' }, mg);
+    const r = S('rect', { x, y, width: w, height: 58, rx: 10, fill: 'none', stroke: col, 'stroke-width': 2.5 }, g);
+    S('circle', { cx: x + 24, cy: y + 22, r: 11, fill: col }, g);
+    S('rect', { x: x + 12, y: y + 34, width: 24, height: 16, rx: 6, fill: col }, g);
+    const t1 = S('text', { x: x + 46, y: y + 25, 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: name }, g);
+    const t2 = S('text', { x: x + 46, y: y + 44, 'font-size': 12, fill: 'currentColor', text: '' }, g);
+    const tag = S('text', { x: x + w - 8, y: y + 16, 'text-anchor': 'end', 'font-size': 11, 'font-weight': 700, fill: trainable ? '#15803d' : '#9aa6b2', text: trainable ? 'train' : 'frozen' }, g);
+    return { r, t2, col };
+  };
+  const M = {
+    actor: model(130, 40, 200, 'Actor', '#be123c', true),
+    ref: model(420, 34, 210, 'Reference', '#57534e', false),
+    rm: model(420, 104, 210, 'Reward', '#c2410c', false),
+    critic: model(420, 174, 210, 'Critic', '#1d5fd6', true)
+  };
+  const roleTxt = { actor: ['学徒', 'apprentice'], ref: ['原师傅', 'original teacher'], rm: ['记分员', 'scorekeeper'], critic: ['质检员', 'inspector'] };
+  // responses (items being built token by token)
+  const rg = $('resps');
+  const finalLen = [150, 100, 270, 70];
+  S('text', { x: 130, y: 120, 'font-size': 12, fill: 'currentColor', text: 'responses y (tokens →)' }, rg);
+  const resp = finalLen.map((L, k) => {
+    S('rect', { x: 130, y: 128 + k * 26, width: 270, height: 18, fill: 'none', stroke: 'currentColor', opacity: .15 }, rg);
+    return S('rect', { class: 'resp', x: 130, y: 128 + k * 26, width: 0, height: 18, rx: 2, fill: '#be123c', opacity: .75 }, rg);
+  });
+  // links
+  const lg = $('links');
+  const link = (d, col) => S('path', { d, fill: 'none', stroke: col || '#57534e', 'stroke-width': 2, 'marker-end': 'url(#rlah)', class: 'fade' }, lg);
+  const L = {
+    toActor: link('M108 110 C 118 100, 120 80, 128 72'),
+    toRef: link('M402 150 C 410 110, 410 70, 418 62'),
+    toRm: link('M402 160 C 410 150, 410 135, 418 132'),
+    toCr: link('M402 170 C 410 190, 410 200, 418 202'),
+    outRef: link('M632 62 C 660 62, 670 90, 690 96'),
+    outRm: link('M632 132 C 660 132, 670 125, 690 124'),
+    outCr: link('M632 202 C 660 202, 670 165, 690 156'),
+    upd: link('M770 66 C 720 6, 420 4, 300 38', '#15803d'),
+    updC: link('M720 240 C 700 262, 660 250, 632 222', '#15803d')
+  };
+  const labelOut = S('text', { x: 640, y: 50, 'font-size': 12, fill: 'currentColor', class: 'fade', text: 'log π_ref · r · V' }, lg);
+  // shelf
+  const sg = $('shelf');
+  S('rect', { x: 690, y: 70, width: 190, height: 170, rx: 6, fill: 'none', stroke: 'currentColor', opacity: .4 }, sg);
+  [118, 166, 214].forEach(y => S('line', { x1: 690, x2: 880, y1: y + 10, y2: y + 10, stroke: 'currentColor', opacity: .4 }, sg));
+  const shelfT = S('text', { x: 785, y: 62, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: '' }, sg);
+  const crates = [];
+  for (let k = 0; k < 8; k++) {
+    const g = S('g', { class: 'crate' }, sg);
+    S('rect', { x: 0, y: 0, width: 38, height: 30, rx: 3, fill: '#c9a46a', stroke: '#22313f' }, g);
+    S('text', { x: 19, y: 20, 'text-anchor': 'middle', 'font-size': 11, fill: '#1b2026', text: ['A', 'R', 'V', 'lp'][k % 4] }, g);
+    crates.push(g);
+  }
+  const formula = S('text', { x: 450, y: 272, 'text-anchor': 'middle', 'font-size': 14, 'font-weight': 700, fill: '#1d5fd6', class: 'fade', text: '' }, sg);
+  // gantt
+  const gg = $('gantt');
+  const G0 = 130, GW = 740, GY = 318;
+  const phases = [['生成 Generation', 'Generation', 0, 0.55, '#be123c'], ['评分 Scoring', 'Scoring', 0.55, 0.72, '#c2410c'], ['训练 Training', 'Training', 0.72, 1, '#15803d']];
+  const phT = phases.map(p => S('text', { x: G0 + GW * (p[2] + p[3]) / 2, y: GY - 6, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: p[4], text: '' }, gg));
+  const lanes = [], idle = [], tail = [];
+  const fin = [0.30, 0.20, 0.55, 0.14];
+  for (let k = 0; k < 4; k++) {
+    S('text', { x: G0 - 8, y: GY + 13 + k * 22, 'text-anchor': 'end', 'font-size': 12, fill: 'currentColor', text: 'GPU slot ' + k }, gg);
+    idle.push(S('rect', { class: 'lane', x: G0, y: GY + 2 + k * 22, width: 0, height: 16, fill: 'url(#rlh)' }, gg));
+    lanes.push(S('rect', { class: 'lane', x: G0, y: GY + 2 + k * 22, width: 0, height: 16, fill: '#be123c', opacity: .8 }, gg));
+    tail.push([S('rect', { class: 'lane', x: G0 + GW * 0.55, y: GY + 2 + k * 22, width: 0, height: 16, fill: '#c2410c', opacity: .8 }, gg),
+               S('rect', { class: 'lane', x: G0 + GW * 0.72, y: GY + 2 + k * 22, width: 0, height: 16, fill: '#15803d', opacity: .8 }, gg)]);
+  }
+  const idleT = S('text', { x: G0 + GW * 0.38, y: GY + 106, 'text-anchor': 'middle', 'font-size': 12, fill: '#57534e', class: 'fade', text: '' }, gg);
+  const note = $('note');
+  const shelfPos = k => [698 + (k % 4) * 45, 84 + Math.floor(k / 4) * 48];
+
+  const steps = [
+    { zh: '车间里同时坐着四个大模型：学徒 Actor 和质检员 Critic 要训练；记分员 Reward 和原师傅 Reference 冻结。70B 时光参数就 4 × 70B × 2 B ≈ 560 GB。', en: 'Four big models share the workshop: the apprentice (Actor) and inspector (Critic) train; the scorekeeper (Reward) and original teacher (Reference) are frozen. At 70B, the weights alone are 4 × 70B × 2 B ≈ 560 GB.' },
+    { zh: '做件（Generation）：一批订单 x 交给学徒，学徒逐 token 生成回答 y。这一段本质是推理（decode），由 vLLM 这类引擎来跑。', en: 'Make (generation): a batch of prompts x goes to the apprentice, who generates answers y token by token. This part is really inference (decode), run by an engine like vLLM.' },
+    { zh: '长尾：3 条回答已经做完，第 3 号槽位的长回答还在生成。做完的槽位只能空等（灰色斜纹）——这就是 RLHF GPU 利用率低的首要原因。', en: 'Long tail: three answers are done, but slot 2\'s long answer is still generating. Finished slots can only wait (grey hatching). This is the main reason RLHF has low GPU utilization.' },
+    { zh: '评分（Scoring）：把 (x, y) 送给三位评委。原师傅算 log π_ref（用于 KL），记分员给整段一个分 r，质检员给每个 token 一个价值估计 V。', en: 'Score: send (x, y) to the three judges. The teacher computes log π_ref (for KL), the scorekeeper gives one score r for the whole answer, and the inspector gives a value estimate V per token.' },
+    { zh: '算奖励和优势：奖励 = r − β·KL（偏离师傅越远扣得越多）；优势 A 用 GAE 由奖励和 V 算出，意思是“比质检员预期好多少”。', en: 'Compute reward and advantage: reward = r − β·KL (drift from the teacher costs points); advantage A comes from rewards and V via GAE: “how much better than the inspector expected”.' },
+    { zh: '把 (log-prob, 奖励, 价值, 优势) 打包成“经验”放上货架（experience buffer）。', en: 'Pack (log-probs, rewards, values, advantages) into “experience” and put it on the shelf (the experience buffer).' },
+    { zh: '改进（Training）：从货架取 mini-batch，用 PPO 裁剪目标更新学徒、用价值回归更新质检员，同一批经验重复几个 epoch；比例 ρ 被限制在 [0.8, 1.2]。', en: 'Improve (training): take mini-batches from the shelf, update the apprentice with the clipped PPO objective and the inspector with value regression, reusing the batch for a few epochs; the ratio ρ is clipped to [0.8, 1.2].' },
+    { zh: '把新的学徒权重同步回生成引擎，开始下一轮。三段串行、段间有屏障；按样本流水或异步 RL 能让各段重叠，分离部署把生成和训练放到不同 GPU 组。', en: 'Sync the new apprentice weights back to the generation engine and start the next round. The three stages are serial with barriers; per-sample pipelining or asynchronous RL overlaps them, and decoupled placement puts generation and training on different GPU groups.' }
+  ];
+  const render = i => {
+    const en = FA.lang() === 'en' ? 1 : 0;
+    const active = [['actor', 'ref', 'rm', 'critic'], ['actor'], ['actor'], ['ref', 'rm', 'critic'], [], [], ['actor', 'critic'], ['actor']][i];
+    Object.keys(M).forEach(k => {
+      const m = M[k], on = active.includes(k);
+      m.r.setAttribute('fill', on ? m.col : 'none'); m.r.setAttribute('fill-opacity', on ? .14 : 0);
+      m.r.setAttribute('stroke-width', on ? 3.5 : 2);
+      m.t2.textContent = roleTxt[k][en];
+    });
+    shelfT.textContent = en ? 'experience buffer' : '经验货架';
+    phT.forEach((t, k) => t.textContent = en ? phases[k][1] : phases[k][0].split(' ')[0]);
+    // order slips
+    slips.forEach((s, k) => {
+      const atActor = i >= 1;
+      s.style.transform = atActor ? `translate(${140 + k * 4}px,${46 + k * 3}px) scale(.0001)` : `translate(30px,${52 + k * 44}px)`;
+      s.style.opacity = atActor ? 0 : 1;
+    });
+    // responses
+    resp.forEach((r, k) => {
+      let w = 0;
+      if (i === 1) w = Math.min(finalLen[k], 60);
+      else if (i === 2) w = k === 2 ? 200 : finalLen[k];
+      else if (i >= 3) w = finalLen[k];
+      r.setAttribute('width', w);
+      r.setAttribute('fill', i >= 3 ? '#57534e' : '#be123c');
+    });
+    // links
+    L.toActor.classList.toggle('hide', i !== 1);
+    ['toRef', 'toRm', 'toCr', 'outRef', 'outRm', 'outCr'].forEach(k => L[k].classList.toggle('hide', !(i === 3 || i === 4)));
+    labelOut.classList.toggle('hide', !(i === 3 || i === 4));
+    L.upd.classList.toggle('hide', !(i === 6 || i === 7)); L.updC.classList.toggle('hide', i !== 6);
+    // shelf crates
+    crates.forEach((c, k) => {
+      const [x, y] = shelfPos(k);
+      const on = i >= 5 && i <= 6;
+      c.style.transform = on ? `translate(${x}px,${y}px)` : `translate(640px,${y}px)`;
+      c.style.opacity = on ? (i === 6 && k >= 4 ? .35 : 1) : 0;
+    });
+    formula.classList.toggle('hide', !(i === 4 || i === 6));
+    formula.textContent = i === 4 ? 'reward = r − β·log(π/π_ref)     A = GAE(reward, V)' : 'L = −min(ρ·A, clip(ρ, 0.8, 1.2)·A),  epochs = 1–4';
+    // gantt
+    const gEnd = i === 1 ? 0.14 : i === 2 ? 0.42 : i >= 3 ? 0.55 : 0;
+    lanes.forEach((l, k) => l.setAttribute('width', GW * Math.min(fin[k], gEnd)));
+    idle.forEach((l, k) => l.setAttribute('width', i >= 2 ? GW * Math.max(0, gEnd - fin[k]) : 0));
+    idle.forEach((l, k) => l.setAttribute('x', G0 + GW * fin[k]));
+    tail.forEach(([s, t]) => { s.setAttribute('width', i >= 3 ? GW * 0.17 : 0); t.setAttribute('width', i >= 6 ? GW * 0.28 : 0); });
+    idleT.classList.toggle('hide', !(i === 2 || i === 3));
+    idleT.textContent = en ? 'idle: waiting for the longest answer' : '空等：所有槽位都在等最长的那条回答';
+    note.textContent = i === 0 ? '4 × 70B × 2 B ≈ 560 GB' : (i === 7 ? (en ? 'sync weights → generation engine → next round' : '权重同步 → 生成引擎 → 下一轮') : '');
+    note.setAttribute('y', i === 0 ? 290 : 290);
+  };
+  FA.player('#a1', { steps, render, interval: 3200 });
+
+  // ---------- DPO ----------
+  const dg = $('dpo');
+  S('rect', { x: 20, y: 30, width: 170, height: 40, rx: 4, fill: '#fff8d6', stroke: '#1b2026' }, dg);
+  S('text', { x: 105, y: 55, 'text-anchor': 'middle', 'font-size': 13, fill: '#1b2026', text: 'prompt x' }, dg);
+  const item = (y, col, mark) => {
+    const g = S('g', {}, dg);
+    S('rect', { x: 20, y, width: 170, height: 40, rx: 4, fill: col, opacity: .15, stroke: col, 'stroke-width': 2 }, g);
+    S('text', { x: 36, y: y + 26, 'font-size': 14, 'font-weight': 700, fill: col, text: mark }, g);
+    return g;
+  };
+  item(100, '#15803d', '✓ y_w (chosen)'); item(160, '#d93a1f', '✗ y_l (rejected)');
+  const mdl2 = (y, name, col, tag) => {
+    const r = S('rect', { x: 260, y, width: 200, height: 52, rx: 10, fill: 'none', stroke: col, 'stroke-width': 2.5 }, dg);
+    S('text', { x: 278, y: y + 22, 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: name }, dg);
+    S('text', { x: 450, y: y + 16, 'text-anchor': 'end', 'font-size': 11, 'font-weight': 700, fill: tag === 'train' ? '#15803d' : '#9aa6b2', text: tag }, dg);
+    const sub = S('text', { x: 278, y: y + 42, 'font-size': 12, fill: 'currentColor', text: '' }, dg);
+    return { r, sub, col };
+  };
+  const P = mdl2(70, 'Policy π_θ', '#be123c', 'train'), R = mdl2(150, 'Reference π_ref', '#57534e', 'frozen');
+  const dl = [S('path', { d: 'M192 120 C 220 120, 230 96, 258 96', fill: 'none', stroke: '#57534e', 'stroke-width': 2, class: 'fade' }, dg),
+              S('path', { d: 'M192 180 C 220 180, 230 176, 258 176', fill: 'none', stroke: '#57534e', 'stroke-width': 2, class: 'fade' }, dg)];
+  const AX = 780;
+  S('line', { x1: AX, x2: AX, y1: 60, y2: 210, stroke: 'currentColor', opacity: .5 }, dg);
+  const bW = S('rect', { class: 'bar', x: AX, y: 92, width: 0, height: 26, fill: '#15803d' }, dg);
+  const bL = S('rect', { class: 'bar', x: AX, y: 152, width: 0, height: 26, fill: '#d93a1f' }, dg);
+  const tW = S('text', { x: 670, y: 110, 'text-anchor': 'end', 'font-size': 13, fill: 'currentColor', class: 'fade', text: 'β·log π_θ(y_w)/π_ref(y_w)' }, dg);
+  const tL = S('text', { x: 670, y: 170, 'text-anchor': 'end', 'font-size': 13, fill: 'currentColor', class: 'fade', text: 'β·log π_θ(y_l)/π_ref(y_l)' }, dg);
+  const dT = S('text', { x: 450, y: 250, 'text-anchor': 'middle', 'font-size': 15, 'font-weight': 700, fill: '#be123c', text: '' }, dg);
+  const dT2 = S('text', { x: 450, y: 278, 'text-anchor': 'middle', 'font-size': 13, fill: 'currentColor', text: '' }, dg);
+  const dsteps = [
+    { zh: '一条偏好数据：同一个订单 x，客户说 y_w 比 y_l 好。没有记分员，也不需要在线生成。', en: 'One preference record: same prompt x, the customer says y_w beats y_l. No scorekeeper, no online generation.' },
+    { zh: '两件成品分别过一遍学徒（Policy，训练中）和原师傅（Reference，冻结），得到 4 个 log-prob。', en: 'Both items go through the apprentice (Policy, training) and the teacher (Reference, frozen), giving 4 log-probs.' },
+    { zh: '隐式奖励 = β·log(π_θ/π_ref)：学徒比师傅更偏爱这件多少。一开始两者几乎相同，两根条都很短。', en: 'Implicit reward = β·log(π_θ/π_ref): how much more the apprentice likes this item than the teacher does. At first they are nearly equal, so both bars are short.' },
+    { zh: '损失 −log σ(好件奖励 − 差件奖励) 推动学徒：好件概率往上、差件概率往下，间隔（margin）拉大，损失下降。', en: 'The loss −log σ(chosen reward − rejected reward) pushes the apprentice: chosen up, rejected down; the margin widens and the loss falls.' },
+    { zh: '对比 PPO：模型从 4 个降到 2 个，阶段从 2 个降到 1 个，系统负载接近普通 SFT；代价是只能学离线数据。', en: 'Versus PPO: models go from 4 to 2, stages from 2 to 1, and the system load is close to plain SFT. The price: it learns only from offline data.' }
+  ];
+  const drender = i => {
+    const en = FA.lang() === 'en';
+    dl.forEach(p => p.classList.toggle('hide', i < 1));
+    P.sub.textContent = i >= 1 ? 'log π_θ(y_w), log π_θ(y_l)' : '';
+    R.sub.textContent = i >= 1 ? 'log π_ref(y_w), log π_ref(y_l)' : '';
+    P.r.setAttribute('stroke-width', i === 3 ? 4 : 2.5);
+    tW.classList.toggle('hide', i < 2); tL.classList.toggle('hide', i < 2);
+    const w = i < 2 ? 0 : i === 2 ? 12 : 100, l = i < 2 ? 0 : i === 2 ? 8 : 100;
+    bW.setAttribute('width', w); bW.setAttribute('x', AX);
+    bL.setAttribute('width', l); bL.setAttribute('x', i === 2 ? AX : AX - l);
+    dT.textContent = i === 2 ? 'margin ≈ 0.04 · loss ≈ 0.67' : i >= 3 ? 'margin ≈ 2.6 · loss = −log σ(2.6) ≈ 0.07' : '';
+    dT2.textContent = i === 4 ? (en ? 'PPO: 4 models, 2 stages, online   →   DPO: 2 models, 1 stage, offline' : 'PPO：4 个模型、2 阶段、在线   →   DPO：2 个模型、1 阶段、离线') : '';
+  };
+  FA.player('#a2', { steps: dsteps, render: drender, interval: 3000 });
+}
+</script>
+</body>
+</html>

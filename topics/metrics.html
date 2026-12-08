@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>延迟、吞吐与尾延迟 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .box{transform-origin:0 0;transition:transform .9s cubic-bezier(.4,.1,.2,1),opacity .5s,fill .5s}
+#a1 .ln{transition:opacity .5s}
+#a1 .hide,#a2 .hide{opacity:0}
+#a2 .seg{transform-box:fill-box;transform-origin:left;transition:transform .8s cubic-bezier(.4,.1,.2,1),opacity .4s}
+#a2 .tok,#a2 .gap,#a2 .br{transition:opacity .5s}
+</style>
+</head>
+<body data-topic="metrics">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">厂长办公室墙上挂着两块牌子。一块写“<b>日产量 10 单/秒</b>”（吞吐），另一块写“<b>平均交货 273 毫秒</b>”（平均延迟）。看起来都不错，可客服说：有位客户的订单整整等了 <b>10 秒</b>，已经投诉了。</p>
+    <p class="zh">质检员给出门的每一单都掐了秒表，把 100 张小票按耗时排成柱状图。真相是：一半订单 160 毫秒内就到了（<b>P50</b>），但最慢的那 1%（<b>P99</b>）要 500 多毫秒，还有一单卡了 10 秒。正是这一单把“平均”从 175 拉到了 273——平均值既不代表普通客户，也看不见最惨的客户。</p>
+    <p class="zh">合同里写着“300 毫秒内交货”（<b>SLO</b>）。超时的订单虽然也占用了机器，但客户不认账。所以厂长真正该看的是 <b>Goodput</b>：每秒有多少单<b>按时、合格</b>地交付了。</p>
+    <p class="en">The plant manager's wall has two signs: "<b>output: 10 orders/s</b>" (throughput) and "<b>average lead time: 273 ms</b>" (mean latency). Both look fine, yet support says one customer waited <b>10 seconds</b> and is furious.</p>
+    <p class="en">An inspector timed every order leaving the gate and stacked the 100 tickets into a histogram. Half the orders arrived within 160 ms (<b>P50</b>), but the slowest 1% (<b>P99</b>) took over 500 ms, and one took 10 s. That single order dragged the mean from 175 to 273 ms. The mean describes neither the typical customer nor the unlucky one.</p>
+    <p class="en">The contract promises delivery within 300 ms (the <b>SLO</b>). Late orders still used the machines, but the customer doesn't count them. What the manager should watch is <b>Goodput</b>: orders per second delivered <b>on time and correct</b>.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th><span class="zh">AI 系统指标</span><span class="en">AI system metric</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">单件交货时间</span><span class="en">Lead time of one order</span></td><td>Latency / E2E Latency</td><td><span class="zh">用户感受到的等待</span><span class="en">The wait a user feels</span></td></tr>
+      <tr><td><span class="zh">日产量</span><span class="en">Daily output</span></td><td>Throughput · QPS/RPS · tokens/s</td><td><span class="zh">必须写清单位：请求、样本还是 token</span><span class="en">Always state the unit: requests, samples or tokens</span></td></tr>
+      <tr><td><span class="zh">一半订单不晚于此</span><span class="en">Half the orders are faster</span></td><td>P50</td><td><span class="zh">典型体验</span><span class="en">Typical experience</span></td></tr>
+      <tr><td><span class="zh">最慢的那 1% 订单</span><span class="en">The slowest 1% of orders</span></td><td>P99 / <span class="zh">尾延迟</span><span class="en">tail latency</span></td><td><span class="zh">SLO 风险所在；平均值看不到</span><span class="en">Where SLO risk lives; the mean hides it</span></td></tr>
+      <tr><td><span class="zh">合同交货期</span><span class="en">Contractual delivery time</span></td><td>SLO</td><td><span class="zh">决定哪些产出“算数”</span><span class="en">Decides which output counts</span></td></tr>
+      <tr><td><span class="zh">按时合格交付量</span><span class="en">On-time, correct deliveries</span></td><td>Goodput</td><td><span class="zh">比原始吞吐更接近业务价值</span><span class="en">Closer to business value than raw throughput</span></td></tr>
+      <tr><td><span class="zh">读懂整张订单后发出第一件</span><span class="en">First item ships after reading the whole order</span></td><td>TTFT</td><td><span class="zh">含排队 + Prefill</span><span class="en">Includes queueing + prefill</span></td></tr>
+      <tr><td><span class="zh">之后每件的出货间隔</span><span class="en">Gap between later items</span></td><td>TPOT / ITL</td><td><span class="zh">决定“流不流畅”</span><span class="en">Decides how smooth the stream feels</span></td></tr>
+      <tr><td><span class="zh">厂里在制订单数</span><span class="en">Orders inside the plant</span></td><td><span class="zh">并发 L（Little 定律）</span><span class="en">Concurrency L (Little's law)</span></td><td>L = λ × W</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 1：100 张订单小票排成柱状图</span><span class="en">Animation 1: 100 order tickets become a histogram</span></h2>
+  <p class="zh">每个小方块是一单，横轴是交货耗时（毫秒，每格 20 ms）。数据是确定性生成的示意值。</p>
+  <p class="en">Each small box is one order; the x-axis is its latency in ms (20 ms bins). The data are deterministic illustrative values.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 420" role="img" aria-label="latency histogram animation">
+      <g id="h-gate">
+        <rect x="18" y="200" width="92" height="140" rx="6" fill="#22313f"/>
+        <rect x="34" y="236" width="60" height="104" fill="#e5482d" opacity=".85"/>
+        <text x="64" y="224" text-anchor="middle" font-size="13" font-weight="700" fill="#ffc400">GATE</text>
+        <circle cx="64" cy="168" r="20" fill="none" stroke="currentColor" stroke-width="3"/>
+        <line x1="64" y1="168" x2="64" y2="154" stroke="#d93a1f" stroke-width="3"/>
+        <rect x="58" y="142" width="12" height="6" fill="currentColor"/>
+      </g>
+      <g id="h-axis"></g>
+      <g id="h-boxes"></g>
+      <g id="h-lines"></g>
+      <text id="h-read1" x="140" y="32" font-size="15" font-weight="700" fill="currentColor"></text>
+      <text id="h-read2" x="140" y="54" font-size="14" fill="currentColor"></text>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 2：一个流式 LLM 请求的时间线</span><span class="en">Animation 2: the timeline of one streaming LLM request</span></h2>
+  <p class="zh">一张订单要交 10 件货（10 个输出 token）。先读懂整张订单（Prefill），再一件一件出货（Decode）。</p>
+  <p class="en">One order asks for 10 items (10 output tokens). First the whole order is read (prefill), then items ship one by one (decode).</p>
+  <div class="anim" id="a2"><div class="stage">
+    <svg viewBox="0 0 900 400" role="img" aria-label="TTFT and TPOT timeline animation">
+      <g id="t-axis"></g>
+      <rect class="seg" id="t-q" x="60" y="96" width="93.6" height="34" rx="4" fill="#9aa6b2"/>
+      <rect class="seg" id="t-p" x="153.6" y="96" width="140.4" height="34" rx="4" fill="#1d5fd6"/>
+      <text id="t-ql" x="106.8" y="118" text-anchor="middle" font-size="12" font-weight="700" fill="#1b2026">queue</text>
+      <text id="t-pl" x="223.8" y="118" text-anchor="middle" font-size="12" font-weight="700" fill="#fff">prefill</text>
+      <g id="t-toks"></g>
+      <g id="t-gaps"></g>
+      <g id="t-br"></g>
+      <text id="t-r1" x="60" y="340" font-size="15" font-weight="700" fill="currentColor"></text>
+      <text id="t-r2" x="60" y="364" font-size="14" fill="currentColor"></text>
+      <text id="t-r3" x="60" y="388" font-size="14" fill="currentColor"></text>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh">性能工程最危险的不是没有数据，而是大家拿着同一个数字在说不同的东西。“10,000 tokens/s”可能是单用户速度、100 并发合计、输入+输出总和、离线峰值，或只算 Decode。一个完整的指标应写成：</p>
+  <p class="en">The most dangerous thing in performance work isn't missing data. It's everyone quoting the same number while meaning different things. "10,000 tokens/s" could be one user's speed, the total of 100 concurrent users, input plus output, an offline peak, or decode only. A complete metric reads:</p>
+  <div class="formula">Metric = value + unit + workload + load model + statistic + correctness/SLO + environment</div>
+
+  <h3><span class="zh">延迟：看分布，不看平均</span><span class="en">Latency: look at the distribution, not the mean</span></h3>
+  <ul class="zh">
+    <li>P50 ≈ 典型体验；P95/P99 ≈ 较慢用户与 SLO 风险；Max 对噪声极敏感，只做排障参考。</li>
+    <li>算个例子：99 个请求 100 ms + 1 个请求 10 s，平均 = (99 × 100 + 10,000) / 100 ≈ <b>199 ms</b>——既不像大多数人（100 ms），也不像那位倒霉用户（10 s）。</li>
+    <li>百分位必须配样本数：只有 100 个样本时，P99 几乎由最慢的一两个决定。严肃的尾延迟评估需要足够长的测试和足够多的样本。</li>
+  </ul>
+  <ul class="en">
+    <li>P50 ≈ the typical experience; P95/P99 ≈ slow users and SLO risk; Max is very noisy, use it only for debugging.</li>
+    <li>Quick example: 99 requests at 100 ms plus one at 10 s gives a mean of (99 × 100 + 10,000) / 100 ≈ <b>199 ms</b>. That matches neither most users (100 ms) nor the unlucky one (10 s).</li>
+    <li>A percentile needs a sample count. With only 100 samples, P99 is basically the slowest one or two. Serious tail measurements need long runs and many samples.</li>
+  </ul>
+
+  <h3><span class="zh">LLM 请求的四个时间</span><span class="en">Four timings of an LLM request</span></h3>
+  <div class="formula">TTFT = t<sub>first token</sub> − t<sub>request sent</sub></div>
+  <div class="formula">ITL<sub>j</sub> = t<sub>j+1</sub> − t<sub>j</sub> &nbsp;&nbsp; TPOT = (E2E − TTFT) / (N<sub>out</sub> − 1) &nbsp;&nbsp; TPS<sub>user</sub> ≈ 1 / TPOT</div>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">现象</span><span class="en">Symptom</span></th><th><span class="zh">更可能的原因</span><span class="en">Likely cause</span></th><th><span class="zh">优先检查</span><span class="en">Check first</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">TTFT 高、TPOT 正常</span><span class="en">High TTFT, normal TPOT</span></td><td><span class="zh">排队、长 Prompt、Prefill、冷启动</span><span class="en">Queueing, long prompts, prefill, cold start</span></td><td><span class="zh">调度器、Prompt 长度、Prefill Batch、Prefix Cache</span><span class="en">Scheduler, prompt length, prefill batch, prefix cache</span></td></tr>
+      <tr><td><span class="zh">TTFT 正常、TPOT 高</span><span class="en">Normal TTFT, high TPOT</span></td><td><span class="zh">Decode 慢、KV Cache、显存带宽、批太大</span><span class="en">Slow decode, KV cache, memory bandwidth, batch too big</span></td><td><span class="zh">Decode Batch、KV Cache、量化、Kernel</span><span class="en">Decode batch, KV cache, quantization, kernels</span></td></tr>
+      <tr><td><span class="zh">两者都高</span><span class="en">Both high</span></td><td><span class="zh">系统过载、模型与硬件不匹配</span><span class="en">Overload, model/hardware mismatch</span></td><td><span class="zh">到达率、并发、资源、并行配置</span><span class="en">Arrival rate, concurrency, resources, parallelism</span></td></tr>
+      <tr><td><span class="zh">P50 好、P99 差</span><span class="en">Good P50, bad P99</span></td><td><span class="zh">长短请求互相干扰、队头阻塞、抖动</span><span class="en">Long/short interference, head-of-line blocking, jitter</span></td><td><span class="zh">请求长度分布、调度策略、GC、共享资源</span><span class="en">Length distribution, scheduling policy, GC, shared resources</span></td></tr>
+    </tbody>
+  </table></div>
+
+  <h3><span class="zh">吞吐：单位决定一切</span><span class="en">Throughput: the unit is everything</span></h3>
+  <ul class="zh">
+    <li><b>RPS/QPS/Samples/s</b>：一个请求可能含一个 Batch，三者只在最简单的 API 中相等。失败、超时请求算不算，必须写明。</li>
+    <li><b>Input / Output / Total tokens/s</b>：4096 输入 + 16 输出的测试，总 tokens/s 几乎全是 Prefill 贡献；不能和 128 输入 + 512 输出的测试比总数。</li>
+    <li><b>系统 tokens/s vs 每用户 tokens/s</b>：加大并发和 Continuous Batching 通常提高系统总量，却让每个用户变慢（TPOT 变大）。</li>
+    <li>训练：Tokens/s = B<sub>global</sub> × S / T<sub>step</sub>，B<sub>global</sub> = B<sub>micro</sub> × N<sub>DP</sub> × N<sub>grad-accum</sub>。TP/PP 切的是同一份 Batch，不能再乘进去。</li>
+  </ul>
+  <ul class="en">
+    <li><b>RPS/QPS/samples/s</b>: one request may carry a whole batch, so they're only equal for the simplest APIs. Say whether failed or timed-out requests count.</li>
+    <li><b>Input / output / total tokens/s</b>: with 4096 input and 16 output tokens, total tokens/s is almost all prefill. Don't compare it with a 128-in / 512-out test.</li>
+    <li><b>System vs per-user tokens/s</b>: more concurrency and continuous batching usually raise the system total but slow each user (higher TPOT).</li>
+    <li>Training: tokens/s = B<sub>global</sub> × S / T<sub>step</sub>, with B<sub>global</sub> = B<sub>micro</sub> × N<sub>DP</sub> × N<sub>grad-accum</sub>. TP/PP split the same batch, so don't multiply them in again.</li>
+  </ul>
+
+  <h3><span class="zh">Little 定律与饱和点</span><span class="en">Little's law and the saturation point</span></h3>
+  <div class="formula">L = λ × W &nbsp;&nbsp;（20 req/s × 0.5 s = 10 <span class="zh">个在途请求</span><span class="en">requests in flight</span>）</div>
+  <p class="zh">它不教你怎么优化，但能做一致性检查：仪表盘写 100 req/s、平均 2 s，在途却只有 10 个，口径一定有错。负载从低到高：低负载区吞吐近线性上升、延迟平稳；拐点附近 Batch 更有效但尾延迟开始上升；过载区吞吐顶到上限，排队和超时急剧恶化。所以“压到不再变快”测到的是离线峰值，不是在线可用容量。</p>
+  <p class="en">It won't tell you how to optimize, but it's a sanity check: a dashboard showing 100 req/s with a 2 s mean but only 10 in flight has a broken definition somewhere. As load rises: at low load throughput grows almost linearly with flat latency; near the knee batching gets more efficient but tail latency starts to climb; past capacity throughput hits a ceiling and queues and timeouts explode. "Push until it stops getting faster" measures an offline peak, not usable online capacity.</p>
+
+  <h3>Goodput</h3>
+  <div class="formula">Inference Goodput = N<sub>correct ∧ successful ∧ within SLO</sub> / T &nbsp;&nbsp; Training Goodput = net productive tokens / wall-clock time</div>
+  <p class="zh">训练 Goodput 要扣掉：NaN/Inf 的无效 Step、故障后从旧 Checkpoint 重算的 token、排队与重启时间、Straggler 与通信气泡。原始吞吐 100 req/s 但只有 80 req/s 满足 P99 目标，业务容量就接近 80。砍输出长度、降精度掉质量、丢弃慢请求都能“刷”吞吐，所以 Goodput 必须带质量约束。</p>
+  <p class="en">Training goodput excludes NaN/Inf steps, tokens recomputed after rolling back to an old checkpoint, queueing and restart time, stragglers and communication bubbles. If raw throughput is 100 req/s but only 80 req/s meet the P99 target, real capacity is about 80. Cutting output length, dropping precision until quality falls, or discarding slow requests can all inflate throughput, so goodput must carry a quality constraint.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：把 Decode 批次加大，到底赚了多少？</span><span class="en">Example: how much does a bigger decode batch really gain?</span></h2>
+  <p class="zh">自己推一个示意模型（数字为假设，不是某个引擎的实测）：一次 Decode 迭代要读一遍全部权重（固定约 20 ms），每多一条序列再多读它的 KV Cache（约 0.5 ms）。于是迭代时间 t(b) ≈ 20 + 0.5·b ms。每次迭代给每条序列各出 1 个 token，所以 TPOT ≈ t(b)，系统输出 = b / t(b)。SLO：P99 TPOT ≤ 40 ms。</p>
+  <p class="en">Build a small illustrative model (assumed numbers, not a measurement of any engine): one decode iteration reads all weights once (a fixed ~20 ms) plus each sequence's KV cache (~0.5 ms per sequence). So iteration time t(b) ≈ 20 + 0.5·b ms. Each iteration emits one token per sequence, so TPOT ≈ t(b) and system output = b / t(b). SLO: P99 TPOT ≤ 40 ms.</p>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">批大小 b</span><span class="en">Batch b</span></th><th>t(b) = TPOT</th><th><span class="zh">每用户 tok/s</span><span class="en">Per-user tok/s</span></th><th><span class="zh">系统 tok/s</span><span class="en">System tok/s</span></th><th><span class="zh">满足 SLO？</span><span class="en">Meets SLO?</span></th><th><span class="zh">Goodput tok/s</span><span class="en">Goodput tok/s</span></th></tr></thead>
+    <tbody>
+      <tr><td>16</td><td>28 ms</td><td>35.7</td><td>571</td><td><span class="zh">是</span><span class="en">yes</span></td><td>571</td></tr>
+      <tr><td>40</td><td>40 ms</td><td>25.0</td><td>1,000</td><td><span class="zh">刚好</span><span class="en">just</span></td><td>1,000</td></tr>
+      <tr><td>64</td><td>52 ms</td><td>19.2</td><td>1,231</td><td><span class="zh">否</span><span class="en">no</span></td><td>0</td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">算一算：b = 64 时 t = 20 + 32 = 52 ms，系统 64 / 0.052 ≈ 1,231 tok/s，比 b = 16 的 16 / 0.028 ≈ 571 高出 <b>115%</b>——只看系统 tokens/s 会这样宣传。但 52 ms &gt; 40 ms，每个请求都违反 TPOT SLO，按 SLO 计的 Goodput 是 0。满足 SLO 的最大批是 20 + 0.5·b ≤ 40 → b = 40，此时 1,000 tok/s：真实可用容量的提升是 <b>75%</b>，而不是 115%。（模型忽略了 Prefill 插队和长度差异，真实系统要扫并发曲线。）</p>
+  <p class="en">Do the sum: at b = 64, t = 20 + 32 = 52 ms and the system makes 64 / 0.052 ≈ 1,231 tok/s, <b>115%</b> more than 16 / 0.028 ≈ 571 at b = 16 — that's what a system-tokens/s headline would claim. But 52 ms &gt; 40 ms, so every request breaks the TPOT SLO and SLO goodput is 0. The largest batch that meets the SLO is 20 + 0.5·b ≤ 40 → b = 40, giving 1,000 tok/s: the usable capacity gain is <b>75%</b>, not 115%. (The model ignores prefill interference and length variation; real systems need a concurrency sweep.)</p>
+  <p class="zh">再用动画 2 的数字验证公式：TTFT = 120 + 180 = 300 ms；后续 9 个间隔 = 8 × 50 + 200 = 600 ms；TPOT = 600 / 9 ≈ <b>66.7 ms</b>，单用户 ≈ 1 / 0.0667 ≈ <b>15 tok/s</b>。平均 ITL 也是 66.7 ms，但其中藏着一次 200 ms 的卡顿——所以 ITL 要看分布。</p>
+  <p class="en">Check animation 2 too: TTFT = 120 + 180 = 300 ms; the 9 later gaps total 8 × 50 + 200 = 600 ms; TPOT = 600 / 9 ≈ <b>66.7 ms</b>, so one user sees ≈ 1 / 0.0667 ≈ <b>15 tok/s</b>. The mean ITL is also 66.7 ms, yet it hides a 200 ms stall, which is why ITL is reported as a distribution.</p>
+  <pre><code>import math
+def pct(xs, q):                       # nearest-rank percentile
+    s = sorted(xs); return s[math.ceil(q * len(s)) - 1]
+
+lat_ms = [100] * 99 + [10_000]
+print(sum(lat_ms) / len(lat_ms))      # 199.0  -&gt; the mean lies
+print(pct(lat_ms, 0.50), pct(lat_ms, 0.99))   # 100 100 -&gt; 100 samples: P99 can't see the 1%
+ok = [x for x in lat_ms if x &lt;= 300]  # SLO = 300 ms
+print(len(ok) / 10.0, "good req/s over a 10 s window")</code></pre>
+  <p class="zh">注意第三行：100 个样本里只有 1 个慢请求时，P99（最近秩法）仍是 100 ms——样本太少，P99 抓不住那 1%。这就是“百分位要配样本数”。</p>
+  <p class="en">Note line three: with one slow request among 100 samples, the nearest-rank P99 is still 100 ms. Too few samples, and P99 misses the 1%. That's why a percentile needs a sample count.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>把系统 tokens/s 当成单用户 tokens/s。</b>必须同时报告并发、System TPS、TPOT 和 TTFT 分位数。</li>
+    <li><b>用平均延迟证明满足 P99 SLO。</b>平均推不出尾部，要直接算足够样本上的 P99。</li>
+    <li><b>只用闭环并发测在线服务。</b>闭环会在服务变慢时自动少发请求，掩盖排队崩溃；容量评估要用固定到达率或 Poisson 到达。</li>
+    <li><b>不同输入/输出长度直接比较。</b>要给出长度的 P50/P95/P99 分布。</li>
+    <li><b>忽略 Warmup、Cooldown 和 CUDA 异步。</b>首次运行含加载和编译；计时必须同步或用 CUDA Event。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Treating system tokens/s as per-user tokens/s.</b> Report concurrency, system TPS, TPOT and TTFT percentiles together.</li>
+    <li><b>Using the mean to prove a P99 SLO.</b> The mean says nothing about the tail; compute P99 over enough samples.</li>
+    <li><b>Load-testing online serving only in closed loop.</b> A closed-loop client sends less when the server slows, hiding queue collapse. Use a fixed or Poisson arrival rate for capacity tests.</li>
+    <li><b>Comparing runs with different input/output lengths.</b> Give the length distribution (P50/P95/P99).</li>
+    <li><b>Ignoring warmup, cooldown and CUDA asynchrony.</b> First runs include loading and compilation; timing needs a sync or CUDA events.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：Throughput 与 Goodput 的区别？</span><span class="en">Interview: throughput vs goodput?</span></summary><div>
+    <p class="zh">Throughput 统计单位时间完成的原始工作；Goodput 只统计正确、成功并满足质量/SLO 的有效工作。训练里还要扣除故障回滚和无效 Step。</p>
+    <p class="en">Throughput counts raw work finished per unit time. Goodput counts only work that is correct, successful and within quality/SLO limits. In training it also excludes rollbacks after failures and invalid steps.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：为什么 1 / 平均 TPOT 不等于系统 Output tokens/s？</span><span class="en">Interview: why isn't 1 / mean TPOT the system output tokens/s?</span></summary><div>
+    <p class="zh">1/TPOT 近似单个用户的稳态生成速度。系统吞吐是所有并发请求输出 token 之和除以墙钟时间，还受批处理、并发、排队和测量窗口影响。</p>
+    <p class="en">1/TPOT approximates one user's steady generation speed. System throughput is the sum of output tokens across all concurrent requests divided by wall time, and it also depends on batching, concurrency, queueing and the measurement window.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：怎样公平比较两套 LLM 推理系统？</span><span class="en">Interview: how do you fairly compare two LLM serving systems?</span></summary><div>
+    <p class="zh">固定模型与质量、精度、Tokenizer、输入输出长度分布、采样配置、负载模型、并发/到达率和测量窗口；同时报告 TTFT/TPOT/ITL 分位数、输入/输出 tokens/s、RPS、显存、功耗和 SLO Goodput。</p>
+    <p class="en">Fix the model and quality, precision, tokenizer, input/output length distribution, sampling settings, load model, concurrency or arrival rate, and the measurement window. Then report TTFT/TPOT/ITL percentiles, input/output tokens/s, RPS, memory, power and SLO goodput.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">日产量看吞吐，客户看 P99；只有按时合格出门的订单才算 Goodput。</p>
+  <p class="en">Throughput is the plant's daily output, P99 is what the unlucky customer feels, and only on-time, correct orders count as goodput.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="mfu,perf-loop,bottleneck,continuous-batching,pd-disaggregation,kv-cache,inference-arch"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li>The Tail at Scale — Jeffrey Dean, Luiz André Barroso, Communications of the ACM, 2013</li><li>A Proof for the Queuing Formula: L = λW — John D. C. Little, Operations Research, 1961</li><li><a href="https://arxiv.org/abs/2309.06180">Efficient Memory Management for Large Language Model Serving with PagedAttention</a> — Kwon et al., 2023</li><li><a href="https://arxiv.org/abs/2401.09670">DistServe: Disaggregating Prefill and Decoding for Goodput-optimized Large Language Model Serving</a> — Zhong et al., 2024</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const zh = () => FA.lang() !== 'en';
+  /* ---------- a1: histogram ---------- */
+  let seed = 7; const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+  const L = [];
+  for (let i = 0; i < 100; i++) {
+    let v;
+    if (i === 61) v = 10000;
+    else if ([12, 33, 47, 70, 84, 95].includes(i)) v = 300 + Math.round(300 * rnd());
+    else v = Math.round(80 + 130 * (rnd() + rnd() + rnd()) / 3 + 40 * rnd() * rnd());
+    L.push(v);
+  }
+  const sorted = [...L].sort((a, b) => a - b);
+  const P = q => sorted[Math.ceil(q * sorted.length) - 1];
+  const p50 = P(0.5), p99 = P(0.99), mean = L.reduce((a, b) => a + b) / L.length;
+  const SLO = 300, okN = L.filter(v => v <= SLO).length;
+  const X = ms => 140 + ms * 0.943, BASE = 340, BW = 18.86;
+  const ax = document.getElementById('h-axis');
+  S('line', { x1: 136, y1: BASE, x2: 810, y2: BASE, stroke: 'currentColor', 'stroke-width': 2 }, ax);
+  for (let ms = 0; ms <= 700; ms += 100) {
+    S('line', { x1: X(ms), y1: BASE, x2: X(ms), y2: BASE + 6, stroke: 'currentColor' }, ax);
+    S('text', { x: X(ms), y: BASE + 22, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: ms }, ax);
+  }
+  S('text', { x: 810, y: BASE + 40, 'text-anchor': 'end', 'font-size': 12, fill: 'currentColor', text: 'latency (ms)' }, ax);
+  S('line', { x1: 820, y1: BASE, x2: 880, y2: BASE, stroke: 'currentColor', 'stroke-width': 2, 'stroke-dasharray': '4 4' }, ax);
+  S('text', { x: 852, y: BASE + 22, 'text-anchor': 'middle', 'font-size': 12, fill: '#d93a1f', 'font-weight': 700, text: '10 s →' }, ax);
+  const boxes = [], cnt = {};
+  L.forEach((v, i) => {
+    let x, lvl;
+    if (v >= 700) { x = 842; lvl = 0; }
+    else { const k = Math.floor(v / 20); lvl = cnt[k] = (cnt[k] || 0); cnt[k]++; x = 140 + k * BW + 1; }
+    const b = S('rect', { class: 'box', x: 0, y: 0, width: 16.5, height: 6, rx: 1, fill: '#e5482d' }, document.getElementById('h-boxes'));
+    boxes.push({ b, v, tx: x, ty: BASE - 7 - lvl * 7 });
+  });
+  const lg = document.getElementById('h-lines');
+  const mkLine = (ms, col, dash, ly) => {
+    const g = S('g', { class: 'ln' }, lg);
+    S('line', { x1: X(ms), y1: ly + 6, x2: X(ms), y2: BASE, stroke: col, 'stroke-width': 2.5, 'stroke-dasharray': dash }, g);
+    const t = S('text', { x: X(ms) + 4, y: ly, 'font-size': 13, 'font-weight': 700, fill: col }, g);
+    return { g, t };
+  };
+  const l50 = mkLine(p50, '#1d5fd6', '', 96), l99 = mkLine(p99, '#d93a1f', '', 96);
+  const lmean = mkLine(mean, '#7a3fd1', '6 4', 120), lslo = mkLine(SLO, '#c79200', '2 3', 144);
+  const r1 = document.getElementById('h-read1'), r2 = document.getElementById('h-read2');
+  const steps = [
+    { zh: '工厂大门口，质检员给每张出门的订单掐秒表：从下单到交货用了多少毫秒。', en: 'At the factory gate an inspector times every order: milliseconds from order to delivery.' },
+    { zh: '前 20 单到了。每一单按耗时落进 20 ms 一格的柱子里，像小票一张张叠起来。', en: 'The first 20 orders arrive. Each falls into a 20 ms bin by its latency, stacking up like tickets.' },
+    { zh: '100 单全部到齐：大部分挤在 120–200 ms，右边拖着一条稀疏的“尾巴”，还有一单卡了 10 秒。', en: 'All 100 orders are in: most sit at 120–200 ms, a sparse tail stretches right, and one order took 10 s.' },
+    { zh: 'P50（中位数）：一半订单不晚于这条蓝线。它代表“普通客户”的体验。', en: 'P50 (median): half the orders are faster than the blue line. It is the typical customer experience.' },
+    { zh: 'P99：最慢的那 1% 订单从这条红线开始。在线服务的 SLO 风险都藏在这里。', en: 'P99: the slowest 1% of orders start at the red line. Online SLO risk lives here.' },
+    { zh: '平均值被那一单 10 秒的订单拉向右边——它既不像普通客户，也不像最惨的客户。', en: 'The mean is dragged right by the single 10 s order. It matches neither the typical customer nor the unlucky one.' },
+    { zh: '合同 SLO = 300 ms。超时的订单变灰：它们占用了机器却不算数。Goodput 只数按时合格的那些。', en: 'The SLO is 300 ms. Late orders turn grey: they used machines but do not count. Goodput counts only on-time, correct ones.' }
+  ];
+  const render = i => {
+    boxes.forEach((o, k) => {
+      const on = i >= 2 || (i === 1 && k < 20);
+      o.b.style.transform = on ? `translate(${o.tx}px,${o.ty}px)` : 'translate(60px,280px)';
+      o.b.classList.toggle('hide', !on);
+      o.b.setAttribute('fill', i >= 6 && o.v > SLO ? '#9aa6b2' : (o.v >= 700 ? '#d93a1f' : '#e5482d'));
+    });
+    l50.g.classList.toggle('hide', i < 3); l50.t.textContent = 'P50 = ' + p50 + ' ms';
+    l99.g.classList.toggle('hide', i < 4); l99.t.textContent = 'P99 = ' + p99 + ' ms';
+    lmean.g.classList.toggle('hide', i < 5); lmean.t.textContent = (zh() ? '平均 = ' : 'mean = ') + Math.round(mean) + ' ms';
+    lslo.g.classList.toggle('hide', i < 6); lslo.t.textContent = 'SLO = 300 ms';
+    const done = i === 0 ? 0 : (i === 1 ? 20 : 100);
+    r1.textContent = zh() ? `已到达 ${done} / 100 单` : `${done} / 100 orders delivered`;
+    const noOut = Math.round((L.reduce((a, b) => a + b) - 10000) / 99);
+    r2.textContent = i < 5 ? '' : (i === 5
+      ? (zh() ? `去掉那一单 10 s，平均只有 ${noOut} ms` : `Without the 10 s order the mean would be ${noOut} ms`)
+      : (zh() ? `10 s 内：原始吞吐 10 单/s，Goodput = ${okN}/10 s = ${okN / 10} 单/s` : `Over 10 s: raw 10 orders/s, goodput = ${okN}/10 s = ${okN / 10} orders/s`));
+  };
+  FA.player('#a1', { steps, render, interval: 2800 });
+
+  /* ---------- a2: TTFT / TPOT timeline ---------- */
+  const T = ms => 60 + ms * 0.78;
+  const ta = document.getElementById('t-axis');
+  S('line', { x1: 56, y1: 230, x2: 850, y2: 230, stroke: 'currentColor', 'stroke-width': 2 }, ta);
+  for (let ms = 0; ms <= 1000; ms += 100) {
+    S('line', { x1: T(ms), y1: 230, x2: T(ms), y2: 236, stroke: 'currentColor' }, ta);
+    S('text', { x: T(ms), y: 252, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: ms }, ta);
+  }
+  S('text', { x: 850, y: 270, 'text-anchor': 'end', 'font-size': 12, fill: 'currentColor', text: 't (ms)' }, ta);
+  S('text', { x: 20, y: 118, 'font-size': 12, fill: 'currentColor', 'font-weight': 700, text: 'GPU' }, ta);
+  S('text', { x: 20, y: 184, 'font-size': 12, fill: 'currentColor', 'font-weight': 700, text: 'out' }, ta);
+  const rq = S('g', {}, ta);
+  S('path', { d: `M${T(0)} 230 l-8 -16 h16 z`, fill: '#e5482d' }, rq);
+  S('text', { x: T(0), y: 204, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: '#e5482d', text: 'request' }, rq);
+  const tt = [300, 350, 400, 450, 500, 700, 750, 800, 850, 900];
+  const toks = tt.map((t, k) => {
+    const g = S('g', { class: 'tok' }, document.getElementById('t-toks'));
+    S('rect', { x: T(t) - 9, y: 166, width: 18, height: 26, rx: 3, fill: '#ffc400', stroke: '#1b2026' }, g);
+    S('text', { x: T(t), y: 184, 'text-anchor': 'middle', 'font-size': 11, 'font-weight': 700, fill: '#1b2026', text: k + 1 }, g);
+    S('line', { x1: T(t), y1: 130, x2: T(t), y2: 166, stroke: '#15803d', 'stroke-width': 1.5 }, g);
+    return g;
+  });
+  const gaps = [];
+  for (let k = 0; k < 9; k++) {
+    const d = tt[k + 1] - tt[k], g = S('g', { class: 'gap' }, document.getElementById('t-gaps'));
+    const col = d > 100 ? '#d93a1f' : '#15803d';
+    S('rect', { x: T(tt[k]), y: 140, width: T(tt[k + 1]) - T(tt[k]), height: 16, fill: col, opacity: d > 100 ? .3 : .18 }, g);
+    S('text', { x: (T(tt[k]) + T(tt[k + 1])) / 2, y: 153, 'text-anchor': 'middle', 'font-size': d > 100 ? 13 : 10, 'font-weight': 700, fill: col, text: d }, g);
+    gaps.push(g);
+  }
+  const brG = document.getElementById('t-br');
+  const mkBr = (a, b, y, col, lab) => {
+    const g = S('g', { class: 'br' }, brG);
+    S('path', { d: `M${T(a)} ${y - 8}V${y}H${T(b)}V${y - 8}`, fill: 'none', stroke: col, 'stroke-width': 2.5 }, g);
+    S('text', { x: (T(a) + T(b)) / 2, y: y + 18, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: col, text: lab }, g);
+    return g;
+  };
+  const bTT = mkBr(0, 300, 66, '#1d5fd6', 'TTFT = 300 ms');
+  const bE2E = mkBr(0, 900, 290, '#e5482d', 'E2E = 900 ms');
+  const bDec = mkBr(300, 900, 66, '#15803d', 'decode: 9 gaps = 600 ms');
+  const q = document.getElementById('t-q'), p = document.getElementById('t-p');
+  const ql = document.getElementById('t-ql'), pl = document.getElementById('t-pl');
+  const t1 = document.getElementById('t-r1'), t2 = document.getElementById('t-r2'), t3 = document.getElementById('t-r3');
+  const steps2 = [
+    { zh: 't = 0：客户发出订单（请求）。秒表开始走。', en: 't = 0: the customer sends the order (request). The stopwatch starts.' },
+    { zh: '排队 120 ms：订单先在门口排队、被调度器挑进批次。这段时间算进 TTFT。', en: 'Queue, 120 ms: the order waits at the gate until the scheduler puts it in a batch. This counts toward TTFT.' },
+    { zh: 'Prefill 180 ms：工厂一次性读懂整张订单（整段 Prompt），建好订单笔记（KV Cache）。', en: 'Prefill, 180 ms: the factory reads the whole order (the full prompt) at once and writes its order notes (KV cache).' },
+    { zh: '第 1 件货出门：TTFT = 120 + 180 = 300 ms。用户第一次看到回应。', en: 'Item 1 leaves the gate: TTFT = 120 + 180 = 300 ms. The user sees the first response.' },
+    { zh: 'Decode：之后一件一件出货，相邻间隔就是 ITL，这里每件 50 ms。', en: 'Decode: items ship one at a time; each gap is the ITL, here 50 ms.' },
+    { zh: '第 5 到第 6 件之间卡了 200 ms（ITL 尖峰）——可能是调度、KV Cache 或其他请求插队。', en: 'A 200 ms stall between items 5 and 6 (an ITL spike), e.g. scheduling, KV cache pressure or another request cutting in.' },
+    { zh: '全部交完：E2E = 900 ms，TPOT = (900 − 300) / 9 ≈ 66.7 ms，单用户约 15 tok/s。平均值把那次卡顿“摊平”了。', en: 'Done: E2E = 900 ms, TPOT = (900 − 300) / 9 ≈ 66.7 ms, about 15 tok/s for this user. The average smooths away the stall.' }
+  ];
+  const render2 = i => {
+    q.style.transform = i >= 1 ? 'scaleX(1)' : 'scaleX(0)';
+    p.style.transform = i >= 2 ? 'scaleX(1)' : 'scaleX(0)';
+    ql.classList.toggle('hide', i < 1); pl.classList.toggle('hide', i < 2);
+    const nT = i < 3 ? 0 : i === 3 ? 1 : i === 4 ? 5 : 10;
+    toks.forEach((g, k) => g.classList.toggle('hide', k >= nT));
+    gaps.forEach((g, k) => g.classList.toggle('hide', k >= nT - 1));
+    bTT.classList.toggle('hide', i < 3);
+    bDec.classList.toggle('hide', i < 6);
+    bE2E.classList.toggle('hide', i < 6);
+    const now = [0, 120, 300, 300, 500, 900, 900][i];
+    t1.textContent = (zh() ? '时钟 t = ' : 'clock t = ') + now + ' ms' + (i >= 3 ? (zh() ? `，已出货 ${nT} / 10 件` : `, ${nT} / 10 items out`) : '');
+    t2.textContent = i < 6 ? (i >= 4 ? (zh() ? 'ITL 要看分布：大多数 50 ms，偶尔一次 200 ms' : 'Report ITL as a distribution: mostly 50 ms, one 200 ms') : '')
+      : 'TPOT = (E2E − TTFT) / (N_out − 1) = 600 / 9 ≈ 66.7 ms  →  1 / TPOT ≈ 15 tok/s per user';
+    t3.textContent = i < 6 ? '' : (zh() ? '系统 tokens/s = 所有并发请求的输出之和 ÷ 墙钟时间，不等于这一位用户的 15 tok/s' : 'System tokens/s = output of all concurrent requests ÷ wall time, not this user\'s 15 tok/s');
+  };
+  FA.player('#a2', { steps: steps2, render: render2, interval: 2800 });
+}
+</script>
+</body>
+</html>

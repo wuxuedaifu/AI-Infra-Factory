@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>高效数据加载 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .bar{transition:opacity .3s}
+#a1 .hide{opacity:0}
+</style>
+</head>
+<body data-topic="dataloader">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">机床（GPU）加工一筐料只要 20 分钟，可原料在郊区仓库。默认做法（<code>num_workers=0</code>）是<b>工长亲自去取</b>：开车去仓库、拆包、切块、分拣（读盘、解码、增强），回来再卸车，机床这段时间<b>干等</b>。机床再贵也只是在“挨饿”。</p>
+    <p class="zh">改进一：雇几个<b>备料工</b>（worker 子进程），每人各自负责整筐整筐地备料，轮流交货；每人最多提前备好 <code>prefetch_factor</code> 筐放在<b>码头</b>上。只要备料速度超过机床消耗速度，码头上总有现成的筐。改进二：码头划一块<b>厂车专用卸货位</b>（pinned memory），厂里的叉车（DMA）能直接开进来搬，不用先倒一次手；再让叉车<b>边卸下一筐、机床边干这一筐</b>（<code>non_blocking=True</code> + 独立 CUDA stream）。改进三：换季（epoch 结束）别把备料工全辞了再重新招（<code>persistent_workers=True</code>）。</p>
+    <p class="zh">但备料工也不是越多越好：每人都要占宿舍（内存）和工位（CPU 核），人太多反而互相挤，宿舍爆满（OOM / swap）。</p>
+    <p class="en">The machine (GPU) processes a basket in 20 minutes, but the raw material sits in a suburban warehouse. By default (<code>num_workers=0</code>) <b>the foreman fetches it himself</b>: drive out, unpack, cut, sort (read from disk, decode, augment), drive back and unload, while the machine <b>sits idle</b>. However expensive it is, it's starving.</p>
+    <p class="en">Fix one: hire a few <b>prep workers</b> (worker processes). Each prepares whole baskets in turn and keeps up to <code>prefetch_factor</code> ready baskets on the <b>dock</b>. As long as preparation outpaces consumption, there is always a basket waiting. Fix two: mark off a <b>reserved unloading bay</b> on the dock (pinned memory) so the plant forklift (DMA) can drive straight in without re-handling, and let the forklift <b>unload the next basket while the machine works on this one</b> (<code>non_blocking=True</code> + a separate CUDA stream). Fix three: don't fire and re-hire every prep worker when the season changes (an epoch ends) (<code>persistent_workers=True</code>).</p>
+    <p class="en">More workers isn't always better: each one needs a bed (RAM) and a bench (a CPU core). Too many and they crowd each other, and the dormitory overflows (OOM / swap).</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>PyTorch DataLoader</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">工长亲自取料</span><span class="en">Foreman fetching material himself</span></td><td><code>num_workers=0</code></td><td><span class="zh">同步“停等”：加载时 GPU 全空闲</span><span class="en">Synchronous stall: GPU fully idle while loading</span></td></tr>
+      <tr><td><span class="zh">备料工</span><span class="en">Prep workers</span></td><td><span class="zh">worker 子进程</span><span class="en">Worker processes</span></td><td><span class="zh">用 CPU 时间换 GPU 等待时间</span><span class="en">Trade CPU time for GPU waiting time</span></td></tr>
+      <tr><td><span class="zh">码头上的现成筐</span><span class="en">Ready baskets on the dock</span></td><td><code>prefetch_factor</code> <span class="zh">（每 worker，默认 2）</span><span class="en">(per worker, default 2)</span></td><td><span class="zh">队列深度 = workers × prefetch_factor</span><span class="en">Queue depth = workers × prefetch_factor</span></td></tr>
+      <tr><td><span class="zh">厂车专用卸货位</span><span class="en">Reserved unloading bay</span></td><td><code>pin_memory=True</code> (page-locked)</td><td><span class="zh">DMA 直接读，省一次中转拷贝</span><span class="en">DMA reads directly, no staging copy</span></td></tr>
+      <tr><td><span class="zh">边卸货边加工</span><span class="en">Unload while machining</span></td><td><code>non_blocking=True</code> + <span class="zh">独立 stream</span><span class="en">side stream</span></td><td><span class="zh">H2D 与计算重叠</span><span class="en">H2D overlaps compute</span></td></tr>
+      <tr><td><span class="zh">换季不辞人</span><span class="en">Keep staff across seasons</span></td><td><code>persistent_workers=True</code></td><td><span class="zh">省掉每个 epoch 重建进程</span><span class="en">Skip re-creating processes every epoch</span></td></tr>
+      <tr><td><span class="zh">宿舍和工位</span><span class="en">Beds and benches</span></td><td><span class="zh">主机内存 / CPU 核</span><span class="en">Host RAM / CPU cores</span></td><td><span class="zh">worker 太多 → 内存暴涨、争抢</span><span class="en">Too many workers → RAM blow-up, contention</span></td></tr>
+      <tr><td><span class="zh">郊区仓库 → 厂区中转 → 码头 → 机床</span><span class="en">Suburban warehouse → yard → dock → machine</span></td><td>NVMe → page cache → worker / pinned → HBM</td><td><span class="zh">每一级都为下一级预取</span><span class="en">Each level prefetches for the next</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：机床挨饿 vs 备料工提前备好</span><span class="en">Animation: a starving machine vs prep workers working ahead</span></h2>
+  <p class="zh">示意参数：一个 worker 备一筐（读+解码+增强）30 ms；GPU 算一筐 20 ms；可分页内存 H2D 6 ms（阻塞），锁页内存 3 ms（异步）。时间轴 0～200 ms。</p>
+  <p class="en">Illustrative numbers: one worker prepares a batch (read + decode + augment) in 30 ms; the GPU computes a batch in 20 ms; H2D takes 6 ms from pageable memory (blocking) or 3 ms from pinned memory (async). Timeline 0–200 ms.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 430" role="img" aria-label="DataLoader timeline animation">
+      <text id="cfg" x="20" y="30" font-size="14" font-weight="700" fill="currentColor" style="font-family:var(--mono)"></text>
+      <g id="lanes"></g>
+      <g id="bars"></g>
+      <g id="info"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh">训练是一条流水线：<b>读盘 → 解码/预处理 → 组 batch → 拷到锁页内存 → H2D → 计算</b>。只要前面任何一段跟不上，GPU 就会“饿”。数据管线饥饿在 Profiler 里的样子：<b>step 开头长时间没有 GPU 活动</b>，<code>enumerate(DataLoader)</code> 或预处理范围很长，CPU/磁盘很忙。必须区分是 DataLoader 慢还是 H2D 慢。</p>
+  <p class="en">Training is a pipeline: <b>read → decode/preprocess → collate → copy to pinned memory → H2D → compute</b>. If any stage falls behind, the GPU starves. In the profiler, starvation looks like <b>a long stretch with no GPU activity at the start of each step</b>, a long <code>enumerate(DataLoader)</code> or preprocessing range, and a busy CPU or disk. Tell apart “the DataLoader is slow” from “H2D is slow”.</p>
+  <h3><span class="zh">三个核心旋钮</span><span class="en">Three core knobs</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">参数</span><span class="en">Knob</span></th><th><span class="zh">原理</span><span class="en">Mechanism</span></th><th><span class="zh">经验</span><span class="en">Rule of thumb</span></th></tr></thead>
+    <tbody>
+      <tr><td><code>num_workers</code></td><td><span class="zh">启动多个子进程在后台异步加载和预处理；主进程直接从队列取</span><span class="en">Spawns subprocesses that load and preprocess in the background; the main process just pops from a queue</span></td><td><span class="zh">从每 GPU 几个起步，上限是分到每个 rank 的物理核数；时间线上 step 开头有空洞就加，CPU 或内存吃满就减</span><span class="en">Start with a few per GPU, capped by the physical cores available to each rank; raise it while steps start with idle gaps, lower it once CPU or RAM is saturated</span></td></tr>
+      <tr><td><code>pin_memory</code></td><td><span class="zh">锁页内存不会被换出，GPU 的 DMA 引擎可直接读取；可分页内存要先由 CPU 拷到临时锁页区</span><span class="en">Page-locked memory can't be swapped, so the GPU DMA engine reads it directly; pageable memory must first be copied by the CPU into a pinned staging buffer</span></td><td><span class="zh">GPU 训练强烈建议开，配合 <code>non_blocking=True</code></span><span class="en">Strongly recommended on GPU, with <code>non_blocking=True</code></span></td></tr>
+      <tr><td><code>prefetch_factor</code></td><td><span class="zh">每个 worker 预先准备的 batch 数（<code>num_workers &gt; 0</code> 时默认 2）</span><span class="en">Batches each worker prepares ahead (default 2 when <code>num_workers &gt; 0</code>)</span></td><td><span class="zh">GPU 利用率周期性下降说明预取不够；加大会多占内存</span><span class="en">Periodic GPU dips suggest too little prefetch; more costs RAM</span></td></tr>
+    </tbody>
+  </table></div>
+  <div class="formula"><span class="zh">稳态不饿的条件：</span><span class="en">No starvation at steady state when: </span>num_workers × (1 / T_prep) ≥ 1 / T_step　⇔　num_workers ≥ T_prep / T_step</div>
+  <h3><span class="zh">多级预取</span><span class="en">Multi-level prefetch</span></h3>
+  <div class="formula">[NVMe / <span class="zh">对象存储</span><span class="en">object store</span>] → [OS page cache / tmpfs] → [worker <span class="zh">缓存与预处理</span><span class="en">cache + preprocess</span>] → [pinned memory] → [GPU HBM]</div>
+  <ul class="zh">
+    <li><b>存储层：</b>数据放本地 NVMe 而不是 HDD 或网络盘；海量小文件打包成 TFRecord / LMDB / HDF5 / WebDataset tar / FFCV <code>.beton</code>，避免元数据和寻道开销。</li>
+    <li><b>内存层：</b>体量可控的数据集可放 tmpfs（<code>mount -t tmpfs -o size=30G …</code>），重启即清空、占物理内存；或在 worker 内做进程级缓存。</li>
+    <li><b>CUDA 流级预取：</b>一个 <code>DataPrefetcher</code> 在独立 stream 上提前把下一批 <code>.to(device, non_blocking=True)</code>，主 stream 用 <code>wait_stream</code> 建立依赖，拷贝和当前批的前反向完全重叠。</li>
+    <li><b>更大规模：</b>WebDataset（tar 分片 + 顺序 I/O，适合 TB 级小文件和 S3 流式读取），FFCV（自有 <code>.beton</code> 格式 + JIT 编译预处理 + 线程级并行；FFCV 论文报告它在单台 8 卡机器上大幅缩短了 ImageNet ResNet 的训练时间）。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Storage:</b> keep data on local NVMe rather than HDD or network disks; pack millions of small files into TFRecord / LMDB / HDF5 / WebDataset tar / FFCV <code>.beton</code> to avoid metadata and seek costs.</li>
+    <li><b>Memory:</b> a dataset of manageable size can live in tmpfs (<code>mount -t tmpfs -o size=30G …</code>), which is cleared on reboot and uses physical RAM; or cache per worker process.</li>
+    <li><b>CUDA-stream prefetch:</b> a <code>DataPrefetcher</code> issues the next batch's <code>.to(device, non_blocking=True)</code> on a side stream; the main stream calls <code>wait_stream</code> for the dependency, so the copy fully overlaps the current forward/backward.</li>
+    <li><b>At larger scale:</b> WebDataset (tar shards + sequential I/O, good for TB-scale small files and streaming from S3) and FFCV (its own <code>.beton</code> format + JIT-compiled preprocessing + thread-level parallelism; the FFCV paper reports much shorter ImageNet ResNet training on a single 8-GPU machine).</li>
+  </ul>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：需要几个 worker？</span><span class="en">Example: how many workers do you need?</span></h2>
+  <p class="zh">示意假设：图像训练，每张 GPU 一个 step 处理 batch = 256，GPU 计算 200 ms；单进程解码+增强一张图约 4 ms（假设值，取决于图像尺寸和 CPU）。</p>
+  <p class="en">Illustrative assumptions: image training, each GPU's step processes batch = 256 and computes for 200 ms; one process decodes and augments an image in about 4 ms (an assumption; it depends on image size and CPU).</p>
+  <div class="formula">T_prep = 256 × 4 ms = 1024 ms / batch / worker　→　num_workers ≥ 1024 / 200 ≈ 5.1 → <span class="zh">取</span><span class="en">use</span> 6–8</div>
+  <p class="zh">8 个 GPU 的节点就需要约 48～64 个 worker 进程——常常超过 CPU 核数，这时数据加载就是硬瓶颈，要把重操作前置到离线（预解码、预缩放，见<a href="data-format.html">数据格式</a>），或用 GPU 解码（DALI）、FFCV。内存账：若每个 worker 常驻 2 GB（假设值），64 个就是 128 GB，再加 <code>prefetch_factor</code> × batch 的缓冲。</p>
+  <p class="en">An 8-GPU node then needs about 48–64 worker processes, often more than its CPU cores. Data loading becomes a hard bottleneck: move heavy work offline (pre-decode, pre-resize; see <a href="data-format.html">data formats</a>) or decode on the GPU (DALI) or use FFCV. Memory check: if each worker holds 2 GB (an assumption), 64 of them take 128 GB, plus <code>prefetch_factor</code> × batch of buffers.</p>
+  <pre><code>train_loader = DataLoader(
+    dataset,
+    batch_size=256,
+    shuffle=True,             # use DistributedSampler under DDP
+    num_workers=8,            # from the estimate above: &gt;= 5.1, plus headroom
+    pin_memory=True,          # page-locked -&gt; DMA, enables async H2D
+    prefetch_factor=4,        # each worker keeps 4 batches ready
+    persistent_workers=True,  # don't respawn workers each epoch
+)
+for x, y in train_loader:
+    x = x.to(device, non_blocking=True)   # CPU doesn't block; for copy/compute overlap, prefetch on a side stream
+    y = y.to(device, non_blocking=True)
+    ...</code></pre>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>GPU 利用率低就加大 batch。</b>先看时间线：如果 step 开头是空的，是喂料慢，加 batch 只会让每次等更久。</li>
+    <li><b>num_workers 拉满。</b>每个 worker 都有内存和调度开销；分布式时要把每个 rank 的 worker 相加，总进程数可能压垮节点。</li>
+    <li><b>开了 <code>pin_memory</code> 却没写 <code>non_blocking=True</code>。</b>拷贝仍是同步语义，重叠不起来。</li>
+    <li><b>在 <code>__getitem__</code> 里做重活。</b>分词、整图解码每个 epoch 都重做；能离线的前置：重操作离线，轻量随机增强留在线上。</li>
+    <li><b>只看 DataLoader，忽略 H2D。</b>大量小 H2D 或可分页内存拷贝本身也会成为关键路径。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Low GPU utilisation, so increase the batch.</b> Look at the timeline first: an empty start of every step means feeding is slow, and a bigger batch only lengthens each wait.</li>
+    <li><b>Maxing out num_workers.</b> Each worker costs memory and scheduling; under DDP add up the workers of every rank, and the total can overload the node.</li>
+    <li><b><code>pin_memory</code> on but no <code>non_blocking=True</code>.</b> The copy keeps synchronous semantics and nothing overlaps.</li>
+    <li><b>Heavy work in <code>__getitem__</code>.</b> Tokenising or full decoding gets redone every epoch. Move it offline: heavy ops offline, light random augmentation online.</li>
+    <li><b>Watching only the DataLoader and ignoring H2D.</b> Many small H2D copies or pageable copies can be the critical path themselves.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：pin_memory 为什么能加速？</span><span class="en">Interview: why does pin_memory speed things up?</span></summary><div>
+    <p class="zh">锁页内存不会被操作系统换出，物理地址固定，GPU 的 DMA 引擎能直接读取。可分页内存要先由 CPU 拷到一块临时锁页缓冲再 DMA，多一步且 CPU 参与。锁页后还能做真正的异步拷贝，与计算重叠。代价是锁页内存过多会挤压系统可用内存。</p>
+    <p class="en">Page-locked memory is never swapped and has fixed physical addresses, so the GPU DMA engine can read it directly. Pageable memory must first be copied by the CPU into a temporary pinned buffer, an extra step that involves the CPU. Pinned memory also enables truly async copies that overlap compute. The cost: too much pinned memory squeezes the rest of the system.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：怎么判断是数据瓶颈？</span><span class="en">Interview: how do you tell it's a data bottleneck?</span></summary><div>
+    <p class="zh">用 <code>record_function</code> 把 DataLoader、H2D、forward、backward、optimizer 分段标注。若 step 开头 GPU 无活动、取数阶段占比高、CPU/磁盘忙，就是输入饥饿。对照实验：用一个固定的、已在 GPU 上的假 batch 跑，如果吞吐大幅上升，瓶颈就在数据。</p>
+    <p class="en">Label DataLoader, H2D, forward, backward and optimizer with <code>record_function</code>. If the GPU is idle at the start of each step, the fetch phase is large and the CPU or disk is busy, it's input starvation. Control experiment: train on a fixed fake batch already on the GPU; if throughput jumps, the bottleneck is data.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">机床再快也怕断料：备料工（workers）提前把筐备在码头（prefetch），走专用卸货位（pin_memory）边卸边干（non_blocking），换季也别辞人（persistent_workers）。</p>
+  <p class="en">The fastest machine still starves without material: prep workers stack baskets on the dock ahead of time (prefetch), unload through the reserved bay (pin_memory) while the machine works (non_blocking), and stay on between seasons (persistent_workers).</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="data-format,streams-async,pytorch-profiler,bottleneck,checkpoint"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://docs.pytorch.org/docs/stable/data.html">torch.utils.data (DataLoader, samplers, memory pinning)</a> — PyTorch</li><li><a href="https://docs.pytorch.org/docs/stable/notes/cuda.html">CUDA semantics (pinned memory, non_blocking copies, streams)</a> — PyTorch</li><li><a href="https://docs.pytorch.org/docs/stable/profiler.html">torch.profiler documentation</a> — PyTorch</li><li>FFCV: Accelerating Training by Removing Data Bottlenecks — Leclerc et al., CVPR 2023</li><li><a href="https://github.com/webdataset/webdataset">WebDataset</a> — WebDataset project</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const svg = document.querySelector('#a1 svg');
+  const lanes = document.getElementById('lanes'), barsG = document.getElementById('bars'), info = document.getElementById('info'), cfg = document.getElementById('cfg');
+  const D = '#a16207';
+  const X0 = 150, K = 3.6, x = t => X0 + t * K, TMAX = 200;
+  const LY = { w0: 50, w1: 82, w2: 114, w3: 146, h2d: 192, gpu: 232 };
+  const laneLbl = {};
+  [['w0', 'worker 0'], ['w1', 'worker 1'], ['w2', 'worker 2'], ['w3', 'worker 3'], ['h2d', 'H2D copy'], ['gpu', 'GPU']].forEach(([k, n]) => {
+    const h = k === 'gpu' ? 32 : 24;
+    S('rect', { x: X0, y: LY[k], width: 720, height: h, rx: 3, fill: '#9aa6b2', opacity: .12 }, lanes);
+    laneLbl[k] = S('text', { x: 20, y: LY[k] + (k === 'gpu' ? 21 : 17), 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: n }, lanes);
+  });
+  S('path', { d: `M${X0} 276 H${x(200)}`, stroke: '#9aa6b2' }, lanes);
+  for (let t = 0; t <= 200; t += 40) {
+    S('path', { d: `M${x(t)} 272 v8`, stroke: '#9aa6b2' }, lanes);
+    S('text', { x: x(t), y: 296, 'text-anchor': 'middle', 'font-size': 12, fill: '#9aa6b2', text: t + ' ms' }, lanes);
+  }
+  [[D, 'prep (read+decode+aug)'], ['#9aa6b2', 'spawn workers'], ['#ffc400', 'H2D'], ['#1d5fd6', 'GPU compute'], ['#d93a1f', 'GPU idle']].forEach(([c, t], k) => {
+    S('rect', { x: 20 + k * 176, y: 312, width: 16, height: 13, rx: 2, fill: c, opacity: k === 4 ? .4 : 1 }, info);
+    S('text', { x: 42 + k * 176, y: 323, 'font-size': 12, fill: 'currentColor', text: t }, info);
+  });
+  const st1 = S('text', { x: 20, y: 360, 'font-size': 16, 'font-weight': 700, fill: '#d93a1f' }, info);
+  const st2 = S('text', { x: 20, y: 388, 'font-size': 14, fill: 'currentColor' }, info);
+  const st3 = S('text', { x: 20, y: 414, 'font-size': 14, fill: '#9aa6b2' }, info);
+  const pool = [];
+  const bar = (a, b, y, h, fill, op, txt) => {
+    if (a >= TMAX) return;
+    b = Math.min(b, TMAX);
+    let r = pool.find(p => !p.used);
+    if (!r) { const g = S('g', { class: 'bar hide' }, barsG); r = { g, rect: S('rect', { rx: 2 }, g), t: S('text', { 'font-size': 10, 'text-anchor': 'middle', fill: '#fff' }, g) }; pool.push(r); }
+    r.used = true;
+    Object.entries({ x: x(a), y, width: Math.max(1, (b - a) * K - 1), height: h, fill, opacity: op == null ? 1 : op }).forEach(([k, v]) => r.rect.setAttribute(k, v));
+    r.t.setAttribute('x', x((a + b) / 2)); r.t.setAttribute('y', y + h / 2 + 4); r.t.textContent = txt != null && (b - a) * K > 14 ? txt : '';
+    r.g.style.transitionDelay = Math.min(1.6, a / 120) + 's';
+  };
+  // simulation
+  function sim(o) {
+    const P = 30, G = 20, nw = o.nw, cap = Math.max(1, nw) * (o.pf || 2);
+    const h = o.pinned ? 3 : 6, spawn = 25, EP = o.epoch ? 6 : 1e9;
+    const out = { prep: [], spawn: [], copy: [], gpu: [] };
+    const wf = [0, 0, 0, 0]; let mainFree = 0, copyEnd = 0, gEnd = 0; const fetch = [], gStart = [];
+    for (let i = 0; i < 14; i++) {
+      if (i > 0 && i % EP === 0) {
+        const es = gStart[i - 1];
+        if (!o.persistent) for (let w = 0; w < nw; w++) out.spawn.push([w, es, es + spawn]);
+        for (let w = 0; w < nw; w++) wf[w] = Math.max(wf[w], es + (o.persistent ? 0 : spawn));
+      }
+      let ready;
+      if (nw === 0) { const s = mainFree; out.prep.push([0, s, s + P, i]); ready = s + P; }
+      else {
+        const w = i % nw; const s = Math.max(wf[w], i - cap >= 0 ? fetch[i - cap] : 0);
+        out.prep.push([w, s, s + P, i]); wf[w] = s + P; ready = s + P;
+      }
+      let cs;
+      if (o.pinned) cs = Math.max(ready, copyEnd, i > 0 ? gStart[i - 1] : 0);
+      else cs = Math.max(ready, gEnd, nw === 0 ? 0 : 0);
+      fetch[i] = cs;
+      const ce = cs + h; copyEnd = ce; out.copy.push([cs, ce, i]);
+      const gs = o.pinned ? Math.max(ce, gEnd) : ce; gStart[i] = gs; gEnd = gs + G; out.gpu.push([gs, gEnd, i]);
+      if (nw === 0) mainFree = ce;
+    }
+    let busy = 0; out.gpu.forEach(([a, b]) => { if (a < TMAX) busy += Math.min(b, TMAX) - a; });
+    out.busy = busy;
+    return out;
+  }
+  const sc = [
+    { nw: 0 }, { nw: 2 }, { nw: 4, pf: 2 }, { nw: 4, pf: 2, pinned: true },
+    { nw: 4, pf: 2, pinned: true, epoch: true }, { nw: 4, pf: 2, pinned: true, epoch: true, persistent: true }
+  ];
+  const cfgs = ['DataLoader(num_workers=0)', 'DataLoader(num_workers=2)', 'DataLoader(num_workers=4, prefetch_factor=2)',
+    'DataLoader(num_workers=4, prefetch_factor=2, pin_memory=True) + non_blocking',
+    '... same, epoch = 6 batches, persistent_workers=False', '... same, epoch = 6 batches, persistent_workers=True'];
+  const steps = [
+    { zh: 'num_workers=0：主进程自己取料（30 ms），再阻塞地拷到 GPU（6 ms），之后才开工。GPU 每 36 ms 只干 20 ms，红色全是挨饿时间。', en: 'num_workers=0: the main process fetches material itself (30 ms), copies it to the GPU with a blocking copy (6 ms), and only then can work start. The GPU works 20 ms out of every 36; all the red is starvation.' },
+    { zh: 'num_workers=2：两个备料工轮流备料，每 15 ms 就有一筐好料，比 GPU 消耗还快。但可分页内存的拷贝仍和计算串行，GPU 每 26 ms 里还空 6 ms。', en: 'num_workers=2: two prep workers alternate, delivering a basket every 15 ms, faster than the GPU eats. But the pageable copy is still serial with compute, so the GPU idles 6 of every 26 ms.' },
+    { zh: '加到 4 个 worker、prefetch_factor=2：码头上最多堆 8 筐，备料早已过剩——可 GPU 空闲没变！瓶颈已经从“备料”转移到“卸货（H2D）”。多加 worker 不解决拷贝问题。', en: '4 workers, prefetch_factor=2: up to 8 baskets wait on the dock and prep is now in surplus, yet GPU idle time didn’t change. The bottleneck moved from preparing to unloading (H2D). More workers don’t fix the copy.' },
+    { zh: 'pin_memory=True + non_blocking=True：走专用卸货位，DMA 直接搬（3 ms），再配合侧 stream 预取（下文的 DataPrefetcher 写法），拷贝能与上一筐的计算重叠。首筐到达后 GPU 连续开工，不再挨饿。', en: 'pin_memory=True + non_blocking=True: the reserved bay lets DMA move it directly (3 ms), and with side-stream prefetching (the DataPrefetcher pattern below) the copy overlaps the previous batch’s compute. After the first batch arrives, the GPU runs continuously.' },
+    { zh: '换季（epoch 结束，这里 6 个 batch 一个 epoch）：persistent_workers=False 时，备料工全被辞退再重新招（spawn 约 25 ms，示意），再加 30 ms 备料，GPU 出现一大段空洞。', en: 'Season change (an epoch ends; here an epoch is 6 batches): with persistent_workers=False all prep workers are let go and re-hired (spawn ~25 ms, illustrative), plus 30 ms of prep, leaving a big GPU gap.' },
+    { zh: 'persistent_workers=True：备料工常驻，新 epoch 立刻开始备料，空洞只剩首筐的备料时间。Profiler 里“step 开头没有 GPU 活动”就是在提示你看这几个旋钮。', en: 'persistent_workers=True: workers stay alive and the new epoch starts preparing at once; only the first batch’s prep time remains. In the profiler, “no GPU activity at the start of a step” points you to exactly these knobs.' }
+  ];
+  function render(i) {
+    const en = FA.lang() === 'en';
+    pool.forEach(p => { p.used = false; p.g.style.transition = 'none'; p.g.classList.add('hide'); });
+    void svg.getBoundingClientRect();
+    pool.forEach(p => p.g.style.transition = '');
+    const o = sc[i], s = sim(o);
+    cfg.textContent = cfgs[i];
+    laneLbl.w0.textContent = o.nw === 0 ? 'main proc' : 'worker 0';
+    ['w1', 'w2', 'w3'].forEach((k, j) => laneLbl[k].setAttribute('opacity', j + 1 < o.nw ? 1 : .3));
+    s.prep.forEach(([w, a, b, n]) => bar(a, b, LY['w' + w] + 2, 20, D, 1, n));
+    s.spawn.forEach(([w, a, b]) => bar(a, b, LY['w' + w] + 2, 20, '#9aa6b2', 1, 'spawn'));
+    s.copy.forEach(([a, b, n]) => bar(a, b, (o.pinned ? LY.h2d : LY.gpu) + 2, o.pinned ? 20 : 28, '#ffc400', 1));
+    s.gpu.forEach(([a, b, n]) => bar(a, b, LY.gpu + 2, 28, '#1d5fd6', 1, n));
+    // idle gaps on GPU lane
+    const busyIv = [...s.gpu.map(g => [g[0], g[1]]), ...(o.pinned ? [] : s.copy.map(c => [c[0], c[1]]))].sort((p, q) => p[0] - q[0]);
+    let t = 0;
+    busyIv.forEach(([a, b]) => { if (a > t + .5 && t < TMAX) bar(t, a, LY.gpu, 32, '#d93a1f', .3); t = Math.max(t, b); });
+    if (t < TMAX) bar(t, TMAX, LY.gpu, 32, '#d93a1f', .3);
+    const util = Math.round(s.busy / TMAX * 100);
+    st1.setAttribute('fill', util > 80 ? '#15803d' : '#d93a1f');
+    st1.textContent = en ? `GPU computing ${util}% of the first 200 ms` : `前 200 ms 里 GPU 计算占 ${util}%`;
+    st2.textContent = [en ? 'Load and compute strictly alternate: the classic “stop-and-wait”' : '取料和计算严格交替：典型的“停等”',
+      en ? 'Supply 1 batch / 15 ms > demand, but each copy blocks the stream' : '供给 1 筐 / 15 ms > 需求，但每次拷贝都阻塞 stream',
+      en ? 'Ready queue up to num_workers × prefetch_factor = 8 batches' : '就绪队列最多 num_workers × prefetch_factor = 8 筐',
+      en ? 'Copy of batch N+1 overlaps compute of batch N' : '第 N+1 筐的拷贝与第 N 筐的计算重叠',
+      en ? 'Epoch boundary: respawn + first prep → visible hole' : 'epoch 边界：重建进程 + 首筐备料 → 明显空洞',
+      en ? 'Epoch boundary: only the first prep remains' : 'epoch 边界：只剩首筐备料时间'][i];
+    st3.textContent = en ? 'Steady-state rule: num_workers ≥ T_prep / T_step = 30 / 20 → at least 2' : '稳态规则：num_workers ≥ T_prep / T_step = 30 / 20 → 至少 2 个';
+    requestAnimationFrame(() => pool.forEach(p => { if (p.used) p.g.classList.remove('hide'); }));
+  }
+  FA.player('#a1', { steps, render, interval: 4500 });
+}
+</script>
+</body>
+</html>

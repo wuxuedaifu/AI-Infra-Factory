@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>国产芯片与异构计算 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .op{transform-origin:0 0;transition:transform 1s cubic-bezier(.4,.1,.2,1),opacity .4s}
+#a1 .opbox{transition:fill .4s,stroke .4s}
+#a1 .fade,#a2 .fade{transition:opacity .5s}
+#a1 .hide,#a2 .hide{opacity:0}
+#a2 .bar{transform-box:fill-box;transform-origin:left center;transition:transform 1s cubic-bezier(.4,.1,.2,1)}
+</style>
+</head>
+<body data-topic="domestic-chips">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">工厂原来一直用 N 牌机床（NVIDIA GPU）：配套的操作手册（CUDA）、刀具库（cuBLAS/cuDNN）、物流公司（NCCL）用了十几年，工人闭着眼都会。现在要换成国产 A 牌机床（昇腾 NPU）。A 牌也有一整套配套：手册叫 CANN、刀具库叫算子包和 ATB 加速库、物流公司叫 HCCL。机床的结构也不一样：做矩阵的是 <b>Cube 单元</b>，做向量杂活的是 Vector 单元，片上暂存区叫 UB。</p>
+    <p class="zh">换机床的第一步很轻松：在产线入口挂一块转接牌（<code>import torch_npu</code> + <code>transfer_to_npu</code>），大部分标准工序（矩阵乘、Softmax、LayerNorm）自动转到新机床上。麻烦在<b>定制工装</b>：那些为 N 牌手工打造的夹具（自定义 CUDA 算子），A 牌没有，要么照着 A 牌的规矩重做（Ascend C，最快但最累），要么用通用图纸（Triton）让 A 牌的编译器翻译。</p>
+    <p class="zh">跑通以后还要<b>对精度</b>：同一批料，两条线产出的成品（loss 曲线）必须对得上，否则要逐道工序比对（msprobe），找到第一个出偏差的工位。再往后，如果园区里 N 牌、A 牌、C 牌机床混着用，不同品牌的物流公司互不认账（NCCL/HCCL/CNCL），而且快机床总在等慢机床：这就是异构混训的难题。</p>
+    <p class="en">The plant has always used brand-N machine tools (NVIDIA GPUs). Their manual (CUDA), tool library (cuBLAS/cuDNN) and logistics company (NCCL) have been in use for well over a decade; workers know them blindfolded. Now it is switching to domestic brand-A machines (Ascend NPUs). Brand A has its own full kit: the manual is CANN, the tool library is its operator packages and the ATB acceleration library, the logistics company is HCCL. The machine is built differently too: matrix work goes to the <b>Cube unit</b>, vector chores to the Vector unit, and the on-chip scratch area is called UB.</p>
+    <p class="en">Step one is easy: hang an adapter sign at the line entrance (<code>import torch_npu</code> + <code>transfer_to_npu</code>) and most standard operations (matmul, Softmax, LayerNorm) move to the new machines automatically. The trouble is <b>custom fixtures</b>: jigs hand-made for brand N (custom CUDA kernels) don't exist on brand A. Either rebuild them by brand A's rules (Ascend C: fastest but hardest) or use generic drawings (Triton) that brand A's compiler can translate.</p>
+    <p class="en">Once it runs, <b>accuracy must be aligned</b>: the same raw material must give matching products (loss curves) on both lines; if not, compare station by station (msprobe) to find the first one that drifts. Beyond that, if a park mixes brand-N, A and C machines, their logistics companies don't recognise each other (NCCL/HCCL/CNCL), and the fast machines always wait for the slow ones: that is the challenge of heterogeneous training.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>NVIDIA → <span class="zh">昇腾</span><span class="en">Ascend</span></th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">机床</span><span class="en">Machine tool</span></td><td>GPU (SM, Tensor Core) → NPU (AI Core: Cube + Vector)</td><td><span class="zh">架构本质不同</span><span class="en">Fundamentally different architecture</span></td></tr>
+      <tr><td><span class="zh">操作手册</span><span class="en">Operating manual</span></td><td>CUDA → CANN (AscendCL)</td><td><span class="zh">CANN 之于昇腾 ≈ CUDA 之于 GPU</span><span class="en">CANN is to Ascend what CUDA is to GPUs</span></td></tr>
+      <tr><td><span class="zh">刀具库</span><span class="en">Tool library</span></td><td>cuBLAS / cuDNN → Kernels + ATB</td><td><span class="zh">预编译算子、Transformer 加速</span><span class="en">Precompiled ops, Transformer acceleration</span></td></tr>
+      <tr><td><span class="zh">物流公司</span><span class="en">Logistics company</span></td><td>NCCL → HCCL</td><td><span class="zh">不同厂商互不兼容</span><span class="en">Incompatible across vendors</span></td></tr>
+      <tr><td><span class="zh">产线转接牌</span><span class="en">Line adapter sign</span></td><td>torch_npu + transfer_to_npu</td><td><span class="zh">自动迁移，成本最低</span><span class="en">Automatic migration, cheapest path</span></td></tr>
+      <tr><td><span class="zh">定制工装重做</span><span class="en">Rebuilding custom fixtures</span></td><td>CUDA kernel → Ascend C / Triton</td><td><span class="zh">性能最强 vs 最省事</span><span class="en">Fastest vs easiest</span></td></tr>
+      <tr><td><span class="zh">机床的片上暂存台</span><span class="en">Machine's on-chip staging table</span></td><td>Shared memory → UB (Unified Buffer)</td><td><span class="zh">容量限制 Triton BLOCK_SIZE</span><span class="en">Capacity caps Triton BLOCK_SIZE</span></td></tr>
+      <tr><td><span class="zh">逐道工序比对</span><span class="en">Station-by-station comparison</span></td><td>msprobe <span class="zh">精度对比</span><span class="en">accuracy comparison</span></td><td><span class="zh">定位第一个偏差算子</span><span class="en">Find the first diverging op</span></td></tr>
+      <tr><td><span class="zh">整套产线方案</span><span class="en">Turnkey line</span></td><td>Megatron → MindSpeed-LLM / MM</td><td><span class="zh">预训练、微调、对齐全流程</span><span class="en">Pre-training, fine-tuning, alignment</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 1：把产线从 N 牌搬到 A 牌</span><span class="en">Animation 1: moving the line from brand N to brand A</span></h2>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 430" role="img" aria-label="CUDA to Ascend migration animation">
+      <g id="stk"></g>
+      <g id="ops"></g>
+      <g id="pan"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画 2：多品牌机床混着用</span><span class="en">Animation 2: mixing machine brands</span></h2>
+  <div class="anim" id="a2"><div class="stage">
+    <svg viewBox="0 0 900 330" role="img" aria-label="Heterogeneous training animation">
+      <g id="hx"></g>
+      <g id="hbar"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <h3><span class="zh">CANN 软件栈</span><span class="en">The CANN software stack</span></h3>
+  <p class="zh">CANN（Compute Architecture for Neural Networks）连接上层框架（PyTorch、TensorFlow、MindSpore）和底层昇腾芯片，通过 AscendCL 对外提供 Device、Context、Stream、内存管理与模型执行 API。它在昇腾生态里的位置，相当于 CUDA 工具链加上 cuBLAS/cuDNN 这一层；各组件的版本与安装方式以昇腾社区官方文档为准。</p>
+  <p class="en">CANN (Compute Architecture for Neural Networks) connects frameworks (PyTorch, TensorFlow, MindSpore) to Ascend chips and exposes device, context, stream, memory and model-execution APIs through AscendCL. In the Ascend ecosystem it plays the role that the CUDA toolkit plus cuBLAS/cuDNN play for NVIDIA; check the official Ascend community docs for component versions and installation.</p>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">组件</span><span class="en">Component</span></th><th><span class="zh">作用</span><span class="en">Role</span></th></tr></thead>
+    <tbody>
+      <tr><td>Toolkit</td><td><span class="zh">开发套件：模型转换、算子/应用开发与编译</span><span class="en">Dev kit: model conversion, op/app development and compilation</span></td></tr>
+      <tr><td>NNAE / NNRT</td><td><span class="zh">训练推理引擎 / 离线推理引擎</span><span class="en">Training+inference engine / offline inference engine</span></td></tr>
+      <tr><td>Kernels</td><td><span class="zh">预编译二进制算子包，省编译时间</span><span class="en">Precompiled operator binaries, saves compile time</span></td></tr>
+      <tr><td>NNAL (ATB)</td><td><span class="zh">Ascend Transformer Boost 大模型加速库</span><span class="en">Ascend Transformer Boost library for LLMs</span></td></tr>
+      <tr><td>HCCL</td><td><span class="zh">集合通信库（对应 NCCL）</span><span class="en">Collective communication (the NCCL counterpart)</span></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh"><b>MindSpeed-LLM</b>（原 ModelLink）面向大语言模型的分布式预训练、微调与对齐，提供多种稠密与 MoE 模型的现成配置。<b>MindSpeed-MM</b> 面向多模态模型。两者的思路与 Megatron 类似：并行策略 + 针对 NPU 的融合算子（如融合注意力、RoPE、RMSNorm），收益要在自己的模型上实测。</p>
+  <p class="en"><b>MindSpeed-LLM</b> (formerly ModelLink) targets distributed pre-training, fine-tuning and alignment of LLMs, with ready-made configs for a range of dense and MoE models. <b>MindSpeed-MM</b> targets multimodal models. Both follow the Megatron approach: parallelism strategies plus NPU-specific fused ops (such as fused attention, RoPE, RMSNorm); measure the gains on your own model.</p>
+  <h3><span class="zh">三条迁移路径</span><span class="en">Three migration paths</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">路径</span><span class="en">Path</span></th><th><span class="zh">做法</span><span class="en">How</span></th><th><span class="zh">适用</span><span class="en">When</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">自动迁移（推荐）</span><span class="en">Automatic (recommended)</span></td><td><code>import torch_npu</code> + <code>transfer_to_npu</code></td><td><span class="zh">标准 PyTorch 脚本</span><span class="en">Standard PyTorch scripts</span></td></tr>
+      <tr><td><span class="zh">工具迁移</span><span class="en">Tool-based</span></td><td>PyTorch GPU2Ascend</td><td><span class="zh">代码量大、自动迁移覆盖不全</span><span class="en">Large codebases, partial auto coverage</span></td></tr>
+      <tr><td><span class="zh">手工迁移</span><span class="en">Manual</span></td><td><span class="zh">硬核路：重写为 Ascend C；省事路：改写为 Triton，由昇腾编译器后端翻译</span><span class="en">Hard road: rewrite in Ascend C; easy road: rewrite in Triton for the Ascend compiler backend</span></td><td><span class="zh">自定义 CUDA 算子、深度依赖 GPU 库</span><span class="en">Custom CUDA ops, heavy GPU-library use</span></td></tr>
+    </tbody>
+  </table></div>
+  <p class="zh">前提：脚本必须先在 GPU/CPU 上能正常运行。</p>
+  <p class="en">Prerequisite: the script must already run correctly on GPU/CPU.</p>
+  <h3><span class="zh">五个常见坑</span><span class="en">Five common traps</span></h3>
+  <ol class="zh">
+    <li><b>算子缺失或不兼容</b>：某个算子（常见于反向）在当前 torch_npu 版本里没有实现，或因版本不配套而调用失败，表现为报错、回退到 CPU，甚至梯度悄悄变成 0。用 msprobe 定位后升级版本、替换写法或手写算子。</li>
+    <li><b>混合精度</b>：NVIDIA Apex 要换成 Apex for Ascend。</li>
+    <li><b>Triton BLOCK_SIZE</b>：GPU 上可设 1024，NPU 上受 UB 容量限制，过大会撑爆 UB 或性能骤降。先降到 256/128 跑通。</li>
+    <li><b>原子操作差异</b>：<code>tl.atomic_add</code> 某些类型/场景支持仍在完善，尽量用 <code>tl.reduce</code> 等通用指令。</li>
+    <li><b>非连续访存</b>：Ascend C 偏好连续对齐数据，GPU 上鲁棒的 Mask 写法在 NPU 上可能生成低效搬运指令；简化 Mask 或 Padding 成对齐形状。</li>
+  </ol>
+  <ol class="en">
+    <li><b>Missing or incompatible ops</b>: an op (often a backward op) isn't implemented in your torch_npu version, or fails because of a version mismatch. Symptoms: errors, CPU fallback, or even gradients silently becoming zero. Locate it with msprobe, then upgrade, rewrite the call or hand-write the op.</li>
+    <li><b>Mixed precision</b>: NVIDIA Apex must be swapped for Apex for Ascend.</li>
+    <li><b>Triton BLOCK_SIZE</b>: 1024 is fine on GPUs, but on NPUs the UB capacity limits it; too large overflows UB or tanks performance. Drop to 256/128 first.</li>
+    <li><b>Atomic differences</b>: <code>tl.atomic_add</code> support for some types/cases is still maturing; prefer general instructions such as <code>tl.reduce</code>.</li>
+    <li><b>Non-contiguous access</b>: Ascend C prefers contiguous, aligned data; mask patterns that are robust on GPUs may generate slow data-movement instructions on NPUs. Simplify masks or pad to aligned shapes.</li>
+  </ol>
+  <h3><span class="zh">异构混训的三大挑战</span><span class="en">Three challenges of heterogeneous training</span></h3>
+  <ul class="zh">
+    <li><b>通信库互不兼容</b>：NCCL / HCCL / CNCL 无法直接做跨芯片 AllReduce → 需要一层跨厂商的异构通信抽象层。</li>
+    <li><b>算力不均衡的木桶效应</b>：数据并行中最慢的芯片决定整步速度 → 按算力分 batch、或把大 Stage 放到强芯片上（异构 PP）。</li>
+    <li><b>软件栈碎片化</b>：CUDA / CANN / Neuware（寒武纪）/ BIRENSUPA（壁仞）→ 容器封装 + Kubernetes 统一调度。</li>
+  </ul>
+  <ul class="en">
+    <li><b>Incompatible comm libraries</b>: NCCL / HCCL / CNCL can't do cross-chip AllReduce directly → a cross-vendor heterogeneous comm abstraction layer.</li>
+    <li><b>The weakest-stave effect</b>: in data parallelism the slowest chip sets the step time → split batches by throughput, or put big stages on strong chips (heterogeneous PP).</li>
+    <li><b>Fragmented stacks</b>: CUDA / CANN / Neuware (Cambricon) / BIRENSUPA (Biren) → containerise each, schedule with Kubernetes.</li>
+  </ul>
+  <p class="zh">注意“效率”的口径：通常指混训集群的实际吞吐除以各芯片单独吞吐之和。下面的例子会算出，同样两张卡，平均分活只有 75%，按算力分活理论上能回到 100%；实际数字取决于通信开销、流水线气泡和切分粒度，要以实测为准。</p>
+  <p class="en">Mind what "efficiency" means: usually the mixed cluster's real throughput divided by the sum of each chip's standalone throughput. The example below shows that the same two chips reach only 75% with an even split, and 100% in theory with a capability-based split; real numbers depend on communication overhead, pipeline bubbles and split granularity, so measure them.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：迁移代码与木桶效应</span><span class="en">Example: migration code and the weakest stave</span></h2>
+  <pre><code># 1) Automatic migration: two lines at the top of train.py
+import torch
+import torch_npu
+from torch_npu.contrib import transfer_to_npu   # maps torch.cuda.* calls to the NPU
+
+model = MyModel().cuda()      # now lands on the NPU
+# 2) Triton kernel ported to Ascend: shrink the block first, tune later
+BLOCK_SIZE = 256              # was 1024 on GPU; large blocks overflow the UB
+# 3) Version pairing: pick driver/firmware (HDK) + CANN + PyTorch + torch_npu
+#    from the official compatibility table. Mismatches are a top cause of failures.</code></pre>
+  <p class="zh"><b>木桶效应算一算</b>：两张卡，A 每秒处理 1.0 份样本，B 只有 0.6 份。数据并行平均分 batch（各 B 份）时，一步时间由 B 卡决定 = B / 0.6，两卡合计吞吐 2B / (B/0.6) = 1.2，而理想值是 1.0 + 0.6 = 1.6，效率只有 1.2 / 1.6 = <b>75%</b>。按算力 1.0 : 0.6 分 batch 后，两卡同时完工，理论效率回到 100%（实际还要扣同步开销）。</p>
+  <p class="en"><b>The weakest stave, in numbers</b>: chip A processes 1.0 unit of samples per second, chip B only 0.6. Splitting the batch evenly (B units each), the step takes B / 0.6, so combined throughput is 2B / (B/0.6) = 1.2 against an ideal 1.0 + 0.6 = 1.6: only 1.2 / 1.6 = <b>75%</b>. Split the batch 1.0 : 0.6 and both finish together, back to 100% in theory (minus sync overhead).</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>一上来就追求极致性能。</b>先自动迁移跑通、确认 loss 正常收敛，再逐步调优。</li>
+    <li><b>忽视版本配套。</b>驱动 HDK、CANN、PyTorch、torch_npu 不匹配是迁移失败最常见的原因。</li>
+    <li><b>把 GPU 上的 Triton 参数原样搬过去。</b>BLOCK_SIZE、原子操作、Mask 写法都要按 NPU 重新评估。</li>
+    <li><b>loss 不收敛就调学习率。</b>先用 msprobe 逐层比对，定位精度偏差来源。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Chasing peak performance on day one.</b> Migrate automatically, confirm loss converges, then tune.</li>
+    <li><b>Ignoring version pairing.</b> HDK driver, CANN, PyTorch and torch_npu mismatches are the most common cause of failure.</li>
+    <li><b>Copying GPU Triton settings verbatim.</b> BLOCK_SIZE, atomics and mask patterns all need re-evaluation for NPUs.</li>
+    <li><b>Tuning the learning rate when loss diverges.</b> Compare layer by layer with msprobe to find where accuracy drifts.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：从 CUDA 迁到昇腾有哪些路径，各自代价？</span><span class="en">Interview: what are the CUDA → Ascend migration paths and their costs?</span></summary><div>
+    <p class="zh">自动迁移（torch_npu + transfer_to_npu）成本最低，适合标准 PyTorch；工具迁移（PyTorch GPU2Ascend）适合大代码库；手工迁移处理自定义 CUDA 算子：重写为 Ascend C 性能最强但工作量相当于重写，用 Triton 改写则借助昇腾编译器后端，省事但要注意 UB、原子操作和访存模式。原则是先跑通再优化、严格版本配套、用 msprobe 做精度对齐。</p>
+    <p class="en">Automatic migration (torch_npu + transfer_to_npu) is cheapest and fits standard PyTorch; tool migration (PyTorch GPU2Ascend) fits large codebases; manual migration handles custom CUDA ops: Ascend C rewrites are fastest but amount to a rewrite, Triton relies on the Ascend compiler backend and is easier but needs care with UB, atomics and access patterns. Principles: run first, optimise later; strict version pairing; align accuracy with msprobe.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：异构混训为什么 PP 效率比 DP 高？</span><span class="en">Interview: why is heterogeneous PP more efficient than DP?</span></summary><div>
+    <p class="zh">DP 每步都要所有卡同步梯度，最慢的芯片决定整步时间，算力差异直接变成等待；PP 可以按芯片算力分配不同大小的 Stage，让每个 Stage 耗时接近，且 Stage 之间只点对点传激活，不需要全体同步。所以同样的芯片组合，异构 PP 通常比平均分活的 DP 更容易接近理想效率（DP 也可以按算力分 batch 来缓解）。</p>
+    <p class="en">DP syncs gradients across all chips every step, so the slowest chip sets the step time and any throughput gap becomes waiting. PP can size stages to each chip's power so stage times match, and stages only pass activations point to point, with no all-to-all sync. So for the same chip mix, heterogeneous PP usually gets closer to ideal efficiency than evenly split DP (DP can also mitigate this by sizing batches to each chip).</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">换品牌机床：挂转接牌（torch_npu）让标准工序自动转过去，定制工装用 Ascend C 或 Triton 重做，逐道比对精度；多品牌混用时按机床快慢分活，别让快的等慢的。</p>
+  <p class="en">Switching machine brands: hang the adapter (torch_npu) so standard work moves over, rebuild custom fixtures in Ascend C or Triton, compare accuracy station by station; when brands mix, size the work to each machine so the fast ones don't wait for the slow.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="gpu-arch,triton,collectives,pipeline-parallel,data-parallel,fullstack"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://www.hiascend.com/">Ascend community (CANN, torch_npu, MindSpeed docs)</a> — Huawei</li><li><a href="https://gitee.com/ascend/pytorch">Ascend Extension for PyTorch (torch_npu)</a> — Ascend</li><li><a href="https://triton-lang.org/">Triton documentation</a> — OpenAI / Triton project</li><li><a href="https://arxiv.org/abs/2104.04473">Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM</a> — Narayanan et al., 2021</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const $ = id => document.getElementById(id);
+  const L = (zh, en) => FA.lang() === 'en' ? en : zh;
+  const BLUE = '#1d5fd6', RED = '#d93a1f', YEL = '#ffc400', STEEL = '#22313f', GREEN = '#15803d', GREY = '#9aa6b2', ORG = '#c2410c';
+  const stk = $('stk'), opsG = $('ops'), pan = $('pan');
+  const stack = (x, color, title, layers) => {
+    S('text', { x: x + 110, y: 24, 'text-anchor': 'middle', 'font-size': 15, 'font-weight': 700, fill: color, text: title }, stk);
+    layers.forEach((t, k) => {
+      S('rect', { x: x, y: 36 + k * 52, width: 220, height: 44, rx: 6, fill: color, 'fill-opacity': .12 + k * .06, stroke: color }, stk);
+      S('text', { x: x + 110, y: 63 + k * 52, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: t }, stk);
+    });
+  };
+  stack(20, GREEN, 'NVIDIA', ['PyTorch', 'CUDA · cuBLAS · cuDNN', 'NCCL', 'GPU: SM + Tensor Core']);
+  stack(660, ORG, 'Ascend', ['PyTorch + torch_npu', 'CANN · AscendCL · ATB', 'HCCL', 'NPU: Cube + Vector · UB']);
+  const ops = [['matmul', 0], ['softmax', 0], ['layernorm', 0], ['custom CUDA kernel', 1], ['Apex AMP', 1], ['Triton kernel', 2]];
+  const opEls = ops.map((o, k) => {
+    const g = S('g', { class: 'op' }, opsG);
+    const r = S('rect', { class: 'opbox', x: 0, y: 0, width: 150, height: 26, rx: 4, fill: '#ffffff', stroke: STEEL, 'stroke-width': 1.5 }, g);
+    S('text', { x: 75, y: 18, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: '#1b2026', text: o[0] }, g);
+    return { g, r };
+  });
+  const posL = k => [258, 34 + k * 33], posR = k => [490, 34 + k * 33];
+  const adapt = S('text', { class: 'fade', x: 450, y: 238, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: GREEN, text: 'import torch_npu · transfer_to_npu' }, pan);
+  const paths3 = S('g', { class: 'fade' }, pan);
+  const p3 = [0, 1, 2].map(k => S('text', { x: 450, y: 258 + k * 20, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: '' }, paths3));
+  // UB panel
+  const ub = S('g', { class: 'fade' }, pan);
+  const ubT = S('text', { x: 40, y: 272, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: '' }, ub);
+  S('rect', { x: 200, y: 290, width: 300, height: 90, rx: 6, fill: 'none', stroke: ORG, 'stroke-width': 3 }, ub);
+  S('text', { x: 350, y: 400, 'text-anchor': 'middle', 'font-size': 12, 'font-weight': 700, fill: ORG, text: 'UB (Unified Buffer)' }, ub);
+  S('text', { x: 40, y: 318, 'font-size': 12, fill: 'currentColor', text: 'BLOCK_SIZE=1024' }, ub);
+  S('rect', { x: 210, y: 302, width: 420, height: 26, rx: 3, fill: RED, 'fill-opacity': .75 }, ub);
+  S('text', { x: 640, y: 320, 'font-size': 12, 'font-weight': 700, fill: RED, text: 'overflow!' }, ub);
+  S('text', { x: 40, y: 358, 'font-size': 12, fill: 'currentColor', text: 'BLOCK_SIZE=256' }, ub);
+  S('rect', { x: 210, y: 342, width: 105, height: 26, rx: 3, fill: GREEN, 'fill-opacity': .8 }, ub);
+  S('text', { x: 325, y: 360, 'font-size': 12, 'font-weight': 700, fill: GREEN, text: 'OK' }, ub);
+  // accuracy panel
+  const acc = S('g', { class: 'fade' }, pan);
+  const accT = S('text', { x: 40, y: 272, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: '' }, acc);
+  S('line', { x1: 40, y1: 400, x2: 400, y2: 400, stroke: 'currentColor' }, acc);
+  S('line', { x1: 40, y1: 290, x2: 40, y2: 400, stroke: 'currentColor' }, acc);
+  S('path', { d: 'M40 300 C 120 360, 220 380, 400 388', stroke: GREEN, 'stroke-width': 3, fill: 'none' }, acc);
+  S('path', { d: 'M40 300 C 120 360, 180 362, 260 350 S 360 330, 400 320', stroke: ORG, 'stroke-width': 3, fill: 'none', 'stroke-dasharray': '6 4' }, acc);
+  S('text', { x: 300, y: 300, 'font-size': 12, 'font-weight': 700, fill: GREEN, text: 'GPU loss' }, acc);
+  S('text', { x: 300, y: 318, 'font-size': 12, 'font-weight': 700, fill: ORG, text: 'NPU loss' }, acc);
+  for (let k = 0; k < 8; k++) {
+    S('rect', { x: 450 + k * 52, y: 330, width: 44, height: 34, rx: 4, fill: k === 5 ? RED : (k < 5 ? GREEN : GREY), 'fill-opacity': .6 }, acc);
+    S('text', { x: 472 + k * 52, y: 352, 'text-anchor': 'middle', 'font-size': 12, fill: '#1b2026', text: 'L' + k }, acc);
+  }
+  const accN = S('text', { x: 450, y: 388, 'font-size': 12, 'font-weight': 700, fill: RED, text: '' }, acc);
+  // version panel
+  const ver = S('g', { class: 'fade' }, pan);
+  const verT = S('text', { x: 40, y: 272, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: '' }, ver);
+  [['HDK', 'driver + firmware'], ['CANN', 'toolkit'], ['PyTorch', 'framework'], ['torch_npu', 'plugin']].forEach(([a, b], k) => {
+    S('rect', { x: 40 + k * 210, y: 300, width: 180, height: 56, rx: 8, fill: ORG, 'fill-opacity': .15, stroke: ORG, 'stroke-width': 2 }, ver);
+    S('text', { x: 130 + k * 210, y: 325, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: a }, ver);
+    S('text', { x: 130 + k * 210, y: 344, 'text-anchor': 'middle', 'font-size': 11, fill: 'currentColor', text: b }, ver);
+    if (k < 3) S('text', { x: 230 + k * 210, y: 334, 'text-anchor': 'middle', 'font-size': 18, 'font-weight': 700, fill: ORG, text: '↔' }, ver);
+  });
+  const verN = S('text', { x: 40, y: 390, 'font-size': 13, 'font-weight': 700, fill: RED, text: '' }, ver);
+  const steps = [
+    { zh: '两条产线一一对应：PyTorch ↔ PyTorch + torch_npu，CUDA ↔ CANN，NCCL ↔ HCCL，GPU（SM + Tensor Core）↔ NPU（Cube + Vector）。中间是要搬的工序（算子）。', en: 'The two lines map layer by layer: PyTorch ↔ PyTorch + torch_npu, CUDA ↔ CANN, NCCL ↔ HCCL, GPU (SM + Tensor Core) ↔ NPU (Cube + Vector). In the middle are the operations (ops) to move.' },
+    { zh: '挂转接牌：import torch_npu + transfer_to_npu。标准工序（matmul、softmax、layernorm）自动映射到 NPU，这是成本最低的自动迁移。', en: 'Hang the adapter: import torch_npu + transfer_to_npu. Standard ops (matmul, softmax, layernorm) map to the NPU automatically: the cheapest, automatic path.' },
+    { zh: '定制工装卡住了（红）：自定义 CUDA 算子没有对应实现，Apex 要换成 Apex for Ascend。三条路：重写 Ascend C、改写 Triton、换用已适配的算子/库。', en: 'Custom fixtures are stuck (red): custom CUDA kernels have no counterpart, and Apex must become Apex for Ascend. Three roads: rewrite in Ascend C, rewrite in Triton, or swap in an adapted op/library.' },
+    { zh: 'Triton 改写的坑：GPU 上 BLOCK_SIZE = 1024 没问题，NPU 的片上 UB 放不下中间变量，报错或性能骤降。先降到 256 跑通。', en: 'A Triton trap: BLOCK_SIZE = 1024 is fine on GPUs, but the NPU\'s on-chip UB can\'t hold the intermediates; it errors or slows sharply. Drop to 256 to get it running.' },
+    { zh: '跑通后对精度：两条线的 loss 曲线分叉了。用 msprobe 逐层比对，找到第一个出偏差的层（这里是 L5），再替换或修正那个算子。', en: 'Once it runs, align accuracy: the loss curves diverge. Compare layer by layer with msprobe, find the first drifting layer (L5 here), then replace or fix that op.' },
+    { zh: '最后检查版本配套：驱动 HDK、CANN、PyTorch、torch_npu 必须按官方组合匹配。版本不配套是迁移失败最常见的原因。', en: 'Finally check version pairing: HDK driver, CANN, PyTorch and torch_npu must match an official combination. Mismatched versions are the most common cause of failed migrations.' }
+  ];
+  const render = i => {
+    opEls.forEach((o, k) => {
+      const kind = ops[k][1];
+      const moved = (kind === 0 && i >= 1) || (kind === 2 && i >= 3) || (kind === 1 && i >= 4);
+      const [x, y] = moved ? posR(k) : posL(k);
+      o.g.style.transform = `translate(${x}px,${y}px)`;
+      const stuck = kind !== 0 && i === 2;
+      o.r.setAttribute('fill', stuck ? '#fde2dd' : (moved ? '#dcf5e3' : '#ffffff'));
+      o.r.setAttribute('stroke', stuck ? RED : (moved ? GREEN : STEEL));
+    });
+    adapt.classList.toggle('hide', i !== 1);
+    paths3.classList.toggle('hide', i !== 2);
+    p3[0].textContent = L('① Ascend C 重写：性能最强，工作量最大', '① Rewrite in Ascend C: fastest, most work');
+    p3[1].textContent = L('② Triton 改写：昇腾编译器后端翻译', '② Rewrite in Triton: Ascend compiler backend');
+    p3[2].textContent = L('③ 替换为已适配算子 / Apex for Ascend', '③ Swap in adapted ops / Apex for Ascend');
+    ub.classList.toggle('hide', i !== 3); acc.classList.toggle('hide', i !== 4); ver.classList.toggle('hide', i !== 5);
+    ubT.textContent = L('Triton BLOCK_SIZE 与 UB 容量', 'Triton BLOCK_SIZE vs UB capacity');
+    accT.textContent = L('精度对齐：loss 曲线 + msprobe 逐层比对', 'Accuracy alignment: loss curves + msprobe per layer');
+    accN.textContent = L('第一个偏差层：L5', 'first mismatch: L5');
+    verT.textContent = L('版本配套：四件套按官方兼容表选组合', 'Version pairing: pick all four from the official compatibility table');
+    verN.textContent = L('任何一环不匹配 → 算子缺失、梯度丢失、报错', 'Any mismatch → missing ops, lost gradients, errors');
+  };
+  FA.player('#a1', { steps, render, interval: 3200 });
+}
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const $ = id => document.getElementById(id);
+  const L = (zh, en) => FA.lang() === 'en' ? en : zh;
+  const RED = '#d93a1f', GREEN = '#15803d', ORG = '#c2410c', GREY = '#9aa6b2', PUR = '#7a3fd1';
+  const hx = $('hx'), hb = $('hbar');
+  const chips = [['NVIDIA', 'NCCL', GREEN, 1.0], ['Ascend', 'HCCL', ORG, 0.8], ['Cambricon', 'CNCL', PUR, 0.6]];
+  chips.forEach(([n, c, col], k) => {
+    const x = 40 + k * 290;
+    S('rect', { x: x, y: 20, width: 230, height: 70, rx: 8, fill: col, 'fill-opacity': .15, stroke: col, 'stroke-width': 2 }, hx);
+    S('text', { x: x + 115, y: 50, 'text-anchor': 'middle', 'font-size': 15, 'font-weight': 700, fill: col, text: n }, hx);
+    S('text', { x: x + 115, y: 72, 'text-anchor': 'middle', 'font-size': 12, fill: 'currentColor', text: c }, hx);
+  });
+  const xs = S('g', { class: 'fade' }, hx);
+  [270, 560].forEach(x => S('path', { d: `M${x + 8} 42 L ${x + 36} 70 M${x + 36} 42 L ${x + 8} 70`, stroke: RED, 'stroke-width': 5 }, xs));
+  const layer = S('g', { class: 'fade' }, hx);
+  S('rect', { x: 40, y: 100, width: 810, height: 30, rx: 6, fill: '#1d5fd6', 'fill-opacity': .85 }, layer);
+  const layerT = S('text', { x: 445, y: 120, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 700, fill: '#ffffff', text: '' }, layer);
+  const title = S('text', { x: 40, y: 160, 'font-size': 14, 'font-weight': 700, fill: 'currentColor', text: '' }, hb);
+  const bars = chips.map(([n, c, col], k) => {
+    const y = 176 + k * 36;
+    S('text', { x: 40, y: y + 17, 'font-size': 13, 'font-weight': 700, fill: col, text: n }, hb);
+    const b = S('rect', { class: 'bar', x: 150, y: y, width: 100, height: 24, rx: 3, fill: col, 'fill-opacity': .8 }, hb);
+    const w = S('rect', { class: 'bar', x: 150, y: y, width: 100, height: 24, rx: 3, fill: GREY, 'fill-opacity': .5 }, hb);
+    const t = S('text', { x: 600, y: y + 17, 'font-size': 12, fill: 'currentColor', text: '' }, hb);
+    return { b, w, t };
+  });
+  const foot = S('text', { x: 40, y: 312, 'font-size': 13, 'font-weight': 700, fill: RED, text: '' }, hb);
+  const steps = [
+    { zh: '园区里混着三种品牌的机床：NVIDIA、昇腾、寒武纪。各自的物流公司 NCCL / HCCL / CNCL 互不兼容，不能直接做跨芯片 AllReduce。', en: 'The park mixes three brands: NVIDIA, Ascend, Cambricon. Their logistics companies NCCL / HCCL / CNCL are incompatible, so no direct cross-chip AllReduce.' },
+    { zh: '加一层异构通信抽象层：负责跨厂商的集合通信和调度；软件栈各自装进容器，由 Kubernetes 统一调度。', en: 'Add a heterogeneous comm abstraction layer: it handles cross-vendor collectives and scheduling; each stack lives in its own container, scheduled by Kubernetes.' },
+    { zh: '数据并行平均分活：强机床早早做完，灰色是在等最慢的那台（木桶效应）。按示意速度 1.0 / 0.8 / 0.6：一步耗时 1/0.6 ≈ 1.67，三台共完成 3 份，吞吐 1.8，理想值 2.4，效率 75%。', en: 'Data parallel with an even split: strong machines finish early; grey is waiting for the slowest (weakest stave). With schematic speeds 1.0 / 0.8 / 0.6: a step takes 1/0.6 ≈ 1.67, the three finish 3 shares, throughput 1.8 against an ideal 2.4: 75% efficiency.' },
+    { zh: '按算力分活（异构流水线并行：大 Stage 给强芯片）：按 1.25 / 1.00 / 0.75 份分活，三台都用 1.25 完工，理论效率 100%；实际还要扣通信开销和流水线气泡。', en: 'Split work by capability (heterogeneous pipeline parallel: big stages on strong chips): shares of 1.25 / 1.00 / 0.75 make all three finish at 1.25: 100% in theory, minus communication overhead and pipeline bubbles in practice.' }
+  ];
+  const render = i => {
+    xs.classList.toggle('hide', i !== 0); layer.classList.toggle('hide', i < 1);
+    layerT.textContent = L('异构通信抽象层 + 统一调度', 'Heterogeneous comm abstraction + unified scheduling');
+    title.textContent = i < 2 ? '' : L('每步耗时（示意）：彩色 = 计算，灰色 = 等待', 'Time per step (schematic): colour = compute, grey = waiting');
+    bars.forEach((b, k) => {
+      const speed = chips[k][3];
+      const work = i === 2 ? 1 / speed : 1.0 / (chips.reduce((a, c) => a + c[3], 0) / 3);
+      const comp = i === 2 ? (1 / speed) : 1.25;
+      const slow = 1 / 0.6;
+      const show = i >= 2;
+      b.b.style.transform = `scaleX(${show ? comp * 1.9 : 0.001})`;
+      b.w.setAttribute('x', 150 + (show ? comp * 190 : 0));
+      b.w.style.transform = `scaleX(${i === 2 ? Math.max(0.001, (slow - comp) * 1.9) : 0.001})`;
+      b.t.textContent = !show ? '' : (i === 2 ? L('分到 1 份，速度 ', 'share 1, speed ') + speed : L('分到 ', 'share ') + (speed / 0.8).toFixed(2) + L(' 份', ''));
+      void work;
+    });
+    foot.textContent = i === 2 ? L('平均分：强芯片等慢芯片', 'Even split: strong chips wait for the slow one') : (i === 3 ? L('按算力分：几乎没有等待', 'Split by capability: almost no waiting') : '');
+  };
+  FA.player('#a2', { steps, render, interval: 3200 });
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="en" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NCCL 深度剖析与调优 · AI Infra</title>
+<link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/topics.js"></script>
+<script src="../assets/site.js"></script>
+<style>
+#a1 .hw{transition:stroke .4s,stroke-width .4s,fill .4s}
+#a1 .ov{transition:opacity .5s}
+#a1 .row rect{transition:fill .4s,stroke .4s}
+#a1 .hide{opacity:0}
+#a1 .ring{stroke-dasharray:10 6;animation:n1flow 1.2s linear infinite}
+@keyframes n1flow{to{stroke-dashoffset:-16}}
+@media (prefers-reduced-motion:reduce){#a1 .ring{animation:none}}
+</style>
+</head>
+<body data-topic="nccl">
+<main>
+
+<section class="sec">
+  <h2><span class="zh">工厂里的故事</span><span class="en">The factory story</span></h2>
+  <div class="story">
+    <p class="zh">集团把分厂间的运输外包给<b>物流公司 NCCL</b>。签约那天，每个分厂拿到<b>同一个合同号</b>（ncclUniqueId），凭它加入同一个调度群（communicator）。物流公司先派<b>勘测员</b>把园区地图画出来：哪两个分厂之间有<b>园区高速传送带</b>（NVLink/NVSwitch），哪些只能走普通公路（PCIe），货运站（网卡）离哪个分厂近、在哪个片区（NUMA）。</p>
+    <p class="zh">有了地图，<b>调度员</b>规划路线：环形接力还是层层上报（Ring / Tree / NVLS）；同时开几条<b>并行车道</b>（channel）——每条车道要从车间<b>借一组工人</b>（一个 CTA，占用 SM）来开车，开多了会抢生产的人手；货怎么装（protocol）：小件用<b>每件带回执的小包</b>（LL，到了就知道，但一半是包装），大件用<b>整柜加封条</b>（Simple，装得满但要等封条）。最后决定走什么路：传送带、公路、园区共享仓，还是城际干线（P2P / SHM / NET）。</p>
+    <p class="zh">调度系统有一排<b>配置开关</b>（环境变量）。老司机的规矩是：先按默认跑出<b>基线</b>，用日志（NCCL_DEBUG=INFO）看它到底选了什么，再<b>一次只拨一个开关</b>做对照。乱拨开关——比如强行指定不支持的装箱方式——轻则变慢，重则货物损坏。</p>
+    <p class="en">The group outsources inter-plant shipping to the <b>logistics company NCCL</b>. On signing day every plant receives <b>the same contract number</b> (ncclUniqueId) and uses it to join one dispatch group (the communicator). The company first sends <b>surveyors</b> to map the park: which plants share an <b>in-park high-speed conveyor</b> (NVLink/NVSwitch), which only have ordinary roads (PCIe), which freight station (NIC) is close to which plant, and which district (NUMA) each sits in.</p>
+    <p class="en">With the map, the <b>dispatcher</b> plans routes: ring relay or report-up-the-tree (Ring / Tree / NVLS); how many <b>parallel lanes</b> (channels) to open, where each lane <b>borrows a crew</b> from a workshop (a CTA, using an SM) to drive, so too many lanes steal production workers; how to pack (the protocol): small parcels <b>each with its own receipt</b> (LL: you know instantly when it lands, but half the box is packaging) or <b>full sealed containers</b> (Simple: packed full, but you wait for the seal). Finally, which road: conveyor, road, shared park warehouse, or inter-city trunk (P2P / SHM / NET).</p>
+    <p class="en">The dispatch system has a row of <b>switches</b> (environment variables). The veteran's rule: run the defaults for a <b>baseline</b>, read the log (NCCL_DEBUG=INFO) to see what it actually chose, then <b>flip one switch at a time</b> against that baseline. Flipping switches at random, such as forcing a packing mode the hardware doesn't support, makes things slower at best and corrupts the goods at worst.</p>
+  </div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">对照表</span><span class="en">Mapping table</span></h2>
+  <div class="scroll"><table class="map">
+    <thead><tr><th><span class="zh">工厂</span><span class="en">Factory</span></th><th>NCCL</th><th><span class="zh">要点</span><span class="en">Why it matters</span></th></tr></thead>
+    <tbody>
+      <tr><td><span class="zh">同一个合同号 / 调度群</span><span class="en">Same contract number / dispatch group</span></td><td>ncclUniqueId / Communicator</td><td><span class="zh">初始化很贵，不要每步重建</span><span class="en">Init is expensive; never rebuild per step</span></td></tr>
+      <tr><td><span class="zh">勘测园区地图</span><span class="en">Surveying the park map</span></td><td><span class="zh">拓扑探测（GPU/PCIe/NVLink/NIC/NUMA）</span><span class="en">Topology detection (GPU/PCIe/NVLink/NIC/NUMA)</span></td><td><span class="zh">容器里要暴露 /sys，否则地图画错</span><span class="en">Containers must expose /sys or the map is wrong</span></td></tr>
+      <tr><td><span class="zh">环形接力 / 层层上报 / 交换机代加</span><span class="en">Ring relay / tree / switch does the adding</span></td><td>Algorithm: Ring / Tree / NVLS / CollNet / PAT</td><td><span class="zh">按消息大小和规模自动选</span><span class="en">Auto-picked by size and scale</span></td></tr>
+      <tr><td><span class="zh">并行车道，每条借一组工人</span><span class="en">Parallel lanes, each with a borrowed crew</span></td><td>Channel ↔ CTA</td><td><span class="zh">太少吃不满链路，太多抢 SM</span><span class="en">Too few under-fill links; too many steal SMs</span></td></tr>
+      <tr><td><span class="zh">装箱方式</span><span class="en">Packing method</span></td><td>Protocol: LL / LL128 / Simple</td><td><span class="zh">小件要快，大件要满</span><span class="en">Small items want speed, big ones want fill</span></td></tr>
+      <tr><td><span class="zh">走传送带 / 公路 / 共享仓 / 干线</span><span class="en">Conveyor / road / shared depot / trunk line</span></td><td>Transport: P2P(NVLink/PCIe) / SHM / NET(IB, Socket)</td><td><span class="zh">backend=nccl 不代表走了 NVLink 或 RDMA</span><span class="en">backend=nccl doesn't prove NVLink or RDMA</span></td></tr>
+      <tr><td><span class="zh">货运站直接进仓库提货</span><span class="en">Freight station loads straight from the warehouse</span></td><td>GPUDirect RDMA (GDR)</td><td><span class="zh">网卡直接读写显存，绕过主机内存</span><span class="en">NIC reads/writes GPU memory, skipping host RAM</span></td></tr>
+      <tr><td><span class="zh">调度系统的配置开关</span><span class="en">Dispatch system switches</span></td><td><span class="zh">NCCL_* 环境变量</span><span class="en">NCCL_* environment variables</span></td><td><span class="zh">先基线、再单变量 A/B</span><span class="en">Baseline first, then one-variable A/B</span></td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">动画：一次 All-Reduce 背后的调度</span><span class="en">Animation: the dispatch behind one all-reduce</span></h2>
+  <p class="zh">一台 8 卡服务器（简化的 DGX 式布局）：8 张 GPU 挂在 NVSwitch 上，每两张 GPU 共享一个 PCIe 交换机和一张网卡。右侧是调度面板。</p>
+  <p class="en">One 8-GPU server (a simplified DGX-style layout): 8 GPUs on an NVSwitch, each pair sharing a PCIe switch and a NIC. The right side is the dispatch board.</p>
+  <div class="anim" id="a1"><div class="stage">
+    <svg viewBox="0 0 900 440" role="img" aria-label="NCCL dispatch animation">
+      <g id="n1hw"></g>
+      <g id="n1ov"></g>
+      <g id="n1panel"></g>
+    </svg>
+  </div></div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">真正的概念</span><span class="en">The real concept</span></h2>
+  <p class="zh"><b>NCCL</b>（NVIDIA Collective Communications Library，读作 “Nickel”）是 NVIDIA GPU 的集合通信库，PyTorch DDP/FSDP、Megatron、DeepSpeed 的默认后端。它把每个集合操作实现为<b>一个 CUDA kernel</b>，在创建 communicator 时确定的逻辑拓扑上执行 send / recv / reduce / copy 原语序列；调用接收 <code>stream</code> 参数，<b>入队即返回</b>，完成要靠 stream / event 语义确认。</p>
+  <p class="en"><b>NCCL</b> (NVIDIA Collective Communications Library, “Nickel”) is the collective library for NVIDIA GPUs and the default backend of PyTorch DDP/FSDP, Megatron and DeepSpeed. Each collective runs as <b>one CUDA kernel</b> executing a sequence of send / recv / reduce / copy primitives over a logical topology fixed when the communicator is created. Calls take a <code>stream</code> argument and <b>return once enqueued</b>; completion follows stream / event semantics.</p>
+  <h3><span class="zh">七个概念的分工</span><span class="en">Seven concepts, seven jobs</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">概念</span><span class="en">Concept</span></th><th><span class="zh">决定什么</span><span class="en">Decides</span></th></tr></thead>
+    <tbody>
+      <tr><td>Collective</td><td><span class="zh">货最终要到哪里（语义）</span><span class="en">Where the goods must end up (semantics)</span></td></tr>
+      <tr><td>Algorithm</td><td><span class="zh">车辆按环、树还是交换机卸载走</span><span class="en">Whether trucks go by ring, tree or switch offload</span></td></tr>
+      <tr><td>Protocol</td><td><span class="zh">每次装卸的粒度与同步方式</span><span class="en">Granularity and sync of each hand-off</span></td></tr>
+      <tr><td>Channel / CTA</td><td><span class="zh">并行使用多少条运输流水线</span><span class="en">How many parallel pipelines run</span></td></tr>
+      <tr><td>Transport</td><td><span class="zh">底层走 NVLink、PCIe P2P、SHM、RDMA 还是 Socket</span><span class="en">NVLink, PCIe P2P, SHM, RDMA or socket underneath</span></td></tr>
+      <tr><td>Topology</td><td><span class="zh">哪些路近、哪些路绕远或争用</span><span class="en">Which paths are short, long or contended</span></td></tr>
+      <tr><td>CUDA Stream</td><td><span class="zh">通信何时发生、能否与计算重叠</span><span class="en">When comm runs and whether it overlaps compute</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">算法选择：两阶段</span><span class="en">Algorithm selection in two phases</span></h3>
+  <p class="zh">①<b>拓扑图搜索</b>：根据节点数、每节点 GPU 数、NVLink 拓扑和网络带宽，为每种算法搜出通信路径（环的顺序、树的形状、channel 数）。②<b>调优模型</b>：用按 GPU 架构（Volta/Ampere/Hopper/Blackwell）内置的延迟、带宽常数，预测每个“算法 + 协议”组合对每个消息大小的时间，挑最快的。NCCL 共有 Ring、Tree、CollNetDirect、CollNetChain、NVLS、NVLSTree（新版本还有 PAT）等算法；Ring 支持所有集合，Tree 只用于 All-Reduce。NVLS 需要支持 NVLink SHARP 的第三代 NVSwitch（Hopper 及之后的系统），不能靠环境变量在消费卡上“模拟”。</p>
+  <p class="en">(1) <b>Topology graph search</b>: from node count, GPUs per node, NVLink topology and network bandwidth, NCCL searches paths for each algorithm (ring order, tree shape, channel count). (2) <b>Tuning model</b>: using built-in latency and bandwidth constants per GPU architecture (Volta/Ampere/Hopper/Blackwell), it predicts the time of each algorithm + protocol pair for each message size and picks the fastest. Algorithms include Ring, Tree, CollNetDirect, CollNetChain, NVLS, NVLSTree (and PAT in newer versions); ring supports every collective, tree only all-reduce. NVLS needs third-gen NVSwitch with NVLink SHARP (Hopper-era systems and later) and cannot be “emulated” on consumer cards with an env var.</p>
+  <h3><span class="zh">三种协议</span><span class="en">Three protocols</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">协议</span><span class="en">Protocol</span></th><th><span class="zh">怎么同步</span><span class="en">How it syncs</span></th><th><span class="zh">有效载荷</span><span class="en">Payload</span></th><th><span class="zh">适合</span><span class="en">Best for</span></th></tr></thead>
+    <tbody>
+      <tr><td>LL</td><td><span class="zh">8 字节原子写 = 4 B 数据 + 4 B 标志，接收方轮询标志</span><span class="en">8-byte atomic store = 4 B data + 4 B flag; receiver polls the flag</span></td><td>~50%</td><td><span class="zh">小消息，最低延迟</span><span class="en">Small messages, lowest latency</span></td></tr>
+      <tr><td>LL128</td><td><span class="zh">128 字节一行 = 120 B 数据 + 8 B 标志，依赖硬件 128B 写的原子性</span><span class="en">128-byte line = 120 B data + 8 B flag; relies on 128 B store atomicity in hardware</span></td><td>~94%</td><td><span class="zh">中等消息，平衡；仅受支持平台</span><span class="en">Medium messages; supported platforms only</span></td></tr>
+      <tr><td>Simple</td><td><span class="zh">大块数据写完后内存栅栏 + 标志</span><span class="en">Large chunks, then a memory fence + flag</span></td><td>~100%</td><td><span class="zh">大消息，最高带宽，延迟较高</span><span class="en">Large messages, top bandwidth, higher latency</span></td></tr>
+    </tbody>
+  </table></div>
+  <div class="callout"><b><span class="zh">警告</span><span class="en">Warning</span></b><span class="zh">官方不鼓励把 NCCL_PROTO 当通用优化旋钮；在不支持的平台强制 LL128 有<b>数据损坏</b>风险。只用于受控 A/B 或规避已知 bug，之后恢复自动选择。</span><span class="en">The official docs discourage using NCCL_PROTO as a general tuning knob; forcing LL128 on unsupported platforms risks <b>data corruption</b>. Use it only for controlled A/B tests or known-bug workarounds, then go back to auto.</span></div>
+  <h3><span class="zh">关键环境变量</span><span class="en">Key environment variables</span></h3>
+  <div class="scroll"><table>
+    <thead><tr><th><span class="zh">变量</span><span class="en">Variable</span></th><th><span class="zh">作用</span><span class="en">Purpose</span></th><th><span class="zh">用法提示</span><span class="en">How to use it</span></th></tr></thead>
+    <tbody>
+      <tr><td><code>NCCL_DEBUG</code></td><td>WARN / INFO / TRACE</td><td><span class="zh">排障用 INFO，看选了什么算法、transport；INFO 多不等于出错</span><span class="en">INFO for debugging: shows algorithm and transport; lots of INFO is not an error</span></td></tr>
+      <tr><td><code>NCCL_DEBUG_SUBSYS</code></td><td>INIT, GRAPH, NET, COLL, P2P, ALL</td><td><span class="zh">只看某个子系统</span><span class="en">Limit to one subsystem</span></td></tr>
+      <tr><td><code>NCCL_DEBUG_FILE</code></td><td><span class="zh">日志写文件</span><span class="en">Log to file</span></td><td><span class="zh">文件名带 %h、%p，否则多进程互相覆盖</span><span class="en">Include %h and %p or processes overwrite each other</span></td></tr>
+      <tr><td><code>NCCL_SOCKET_IFNAME</code></td><td><span class="zh">选 IP 网卡</span><span class="en">Pick the IP interface</span></td><td><code>=eth0</code> <span class="zh">精确，</span><span class="en">exact, </span><code>^docker</code> <span class="zh">排除；防止选到 docker/VPN 网卡</span><span class="en">exclude; avoids docker/VPN interfaces</span></td></tr>
+      <tr><td><code>NCCL_IB_HCA</code></td><td><span class="zh">选 InfiniBand/RoCE 设备</span><span class="en">Pick IB/RoCE devices</span></td><td><span class="zh">如 mlx5_0:1；用 ibv_devices / ibdev2netdev 确认，别照抄</span><span class="en">e.g. mlx5_0:1; confirm with ibv_devices / ibdev2netdev, don't copy blindly</span></td></tr>
+      <tr><td><code>NCCL_IB_GID_INDEX</code></td><td><span class="zh">RoCE 的 GID 索引</span><span class="en">RoCE GID index</span></td><td><span class="zh">配错常表现为初始化挂起或超时</span><span class="en">Wrong value often shows up as init hang or timeout</span></td></tr>
+      <tr><td><code>NCCL_ALGO</code></td><td>Ring / Tree / NVLS / CollNet / PAT</td><td><span class="zh">默认不设；只做受控对照</span><span class="en">Leave unset; only for controlled comparisons</span></td></tr>
+      <tr><td><code>NCCL_PROTO</code></td><td>LL / LL128 / Simple</td><td><span class="zh">同上，勿强制 LL128</span><span class="en">Same; never force LL128</span></td></tr>
+      <tr><td><code>NCCL_MIN_NCHANNELS</code> / <code>NCCL_MAX_NCHANNELS</code></td><td><span class="zh">channel 数范围</span><span class="en">Channel count range</span></td><td><span class="zh">新版本还有 NCCL_MIN_CTAS / MAX_CTAS；旧的 *_NRINGS 已过时</span><span class="en">Newer versions add NCCL_MIN_CTAS / MAX_CTAS; old *_NRINGS names are obsolete</span></td></tr>
+      <tr><td><code>NCCL_BUFFSIZE</code></td><td><span class="zh">每通道缓冲大小（默认 4 MiB）</span><span class="en">Per-channel buffer (default 4 MiB)</span></td><td><span class="zh">加大占显存，不是“万能提速”</span><span class="en">Bigger costs memory; not a magic speed-up</span></td></tr>
+      <tr><td><code>NCCL_P2P_DISABLE</code> / <code>NCCL_SHM_DISABLE</code> / <code>NCCL_IB_DISABLE</code></td><td><span class="zh">关掉某种 transport</span><span class="en">Turn off a transport</span></td><td><span class="zh">仅诊断：关了变慢说明原路径有效；关 IB 反而更快说明 RDMA 配置有问题</span><span class="en">Diagnosis only: slower when off means the path works; faster with IB off means RDMA is misconfigured</span></td></tr>
+      <tr><td><code>NCCL_P2P_LEVEL</code></td><td><span class="zh">P2P 允许的最远距离</span><span class="en">Farthest distance allowed for P2P</span></td><td>LOC / NVL / PIX / PXB / PHB / SYS</td></tr>
+      <tr><td><code>NCCL_TOPO_FILE</code> / <code>NCCL_TOPO_DUMP_FILE</code> / <code>NCCL_GRAPH_DUMP_FILE</code></td><td><span class="zh">读入 / 导出拓扑；导出搜索出的图</span><span class="en">Load / dump topology; dump the searched graph</span></td><td><span class="zh">核对“地图”是否画对；千卡集群可手写拓扑</span><span class="en">Check the “map” is right; hand-write it for big clusters</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3><span class="zh">algbw 与 busbw</span><span class="en">algbw vs busbw</span></h3>
+  <p class="zh">nccl-tests 报三个数：<code>time</code>、<code>algbw</code> = 数据量 / 时间、<code>busbw</code> = 按集合的数据运动模式归一化后的带宽，便于和硬件能力、不同 rank 数比较。它仍不是“某一根线的物理速率”。</p>
+  <p class="en">nccl-tests reports <code>time</code>, <code>algbw</code> = size / time, and <code>busbw</code>, normalised by the collective's data-movement pattern so it can be compared with hardware and across rank counts. It is still not “the physical rate of one link”.</p>
+  <div class="formula">All-Reduce:  busbw = algbw × 2(N−1)/N</div>
+  <div class="formula">All-Gather / Reduce-Scatter:  busbw = algbw × (N−1)/N</div>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">例子：建立基线、读懂数字</span><span class="en">Example: build a baseline and read the numbers</span></h2>
+  <pre><code># 1) Baseline with auto selection, logs per host/process
+NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,GRAPH,NET \
+NCCL_DEBUG_FILE=/tmp/nccl.%h.%p.log \
+./build/all_reduce_perf -b 8 -e 512M -f 2 -g 8     # 8 B .. 512 MiB, doubling, 8 GPUs
+
+# 2) What did NCCL pick? (abbreviated log lines)
+#   NCCL INFO Channel 00/16 :    0   1   2   3   4   5   6   7
+#   NCCL INFO Channel 00/0 : 0[0] -&gt; 1[1] via P2P/CUMEM      &lt;- NVLink/P2P, good
+#   NCCL INFO NET/IB : Using [0]mlx5_0:1/IB ...              &lt;- RDMA, not Socket
+#   NCCL INFO ... GPU Direct RDMA Enabled ...
+
+# 3) One-variable A/B, same message range, then restore defaults
+NCCL_ALGO=Ring ./build/all_reduce_perf -b 8 -e 512M -f 2 -g 8
+NCCL_ALGO=Tree ./build/all_reduce_perf -b 8 -e 512M -f 2 -g 8
+NCCL_P2P_DISABLE=1 ./build/all_reduce_perf -b 1M -e 512M -f 2 -g 8   # diagnosis only</code></pre>
+  <p class="zh"><b>换算 busbw（假设的数字，只为演示公式）：</b>8 卡 All-Reduce，消息 1 GiB = 1,073,741,824 B，测得 time = 7.8 ms。algbw = 1,073,741,824 / 0.0078 s ≈ <b>137.7 GB/s</b>；busbw = 137.7 × 2×7/8 = 137.7 × 1.75 ≈ <b>241 GB/s</b>。busbw 才能拿去和 NVLink 能力或别的 rank 数比较；algbw 会因为 N 不同而“看起来”不一样。</p>
+  <p class="en"><b>Converting to busbw (made-up numbers, just to show the formula):</b> 8-GPU all-reduce, 1 GiB = 1,073,741,824 B, measured time = 7.8 ms. algbw = 1,073,741,824 / 0.0078 s ≈ <b>137.7 GB/s</b>; busbw = 137.7 × 2×7/8 = 137.7 × 1.75 ≈ <b>241 GB/s</b>. Compare busbw, not algbw, with NVLink capability or with other rank counts; algbw shifts just because N differs.</p>
+  <p class="zh"><b>读曲线</b>：从 8 B 扫到 512 MiB，会看到四段——固定延迟区（时间几乎不变）、带宽爬升区、平台区（busbw 稳定，接近链路能力）、偶尔的大消息下降区。小消息慢就去减少调用次数，大消息吃不满就查链路、PCIe/NIC 争用和算法。调参之后一定要用真实训练的 step time 复验：通信 microbenchmark 变快，不代表端到端变快。</p>
+  <p class="en"><b>Reading the curve</b>: sweeping 8 B to 512 MiB shows four zones: a fixed-latency zone (time barely changes), a bandwidth ramp, a plateau (busbw steady near link capability) and sometimes a large-message dip. Slow small messages mean fewer calls; an unfilled plateau means checking links, PCIe/NIC contention and the algorithm. After any tuning, re-check with real training step time: a faster comm microbenchmark does not guarantee a faster end-to-end step.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">常见误区</span><span class="en">Common mistakes</span></h2>
+  <ul class="pitfalls zh">
+    <li><b>一上来乱设几十个 NCCL 变量。</b>Hang 的首要嫌疑是语义（各 rank 调用顺序/形状不一致、某 rank OOM 或数据少一个 batch）和连通性，不是算法不够快。</li>
+    <li><b>把 backend=nccl 当成“走了 NVLink + RDMA”。</b>要用 INFO 日志、<code>nvidia-smi topo -m</code>、<code>ib_write_bw</code> 和 transport 对照实验证明。</li>
+    <li><b>容器里 /dev/shm 太小或没暴露 /sys。</b>用 <code>--ipc=host</code> 或足够大的 <code>--shm-size</code>，加 <code>--ulimit memlock=-1</code>。</li>
+    <li><b>多网卡机器不设 NCCL_SOCKET_IFNAME / NCCL_IB_HCA。</b>选到 docker0 或 VPN 网卡常表现为初始化慢或挂起。</li>
+    <li><b>旧资料的变量照抄到新版本。</b>如 NCCL_MAX_RINGS、把 NCCL_NTHREADS 当 CPU 线程数；升级 NCCL 后要重跑基线。</li>
+  </ul>
+  <ul class="pitfalls en">
+    <li><b>Setting dozens of NCCL variables up front.</b> The prime suspects for a hang are semantics (mismatched order/shape across ranks, one rank OOM or one batch short) and connectivity, not a slow algorithm.</li>
+    <li><b>Assuming backend=nccl means NVLink + RDMA.</b> Prove it with INFO logs, <code>nvidia-smi topo -m</code>, <code>ib_write_bw</code> and transport A/B tests.</li>
+    <li><b>Tiny /dev/shm or hidden /sys in containers.</b> Use <code>--ipc=host</code> or a large <code>--shm-size</code>, plus <code>--ulimit memlock=-1</code>.</li>
+    <li><b>Multi-NIC hosts without NCCL_SOCKET_IFNAME / NCCL_IB_HCA.</b> Picking docker0 or a VPN interface shows up as slow init or a hang.</li>
+    <li><b>Copying old variables into new versions.</b> E.g. NCCL_MAX_RINGS, or treating NCCL_NTHREADS as CPU threads. Re-run the baseline after every NCCL upgrade.</li>
+  </ul>
+  <details class="qa"><summary><span class="zh">面试题：Algorithm 和 Protocol 有什么区别？</span><span class="en">Interview: what's the difference between algorithm and protocol?</span></summary><div>
+    <p class="zh">Algorithm 决定 rank 与链路之间的整体通信拓扑（Ring、Tree、NVLS）；Protocol 决定每条链路上数据传输和同步的粒度与机制（LL 用带标志的 8 字节、LL128 用带标志的 128 字节行、Simple 用大块 + 栅栏）。前者影响步数和链路利用，后者影响每步的延迟和有效载荷。</p>
+    <p class="en">The algorithm sets the overall pattern across ranks and links (Ring, Tree, NVLS). The protocol sets the granularity and sync mechanism on each link (LL: 8 bytes with a flag; LL128: 128-byte lines with a flag; Simple: big chunks plus a fence). The first affects step count and link use; the second affects per-step latency and payload efficiency.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：训练报 NCCL Watchdog timeout，怎么排查？</span><span class="en">Interview: training hits an NCCL watchdog timeout. How do you debug it?</span></summary><div>
+    <p class="zh">它是“兜底型”错误，任何让某 rank 永远等待的原因都会触发。顺序：①各 rank 步数是否一致（drop_last、DistributedSampler、每个 epoch 调 set_epoch）；②是否有 rank 走了不同分支、OOM 或异常没进入集合；③NCCL_DEBUG=INFO 看初始化和网卡选择，核对 NCCL_SOCKET_IFNAME、NCCL_IB_HCA、GID；④PyTorch Flight Recorder 看谁在等谁；⑤NCCL 2.24+ 用 RAS（ncclras）查 communicator 健康。</p>
+    <p class="en">It is a catch-all: anything that leaves a rank waiting forever triggers it. Order: (1) do all ranks run the same number of steps (drop_last, DistributedSampler, set_epoch every epoch)? (2) did a rank take a different branch, OOM or throw before the collective? (3) NCCL_DEBUG=INFO to check init and NIC choice; verify NCCL_SOCKET_IFNAME, NCCL_IB_HCA, GID; (4) PyTorch Flight Recorder to see who waits on whom; (5) on NCCL 2.24+, RAS (ncclras) for communicator health.</p>
+  </div></details>
+  <details class="qa"><summary><span class="zh">面试题：如何证明 NCCL 用的是 RDMA 而不是 Socket？</span><span class="en">Interview: how do you prove NCCL uses RDMA, not sockets?</span></summary><div>
+    <p class="zh">看 INIT/NET/GRAPH 日志里的 <code>NET/IB</code> 与 GDR 信息、网卡计数器和 <code>ib_write_bw</code> 基线；再用 <code>NCCL_IB_DISABLE=1</code> 做受控对照：应明显变慢。不能仅凭装了 OFED/驱动就下结论。</p>
+    <p class="en">Check INIT/NET/GRAPH logs for <code>NET/IB</code> and GDR lines, NIC counters and an <code>ib_write_bw</code> baseline; then run a controlled A/B with <code>NCCL_IB_DISABLE=1</code>, which should be clearly slower. Having OFED/drivers installed proves nothing.</p>
+  </div></details>
+</section>
+
+<section class="remember">
+  <h2><span class="zh">一句话记住</span><span class="en">Remember it in one line</span></h2>
+  <p class="zh">NCCL 是物流调度系统：先画地图（拓扑），再定路线（算法）、车道（channel）、装箱（协议）和路种（transport）；开关先看日志、一次只拨一个。</p>
+  <p class="en">NCCL is the dispatch system: map first (topology), then route (algorithm), lanes (channels), packing (protocol) and road type (transport). Read the log before touching switches, and flip one at a time.</p>
+</section>
+
+<section class="sec">
+  <h2><span class="zh">相关知识点</span><span class="en">Related stations</span></h2>
+  <div class="related" data-ids="collectives,ring-tree,comm-overlap,cluster-network,interconnect,nsight-systems"></div>
+  <div class="src"><span class="zh">参考资料：</span><span class="en">References: </span>
+    <ul><li><a href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/">NCCL User Guide (environment variables, troubleshooting)</a> — NVIDIA</li><li><a href="https://github.com/NVIDIA/nccl-tests">nccl-tests (incl. algbw / busbw definitions)</a> — NVIDIA</li><li><a href="https://github.com/NVIDIA/nccl">NCCL source code</a> — NVIDIA</li><li><a href="https://docs.pytorch.org/docs/stable/distributed.html">torch.distributed documentation</a> — PyTorch</li></ul>
+  </div>
+</section>
+
+</main>
+<script>
+{
+  const S = (t, a, p) => FA.svg(t, a, p);
+  const DEPT = '#0369a1';
+  const hw = document.getElementById('n1hw'), ov = document.getElementById('n1ov'), pn = document.getElementById('n1panel');
+  const gx = k => { const p = k >> 1; return 92 + p * 128 + (k % 2 ? 30 : -30); };
+  const px = p => 92 + p * 128;
+  const box = (x, y, w, h, label, fs, cls) => {
+    const g = S('g', {}, hw);
+    const r = S('rect', { class: 'hw', x, y, width: w, height: h, rx: 6, fill: '#22313f', 'fill-opacity': .08, stroke: '#9aa6b2', 'stroke-width': 1.5 }, g);
+    S('text', { x: x + w / 2, y: y + h / 2 + 5, 'text-anchor': 'middle', 'font-size': fs || 12, 'font-weight': 700, fill: 'currentColor', text: label }, g);
+    return r;
+  };
+  const wire = (x1, y1, x2, y2) => S('line', { class: 'hw', x1, y1, x2, y2, stroke: '#9aa6b2', 'stroke-width': 1.5 }, hw);
+  // CPUs
+  const cpus = [box(30, 14, 250, 30, 'CPU 0 · NUMA 0', 13), box(286, 14, 250, 30, 'CPU 1 · NUMA 1', 13)];
+  // NICs and PCIe switches
+  const nics = [], sws = [], cpuW = [], nicW = [];
+  for (let p = 0; p < 4; p++) {
+    cpuW.push(wire(px(p) - 30, 44, px(p) - 30, 112));
+    nics.push(box(px(p) + 2, 60, 56, 28, 'mlx5_' + p, 12));
+    nicW.push(wire(px(p) + 30, 88, px(p) + 30, 112));
+    sws.push(box(px(p) - 58, 112, 116, 28, 'PCIe SW', 12));
+  }
+  // GPUs
+  const gpus = [], gW = [], nvW = [];
+  for (let k = 0; k < 8; k++) {
+    gW.push(wire(gx(k), 140, gx(k), 168));
+    gpus.push(box(gx(k) - 26, 168, 52, 40, 'GPU' + k, 12));
+    nvW.push(wire(gx(k), 208, gx(k), 250));
+  }
+  const nvs = box(50, 250, 468, 30, 'NVSwitch  (NVLink, all-to-all)', 13);
+  // rank badges
+  const badges = [];
+  for (let k = 0; k < 8; k++) {
+    const g = S('g', { class: 'ov hide' }, ov);
+    S('circle', { cx: gx(k) + 22, cy: 166, r: 10, fill: '#ffc400' }, g);
+    S('text', { x: gx(k) + 22, y: 170, 'text-anchor': 'middle', 'font-size': 11, 'font-weight': 700, fill: '#1b2026', text: k }, g);
+    badges.push(g);
+  }
+  // GDR path
+  const gdr = S('path', { class: 'ov hide', d: `M${gx(0)} 170 L${gx(0)} 126 L${px(0) + 30} 126 L${px(0) + 30} 74 L${px(0) + 70} 74`, fill: 'none', stroke: '#d93a1f', 'stroke-width': 4 }, ov);
+  const gdrT = S('text', { class: 'ov hide', x: px(0) + 74, y: 70, 'font-size': 12, 'font-weight': 700, fill: '#d93a1f', text: 'GDR → IB' }, ov);
+  // rings (channels): through GPUs, return below NVSwitch
+  const rc = ['#0369a1', '#15803d', '#c2410c', '#7a3fd1'];
+  const rings = rc.map((c, i) => {
+    const y = 214 + i * 7, yb = 292 + i * 9;
+    const d = `M${gx(0) - 10} ${y} L${gx(7) + 10} ${y} L${gx(7) + 10 + 6 * (i + 1)} ${y} L${gx(7) + 10 + 6 * (i + 1)} ${yb} L${gx(0) - 10 - 6 * (i + 1)} ${yb} L${gx(0) - 10 - 6 * (i + 1)} ${y} Z`;
+    return S('path', { class: 'ov ring hide', d, fill: 'none', stroke: c, 'stroke-width': 3 }, ov);
+  });
+  const ringT = S('text', { class: 'ov hide', x: 283, y: 345, 'text-anchor': 'middle', 'font-size': 13, fill: 'currentColor', text: '' }, ov);
+  // protocol bars (left bottom)
+  const proto = S('g', { class: 'ov hide' }, ov);
+  const pb = (y, name, cells, dataW, flagW, note) => {
+    S('text', { x: 30, y: y + 15, 'font-size': 13, 'font-weight': 700, fill: 'currentColor', text: name }, proto);
+    let x = 100;
+    for (let i = 0; i < cells; i++) {
+      S('rect', { x, y, width: dataW, height: 20, fill: '#1d5fd6' }, proto); x += dataW;
+      S('rect', { x, y, width: flagW, height: 20, fill: '#ffc400' }, proto); x += flagW + 2;
+    }
+    S('text', { x: x + 8, y: y + 15, 'font-size': 12, fill: 'currentColor', text: note }, proto);
+  };
+  pb(352, 'LL', 8, 14, 14, '4B data + 4B flag  → ~50%');
+  pb(380, 'LL128', 2, 105, 7, '120B + 8B flag → ~94%');
+  pb(408, 'Simple', 1, 226, 4, 'big chunk + fence → ~100%');
+  // panel
+  S('rect', { x: 580, y: 14, width: 305, height: 412, rx: 10, fill: '#22313f', 'fill-opacity': .06, stroke: '#9aa6b2' }, pn);
+  S('text', { x: 598, y: 40, 'font-size': 15, 'font-weight': 700, fill: DEPT, text: 'NCCL dispatch board' }, pn);
+  const rowsDef = ['Communicator', 'Topology', 'Transport', 'Graph', 'Channels', 'Algorithm', 'Protocol', 'Launch'];
+  const rows = rowsDef.map((n, i) => {
+    const g = S('g', { class: 'row' }, pn);
+    const r = S('rect', { x: 592, y: 54 + i * 46, width: 281, height: 40, rx: 6, fill: 'transparent', stroke: '#9aa6b2', 'stroke-opacity': .5 }, g);
+    S('text', { x: 602, y: 70 + i * 46, 'font-size': 11, 'font-weight': 700, fill: 'currentColor', opacity: .65, text: n.toUpperCase() }, g);
+    const v = S('text', { x: 602, y: 87 + i * 46, 'font-size': 13, style: 'font-family:var(--mono)', fill: 'currentColor', text: '' }, g);
+    return { r, v };
+  });
+  const vals = [
+    'ncclCommInitRank × 8 (same id)',
+    'GPU8 NVSwitch PCIeSW4 NIC4 NUMA2',
+    'P2P/NVLink · NET/IB + GDR',
+    'ring 0 1 2 3 4 5 6 7 (+tree)',
+    '4 channels = 4 CTAs / GPU',
+    '1 KiB → Tree · 256 MiB → Ring',
+    'LL · LL128 · Simple',
+    'ncclAllReduce(.., stream) ↵'
+  ];
+  const steps = [
+    { zh: '签约：rank 0 生成 ncclUniqueId 并分发，8 个进程用同一个 id 调 ncclCommInitRank，组成一个 communicator（同一个合同号进同一个调度群）。', en: 'Sign-up: rank 0 creates an ncclUniqueId and shares it; all 8 processes call ncclCommInitRank with that id and form one communicator (one contract number, one dispatch group).' },
+    { zh: '勘测：NCCL 读取 /sys 和驱动信息，画出 GPU、PCIe 交换机、NVSwitch、网卡和 NUMA 的地图。容器没暴露 /sys，地图就会画错。', en: 'Survey: NCCL reads /sys and driver info to map GPUs, PCIe switches, NVSwitch, NICs and NUMA. If the container hides /sys, the map is wrong.' },
+    { zh: '选路种：机内走 NVLink（P2P）；出机器时，GPU0 通过同一个 PCIe 交换机下的 mlx5_0 用 GPUDirect RDMA 直接发货——就近的货运站，不绕主机内存。', en: 'Pick road types: inside the box, NVLink (P2P). Leaving the box, GPU0 ships via mlx5_0 under the same PCIe switch with GPUDirect RDMA: the nearest freight station, no detour through host memory.' },
+    { zh: '规划路线：拓扑图搜索给出环的顺序（也会搜树）。在 NVSwitch 上任意两卡等距，环顺序简单；在 PCIe 机器上要避免环跨 CPU 插槽。', en: 'Plan routes: graph search yields the ring order (and trees too). On an NVSwitch every pair is equidistant, so the order is easy; on PCIe boxes rings should avoid crossing CPU sockets.' },
+    { zh: '开车道：数据被分给多个 channel 并行推进，每个 channel 在每张 GPU 上由一个 CTA 执行。车道少吃不满 NVLink，多了会抢计算用的 SM。', en: 'Open lanes: data is split across several channels running in parallel; each channel is one CTA on every GPU. Too few lanes under-fill NVLink; too many steal SMs from compute.' },
+    { zh: '选算法：调优模型按架构常数预测每种“算法+协议”的时间，按消息大小挑最快的：小消息常选 Tree，大消息常选 Ring（有 NVLS 硬件时可能选 NVLS）。', en: 'Pick the algorithm: the tuning model predicts each algorithm + protocol time from per-architecture constants and picks the fastest per message size: small often Tree, large often Ring (NVLS where the hardware has it).' },
+    { zh: '选装箱：LL 每 8 字节一半是标志，最快到但只装一半；LL128 每 128 字节只花 8 字节做标志；Simple 整块装满再上封条（栅栏），带宽最高延迟也最高。', en: 'Pick packing: LL spends half of every 8 bytes on a flag (fastest arrival, half full); LL128 spends 8 of every 128 bytes; Simple fills whole chunks then seals them with a fence (top bandwidth, highest latency).' },
+    { zh: '发车：ncclAllReduce(sendbuf, recvbuf, n, ncclFloat, ncclSum, comm, stream) 只是把一个 kernel 放进 stream 就返回；NCCL_DEBUG=INFO 会把上面每个决定打印出来。', en: 'Dispatch: ncclAllReduce(sendbuf, recvbuf, n, ncclFloat, ncclSum, comm, stream) just enqueues one kernel on the stream and returns; NCCL_DEBUG=INFO prints every decision above.' }
+  ];
+  const hl = (el, on, c) => { el.setAttribute('stroke', on ? (c || DEPT) : '#9aa6b2'); el.setAttribute('stroke-width', on ? 3 : 1.5); };
+  const render = i => {
+    badges.forEach(b => b.classList.toggle('hide', i < 0));
+    cpus.concat(nics, sws, [nvs]).forEach(e => hl(e, i === 1));
+    cpuW.concat(nicW, gW, nvW).forEach(e => hl(e, i === 1));
+    gpus.forEach(e => hl(e, i === 0 || i === 1, i === 0 ? '#ffc400' : DEPT));
+    if (i === 2) { hl(nvs, true, '#15803d'); nvW.forEach(e => hl(e, true, '#15803d')); hl(nics[0], true, '#d93a1f'); hl(sws[0], true, '#d93a1f'); }
+    gdr.classList.toggle('hide', i !== 2); gdrT.classList.toggle('hide', i !== 2);
+    rings.forEach((r, k) => r.classList.toggle('hide', !((i === 3 && k === 0) || (i >= 4 && i <= 5) || i === 7)));
+    ringT.classList.toggle('hide', !(i >= 3 && i <= 5));
+    ringT.textContent = i === 3 ? 'channel 0: ring 0→1→…→7→0' : '4 channels, each moves 1/4 of the data';
+    proto.classList.toggle('hide', i !== 6);
+    rows.forEach((r, k) => {
+      r.v.textContent = k <= i ? vals[k] : '';
+      r.r.setAttribute('fill', k === i ? '#ffc400' : 'transparent');
+      r.r.setAttribute('fill-opacity', k === i ? .35 : 0);
+      r.r.setAttribute('stroke', k === i ? '#d93a1f' : '#9aa6b2');
+    });
+  };
+  FA.player('#a1', { steps, render, interval: 3400 });
+}
+</script>
+</body>
+</html>
