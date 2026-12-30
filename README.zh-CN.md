@@ -53,6 +53,12 @@ Warp、ZeRO、Ring All-Reduce、KV Cache 这些概念读的时候都懂，过几
 | 接单交付中心 | Prefill / Decode、连续批处理、KV Cache、PagedAttention、投机解码、PD 分离、MoE 推理 |
 | 新产品线与练兵场 | RLHF / DPO、实战项目阶梯、面试题 |
 
+## 实测笔记
+
+真实部署，实测数据。
+
+- [在没有 NVLink 的 8 卡 A100 PCIe 上部署 DeepSeek-V4.1-Flash：瓶颈在哪，什么有用](https://wuxuedaifu.github.io/AI-Infra-Factory/notes/dsv41-a100-pcie.zh.html)（2026-12-31）· [English](https://wuxuedaifu.github.io/AI-Infra-Factory/notes/dsv41-a100-pcie.html)
+
 ## 本地打开
 
 无需构建，没有依赖。克隆仓库后用浏览器打开 `index.html` 即可。

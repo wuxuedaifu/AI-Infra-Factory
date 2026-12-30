@@ -53,6 +53,12 @@ Some pages also have calculators: GPU memory for a model, KV-cache size, pipelin
 | Order fulfillment | Prefill / decode, continuous batching, KV cache, PagedAttention, speculative decoding, PD disaggregation, MoE inference |
 | Frontier & practice | RLHF / DPO, hands-on project ladder, interview questions |
 
+## Field notes
+
+Real deployments, measured numbers.
+
+- [Serving DeepSeek-V4.1-Flash on 8× A100 PCIe without NVLink: what limits it and what helped](https://wuxuedaifu.github.io/AI-Infra-Factory/notes/dsv41-a100-pcie.html) (2026-12-31) · [中文](https://wuxuedaifu.github.io/AI-Infra-Factory/notes/dsv41-a100-pcie.zh.html)
+
 ## Run locally
 
 No build step and no dependencies. Clone the repo and open `index.html` in a browser.

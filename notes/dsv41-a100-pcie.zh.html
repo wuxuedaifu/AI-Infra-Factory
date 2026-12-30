@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" lang="zh-CN" xml:lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="generator" content="pandoc" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes" />
+  <meta name="dcterms.date" content="2026-12-31" />
+  <title>在没有 NVLink 的 8 卡 A100 PCIe 上部署 DeepSeek-V4.1-Flash：瓶颈在哪，什么有用</title>
+  <style type="text/css">
+      code{white-space: pre-wrap;}
+      span.smallcaps{font-variant: small-caps;}
+      span.underline{text-decoration: underline;}
+      div.column{display: inline-block; vertical-align: top; width: 50%;}
+  </style>
+  <link rel="stylesheet" href="../assets/site.css" />
+  <style>
+  main.note{max-width:860px;margin:0 auto;padding:24px 18px 60px;line-height:1.65}
+  main.note table{border-collapse:collapse;margin:12px 0;display:block;overflow-x:auto}
+  main.note th,main.note td{border:1px solid #8884;padding:6px 10px;vertical-align:top}
+  main.note code{font-size:.92em}
+  main.note .navl{font-size:.9em;margin-bottom:18px}
+  </style>
+</head>
+<body><main class="note">
+<p class="navl"><a href="../index.html">AI Infra Factory</a> · 实测笔记 · <a href="dsv41-a100-pcie.html">English</a></p>
+<header id="title-block-header">
+<h1 class="title">在没有 NVLink 的 8 卡 A100 PCIe 上部署 DeepSeek-V4.1-Flash：瓶颈在哪，什么有用</h1>
+<p class="date">2026-12-31</p>
+</header>
+<p><em>实测笔记，2026-12-31。除标明“估算”的地方外，所有数字都是实测。英文原文：<a href="https://wuxuedaifu.github.io/AI-Infra-Factory/notes/dsv41-a100-pcie.html">Serving DeepSeek-V4.1-Flash on 8× A100 PCIe without NVLink</a></em></p>
+<p>关于大 MoE 模型部署的文章，大多默认用的是带 NVLink 的 H100/H200。可很多团队手里是另一种机器：普通服务器（经常还是虚拟机）里的 A100 80GB <strong>PCIe</strong> 卡，<strong>GPU 之间完全没有 P2P</strong>。这篇记录我们用 vLLM 0.35 在 8 张这样的卡上跑 DeepSeek-V4.1-Flash（475 GB 权重）的过程：三个让它起不来的 bug、时间花在哪，以及哪些优化有用、哪些没用。</p>
+<h2 id="一句话总结">一句话总结</h2>
+<ul>
+<li><strong>硬件：</strong> 8 × A100 80GB PCIe Gen3，所有 GPU 之间都是 <code>PHB</code>，没有 P2P。NCCL all-reduce 总线带宽只有 <strong>约 3 GB/s</strong>，比 NVLink 低两个数量级。</li>
+<li><strong>并行方式：</strong> 8 张 A100 上能配合 DSpark 投机解码的只有 TP4 × PP2。原版 vLLM 0.35 起不来，有三个 bug，都已修复。</li>
+<li><strong>结果：</strong> 单用户 111 tok/s（DSpark 每步接受 2.4–2.6 个 token）；prefill 从 8K 到 512K 都稳定在 <strong>约 2.7K tok/s</strong>；GSM8K 99.0。</li>
+<li><strong>有用的：</strong> 正确使用 prefix cache（重复上下文首字快 30 倍）；<strong>INT8 压缩 all-reduce</strong>（端到端 prefill 快 1.3 倍，精度无可测损失），<a href="https://github.com/vllm-project/vllm/pull/79119">已提交上游 PR</a>。</li>
+<li><strong>没用的：</strong> NCCL 参数调优、kernel 优化、CUDA Graph 调整。</li>
+</ul>
+<h2 id="硬件现实">1. 硬件现实</h2>
+<table>
+<thead>
+<tr class="header">
+<th></th>
+<th>本机</th>
+<th>NVLink 机器（对比）</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>GPU 之间的路径</td>
+<td>PCIe → CPU → PCIe（<code>PHB</code>），无 P2P</td>
+<td>NVLink</td>
+</tr>
+<tr class="even">
+<td>NCCL all-reduce 总线带宽</td>
+<td>约 3.15 GB/s</td>
+<td>几百 GB/s</td>
+</tr>
+<tr class="odd">
+<td>vLLM custom all-reduce</td>
+<td>不可用（需要 P2P）</td>
+<td>可用</td>
+</tr>
+</tbody>
+</table>
+<p>这决定了后面的一切：</p>
+<ol type="1">
+<li>每次张量并行的 all-reduce 都要<strong>经过主机内存走 NCCL</strong>。</li>
+<li>GPU 顺序和 NUMA 绑定都无所谓：虚拟机把所有 GPU 报告在同一个节点上，每条路径都一样。</li>
+</ol>
+<h2 id="先让它跑起来tp4-pp2-dspark">2. 先让它跑起来：TP4 × PP2 + DSpark</h2>
+<p>DeepSeek-V4.1-Flash 有 40 层文本层，用压缩稀疏注意力。有些层会<strong>复用</strong>前面“源层”（第 2、8、14、20 层）的 KV cache。如果流水线切分把某层和它的源层分到两个 stage，vLLM 就需要跨 stage 传 KV，而这个机制 (a) 不允许投机解码，(b) 在 A100 上直接被拒绝，因为它依赖只有 SM90+ 才有的注意力实现。</p>
+<p>不需要跨 stage 传 KV 的切分点只有第 1、2、8、14、20 层之后。8 张卡下只剩 <strong>TP4 × PP2，在第 20 层切开</strong>。PP4/PP8 在 A100 上根本起不来。</p>
+<p>原版 vLLM 0.35.0（0.36.0 也一样）在这个配置下有三处失败：</p>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>报错</th>
+<th>原因</th>
+<th>修复</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>does not support dspark with pipeline parallelism</code></td>
+<td>V4.1 的 decoder 没声明辅助隐状态可以跨 PP stage 传递</td>
+<td>加上声明，并检查 drafter 读的第 37–39 层都在最后一个 stage</td>
+</tr>
+<tr class="even">
+<td><code>needs the target input embedding, but it is unavailable on this PP stage</code></td>
+<td>drafter 在最后一个 stage 跑，但 embedding 只在 stage 0</td>
+<td>让 drafter 自己加载一份 <code>embed.weight</code></td>
+</tr>
+<tr class="odd">
+<td><code>_run_layers</code> 里的 <code>AssertionError</code>（<strong>不开投机解码也会失败</strong>）</td>
+<td>stage 1 恰好从 replay 层开始，replay 之前的层范围为空</td>
+<td>传入恒等的中间状态；在 SM80 kernel 上验证逐位一致</td>
+</tr>
+</tbody>
+</table>
+<p>上游也有针对同样问题的 PR（<a href="https://github.com/vllm-project/vllm/pull/63619">#63619</a>、<a href="https://github.com/vllm-project/vllm/pull/72986">#72986</a>），我们在那里贴了 A100 上的验证结果。</p>
+<h2 id="基线性能">3. 基线性能</h2>
+<p>在已部署实例上的测试（TP4 × PP2，DSpark，<code>FULL_DECODE_ONLY</code> CUDA Graph）：</p>
+<table>
+<thead>
+<tr class="header">
+<th>指标</th>
+<th>结果</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>输出速度，1 / 4 / 16 用户</td>
+<td>总计 89 / 124 / 224 tok/s（每用户 111 / 35 / 15）</td>
+</tr>
+<tr class="even">
+<td>DSpark 每步接受 token 数</td>
+<td>2.41–2.64</td>
+</tr>
+<tr class="odd">
+<td>首字时间，1K / 8K 输入</td>
+<td>0.51 s / 3.1 s</td>
+</tr>
+<tr class="even">
+<td>冷启动首字时间，32K / 128K / 256K / 512K</td>
+<td>11.7 / 46.5 / 93.6 / 192.6 s</td>
+</tr>
+<tr class="odd">
+<td>重复（命中缓存）的 prompt 首字时间</td>
+<td>0.37–3.3 s</td>
+</tr>
+<tr class="even">
+<td>长输入下每 token 生成时间</td>
+<td>11–12 ms</td>
+</tr>
+<tr class="odd">
+<td>GSM8K / 图片问答 / 工具调用</td>
+<td>99.0 / 23 题全对 / 140 题对 133</td>
+</tr>
+</tbody>
+</table>
+<p>每用户速度只算生成阶段；总吞吐还包含首字等待时间，所以 1 个用户时每用户 111、总计 89。</p>
+<p>关键发现：<strong>prefill 在任何长度下都稳定在约 2.7K tok/s。</strong> 长输入的延迟完全是 prefill 的问题，而在这台机器上，prefill 很大程度上是 all-reduce 的问题。</p>
+<h2 id="prefill-的时间花在哪">4. prefill 的时间花在哪</h2>
+<p>每个 8K token 的 prefill chunk 要做约 40 次张量并行 all-reduce，每次 80 MB，走约 3 GB/s 的链路。按我们的估算，这大约占 prefill 时间的<strong>一半</strong>，另一半是计算。（最初我们估算几乎全部是 all-reduce，后来仔细数过才修正；没有在生产 pod 上做过 profile。）</p>
+<p>这也说明了什么<strong>没用</strong>：</p>
+<ul>
+<li><strong>调 NCCL 环境变量：</strong> 常用的 NCCL 环境变量都扫了一遍，没有比默认值更快的。</li>
+<li><strong>kernel 优化：</strong> 计算那一半是 cuBLAS GEMM、Marlin MoE 和 vLLM 自己的 Ampere 稀疏 MLA kernel，都没有明显的慢点。</li>
+<li><strong>TP8：</strong> 同样慢的链路上更多 rank，每个 token 的 all-reduce 通信更多；没测过不建议。</li>
+</ul>
+<h2 id="优化一用对-prefix-cache">5. 优化一：用对 prefix cache</h2>
+<p>vLLM 0.35 默认开启 prefix cache，不需要加参数。关键在于<strong>客户端怎么拼 prompt</strong>：</p>
+<table>
+<thead>
+<tr class="header">
+<th>写法</th>
+<th>能否命中缓存</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>长文档在前，问题在后</td>
+<td>能，下一个问题首字快约 30 倍</td>
+</tr>
+<tr class="even">
+<td>多轮对话原样带上历史</td>
+<td>能</td>
+</tr>
+<tr class="odd">
+<td>问题在前，文档在后</td>
+<td>不能</td>
+</tr>
+<tr class="even">
+<td>system prompt 里带时间戳或请求 ID</td>
+<td>不能，每次前缀都变</td>
+</tr>
+</tbody>
+</table>
+<p><strong>agent 工具里的长 prompt 大多是逐步增长的。</strong> 每一轮只需要对新增部分做 prefill。由于这个模型的 prefill 速度不随上下文变长而下降（稀疏注意力），新增 5K token 都是约 2 秒，不管前面是 10K 还是 500K。我们估算 512K 的会话<strong>每轮约 3.5–10 秒</strong>，而不是 193 秒。只有缓存失效时才会回到冷启动：工具改写了前面的内容（上下文压缩、截断旧的工具输出）、会话被挤出缓存，或请求落到了别的副本上。</p>
+<p><strong>容量：</strong> KV cache 用的是 DeepSeek 自己的 4-bit 格式（<code>nvfp4_ds_mla</code>），所以开 FP8 KV cache 没有意义。vLLM 报告 8 张卡上共 <strong>2390 万 token</strong> 的 KV，够约 45 个完全缓存的 512K 会话。实际限制在 prefill 吞吐而不是 KV 内存：我们估算能支撑 30–40 个活跃的长上下文 agent 用户。</p>
+<h2 id="优化二int8-压缩-all-reduce">6. 优化二：INT8 压缩 all-reduce</h2>
+<p>既然瓶颈在链路，就少传点数据。我们在 vLLM 的 NCCL 封装上实现了一个两阶段 all-reduce，思路和 ROCm 的 QuickReduce 一样：</p>
+<ol type="1">
+<li>每 32 个数一组量化成 INT8，每组一个 FP32 缩放因子。</li>
+<li><code>all_to_all</code>：每个 rank 从其他所有 rank 收到属于自己的那一段。</li>
+<li>用 FP32 求和，再重新量化。</li>
+<li><code>all_gather</code> 收集各段结果，反量化。</li>
+</ol>
+<p>传输量约为 BF16 all-reduce 的 0.56 倍，用三个融合的 Triton kernel 实现。只对 prefill 级别的 all-reduce 生效（≥ 4 MiB，且不在 CUDA Graph 里）；decode 保持精确路径。</p>
+<p><strong>单项测速</strong>（hidden 5120，BF16，每次 5–80 MiB）：</p>
+<table>
+<thead>
+<tr class="header">
+<th></th>
+<th>相对 NCCL 加速</th>
+<th>相对误差</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>TP2</td>
+<td>1.44–1.61×</td>
+<td>1.03%（BF16 NCCL：0.18%）</td>
+</tr>
+<tr class="even">
+<td>TP3</td>
+<td>1.55–1.70×</td>
+<td>1.03%（BF16 NCCL：0.23%）</td>
+</tr>
+</tbody>
+</table>
+<p><strong>端到端</strong>（一个 30B 稠密 BF16 模型，TP2，greedy）：</p>
+<table>
+<thead>
+<tr class="header">
+<th></th>
+<th>BF16</th>
+<th>INT8 all-reduce</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>GSM8K（300 题）</td>
+<td>97.7%</td>
+<td>97.7%</td>
+</tr>
+<tr class="even">
+<td>MMLU-Pro（300 题）</td>
+<td>84.0%</td>
+<td>83.3%（在 95% 置信区间内）</td>
+</tr>
+<tr class="odd">
+<td>32K / 131K 大海捞针</td>
+<td>通过</td>
+<td>通过</td>
+</tr>
+<tr class="even">
+<td>32K 冷启动首字时间</td>
+<td>17.2 s</td>
+<td>13.0 s（<strong>快 1.33 倍</strong>）</td>
+</tr>
+<tr class="odd">
+<td>131K 冷启动首字时间</td>
+<td>71.8 s</td>
+<td>54.6 s（<strong>快 1.31 倍</strong>）</td>
+</tr>
+<tr class="even">
+<td>每 token 生成时间</td>
+<td>93 ms</td>
+<td>90 ms</td>
+</tr>
+</tbody>
+</table>
+<p>一个教训：如果<strong>所有</strong> all-reduce 都强制走 INT8，decode 反而<strong>慢 31%</strong>。decode 的 all-reduce 很小，额外 kernel 的开销超过了省下的传输时间。大小阈值很重要。</p>
+<p>对 8 卡上的 DeepSeek-V4.1，我们预计冷启动 prefill <strong>快 1.2–1.3 倍</strong>（512K：约 193 s → 约 150–160 s）。这是估算：真实权重下的 TP4 还没实测。</p>
+<p>上游 PR：<a href="https://github.com/vllm-project/vllm/pull/79119">vllm-project/vllm#79119</a>。默认关闭，用 <code>VLLM_NCCL_QUANT_ALLREDUCE=INT8</code> 开启，和面向 NVLink + 对称内存的 <a href="https://github.com/vllm-project/vllm/pull/39783">#39783</a> 互补。</p>
+<h2 id="给-pcie-a100-团队的清单">7. 给 PCIe A100 团队的清单</h2>
+<ol type="1">
+<li>先跑 <code>nvidia-smi topo -p2p r</code>。如果不是 <code>OK</code>，按 NCCL all-reduce 只有几 GB/s 来规划，TP 尽量小。</li>
+<li>8 卡跑 DeepSeek-V4.1，带 DSpark 只能用 TP4 × PP2、第 20 层切分。原版 0.35/0.36 需要上面三个修复。</li>
+<li>别花几天时间调 NCCL 环境变量。</li>
+<li>prompt 要对缓存友好：前缀稳定，文档在问题前面，system prompt 里不放时间戳。</li>
+<li>这个模型不要开 FP8 KV cache，它已经是 4-bit KV。</li>
+<li>想降低长输入延迟，可以试压缩 all-reduce（默认关闭，在自己的模型上验证精度）。</li>
+<li>注意主机内存：Engram 表在 stage 0 上占约 190 GB 锁页内存，可用内存不足时锁页分配会失败。</li>
+</ol>
+<h2 id="相关上游工作">相关上游工作</h2>
+<ul>
+<li><a href="https://github.com/vllm-project/vllm/pull/79119">#79119</a>：面向无 P2P GPU 的 INT8 压缩 NCCL all-reduce（可选开启）</li>
+<li><a href="https://github.com/vllm-project/vllm/pull/77897">#77897</a>：FP8 MoE 权重为 Marlin 原地重排（修复 A100 上加载时的 OOM）</li>
+<li><a href="https://github.com/vllm-project/vllm/pull/74542">#74542</a>：SM8x 上 Gemma4 默认用 FlashInfer（长输入首字时间最多快 1.9 倍）</li>
+<li><a href="https://github.com/vllm-project/vllm/pull/63619">#63619</a>、<a href="https://github.com/vllm-project/vllm/pull/72986">#72986</a>：DSpark 配合流水线并行（已贴 A100 验证）</li>
+</ul>
+<p><em>说明：均为单次运行；INT8 精度只在一个模型上验证；TP4 的 INT8 数字在实测前都是估算。</em></p>
+</main></body>
+</html>

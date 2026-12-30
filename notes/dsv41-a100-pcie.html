@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" lang="en" xml:lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="generator" content="pandoc" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes" />
+  <meta name="dcterms.date" content="2026-12-31" />
+  <title>Serving DeepSeek-V4.1-Flash on 8× A100 PCIe without NVLink: what limits it and what helped</title>
+  <style type="text/css">
+      code{white-space: pre-wrap;}
+      span.smallcaps{font-variant: small-caps;}
+      span.underline{text-decoration: underline;}
+      div.column{display: inline-block; vertical-align: top; width: 50%;}
+  </style>
+  <link rel="stylesheet" href="../assets/site.css" />
+  <style>
+  main.note{max-width:860px;margin:0 auto;padding:24px 18px 60px;line-height:1.65}
+  main.note table{border-collapse:collapse;margin:12px 0;display:block;overflow-x:auto}
+  main.note th,main.note td{border:1px solid #8884;padding:6px 10px;vertical-align:top}
+  main.note code{font-size:.92em}
+  main.note .navl{font-size:.9em;margin-bottom:18px}
+  </style>
+</head>
+<body><main class="note">
+<p class="navl"><a href="../index.html">AI Infra Factory</a> · Field notes · <a href="dsv41-a100-pcie.zh.html">中文版</a></p>
+<header id="title-block-header">
+<h1 class="title">Serving DeepSeek-V4.1-Flash on 8× A100 PCIe without NVLink: what limits it and what helped</h1>
+<p class="date">2026-12-31</p>
+</header>
+<p><em>Field notes, 2026-12-31. Every number below was measured unless it is marked as an estimate.</em></p>
+<p>Most writing about serving large MoE models assumes H100/H200 nodes with NVLink. Many teams run something else: A100 80GB <strong>PCIe</strong> cards in ordinary servers, often in VMs, with <strong>no GPU peer-to-peer (P2P)</strong> at all. This post covers what we learned bringing up DeepSeek-V4.1-Flash (475 GB checkpoint) on 8 such cards with vLLM 0.35: three bugs that kept it from starting, where the time goes, and which optimizations helped and which did not.</p>
+<h2 id="tldr">TL;DR</h2>
+<ul>
+<li><strong>Hardware:</strong> 8× A100 80GB PCIe Gen3, all GPU pairs <code>PHB</code>, no P2P. NCCL all-reduce reaches only <strong>~3 GB/s</strong> bus bandwidth, about two orders of magnitude below NVLink.</li>
+<li><strong>Layout:</strong> TP4 × PP2 is the only layout that works with DSpark speculative decoding on 8 A100s. Stock vLLM 0.35 fails to start it: three bugs, all patched.</li>
+<li><strong>Results:</strong> 111 tok/s for a single user (DSpark accepts 2.4–2.6 tokens per step); prefill flat at <strong>~2.7K tok/s</strong> from 8K to 512K tokens; GSM8K 99.0.</li>
+<li><strong>What helped:</strong> prefix caching used the right way (30× faster first token on repeated context), and an <strong>INT8-compressed all-reduce</strong> (1.3× faster prefill end to end, no measurable accuracy loss). <a href="https://github.com/vllm-project/vllm/pull/79119">Upstream PR</a>.</li>
+<li><strong>What didn’t:</strong> NCCL tuning, kernel work, CUDA-graph changes.</li>
+</ul>
+<h2 id="the-hardware-reality">1. The hardware reality</h2>
+<table>
+<thead>
+<tr class="header">
+<th></th>
+<th>This host</th>
+<th>NVLink node (for scale)</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>GPU ↔ GPU path</td>
+<td>PCIe → CPU → PCIe (<code>PHB</code>), no P2P</td>
+<td>NVLink</td>
+</tr>
+<tr class="even">
+<td>NCCL all-reduce bus bandwidth</td>
+<td>~3.15 GB/s</td>
+<td>hundreds of GB/s</td>
+</tr>
+<tr class="odd">
+<td>vLLM custom all-reduce</td>
+<td>unavailable (needs P2P)</td>
+<td>available</td>
+</tr>
+</tbody>
+</table>
+<p>Two consequences shape everything below:</p>
+<ol type="1">
+<li>Every tensor-parallel all-reduce goes through <strong>NCCL over host memory</strong>.</li>
+<li>GPU order and NUMA pinning don’t matter: the VM reports every GPU on the same node and every path is identical.</li>
+</ol>
+<h2 id="getting-it-to-start-tp4-pp2-dspark">2. Getting it to start: TP4 × PP2 + DSpark</h2>
+<p>DeepSeek-V4.1-Flash has 40 text layers with compressed sparse attention. Some layers <em>reuse</em> the KV cache of earlier “source” layers (2, 8, 14, 20). If a pipeline cut separates a layer from its source, vLLM needs a cross-stage KV relay, and that relay (a) forbids speculative decoding and (b) on A100 is refused altogether, because it needs attention classes that exist only on SM90+.</p>
+<p>The only relay-free cuts are after layers 1, 2, 8, 14 and 20. With 8 GPUs that leaves <strong>TP4 × PP2, cut at layer 20</strong>. PP4/PP8 do not start on A100 at all.</p>
+<p>Stock vLLM 0.35.0 (and 0.36.0) fails on this layout in three places:</p>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Error</th>
+<th>Cause</th>
+<th>Fix</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>does not support dspark with pipeline parallelism</code></td>
+<td>The V4.1 decoder doesn’t declare that auxiliary hidden states may cross PP stages</td>
+<td>Declare it; guard that the drafter’s input layers (37–39) are all on the last stage</td>
+</tr>
+<tr class="even">
+<td><code>needs the target input embedding, but it is unavailable on this PP stage</code></td>
+<td>The drafter runs on the last stage, but the embedding lives on stage 0</td>
+<td>Let the drafter load its own copy of <code>embed.weight</code></td>
+</tr>
+<tr class="odd">
+<td><code>AssertionError</code> in <code>_run_layers</code> (<strong>even without speculative decoding</strong>)</td>
+<td>Stage 1 starts exactly at the replay layer, so the pre-replay range is empty</td>
+<td>Feed an identity mid-layer state; verified bit-exact on the SM80 kernels</td>
+</tr>
+</tbody>
+</table>
+<p>Upstream has work in flight on the same problems (<a href="https://github.com/vllm-project/vllm/pull/63619">#63619</a>, <a href="https://github.com/vllm-project/vllm/pull/72986">#72986</a>); we posted our A100 verification there.</p>
+<h2 id="baseline-performance">3. Baseline performance</h2>
+<p>Production-style test on the deployed instance (TP4 × PP2, DSpark, <code>FULL_DECODE_ONLY</code> CUDA graphs):</p>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Metric</th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Output speed, 1 / 4 / 16 users</td>
+<td>89 / 124 / 224 tok/s total (111 / 35 / 15 per user)</td>
+</tr>
+<tr class="even">
+<td>DSpark accepted tokens per step</td>
+<td>2.41–2.64</td>
+</tr>
+<tr class="odd">
+<td>TTFT, 1K / 8K prompt</td>
+<td>0.51 s / 3.1 s</td>
+</tr>
+<tr class="even">
+<td>Cold TTFT, 32K / 128K / 256K / 512K</td>
+<td>11.7 / 46.5 / 93.6 / 192.6 s</td>
+</tr>
+<tr class="odd">
+<td>TTFT for a repeated (cached) prompt</td>
+<td>0.37–3.3 s</td>
+</tr>
+<tr class="even">
+<td>TPOT on long prompts</td>
+<td>11–12 ms</td>
+</tr>
+<tr class="odd">
+<td>GSM8K / image QA / tool calls</td>
+<td>99.0 / 23 of 23 / 133 of 140</td>
+</tr>
+</tbody>
+</table>
+<p>Per-user speed counts decode only; total throughput also includes time to first token, which is why 1 user shows 111 per user but 89 total.</p>
+<p>The key observation: <strong>prefill runs at a flat ~2.7K tok/s at every length.</strong> Long-prompt latency is purely a prefill problem, and on this host prefill is largely an all-reduce problem.</p>
+<h2 id="where-prefill-time-goes">4. Where prefill time goes</h2>
+<p>Each 8K-token prefill chunk runs about 40 TP all-reduces of 80 MB each through a ~3 GB/s link. By our estimate that is roughly <strong>half</strong> of prefill time; the rest is compute. (We first estimated that it was nearly all of it; a closer count corrected that. We have not profiled the production pod.)</p>
+<p>This also tells you what <em>won’t</em> help:</p>
+<ul>
+<li><strong>NCCL environment tuning:</strong> we swept the usual NCCL environment variables. Nothing beat the defaults.</li>
+<li><strong>Kernel work:</strong> the compute half is cuBLAS GEMMs, Marlin MoE and vLLM’s own Ampere sparse-MLA kernels, none of them obviously slow.</li>
+<li><strong>TP8:</strong> more ranks on the same slow link means more all-reduce traffic per token; not recommended without a test.</li>
+</ul>
+<h2 id="optimization-1-use-prefix-caching-the-right-way">5. Optimization 1: use prefix caching the right way</h2>
+<p>Prefix caching is on by default in vLLM 0.35, so no flag is needed. What matters is <strong>how clients build prompts</strong>:</p>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Pattern</th>
+<th>Cache hit?</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Long document first, question after</td>
+<td>yes, ~30× faster TTFT on the next question</td>
+</tr>
+<tr class="even">
+<td>Multi-turn chat that resends the history unchanged</td>
+<td>yes</td>
+</tr>
+<tr class="odd">
+<td>Question first, document after</td>
+<td>no</td>
+</tr>
+<tr class="even">
+<td>A timestamp or request ID in the system prompt</td>
+<td>no; the prefix changes every request</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Long prompts in agent tools are mostly incremental.</strong> A harness grows the prompt turn by turn, so each turn only prefills its new tokens. Because prefill speed doesn’t drop with context length here (sparse attention), adding 5K tokens costs ~2 s whether the context is 10K or 500K. Our estimate for a 512K-token session: <strong>~3.5–10 s per turn</strong>, not 193 s. The cold number only comes back when the cache misses: the harness rewrites earlier context (compaction, truncated tool output), the session is evicted, or requests land on another replica.</p>
+<p><strong>Capacity:</strong> the KV cache uses DeepSeek’s own 4-bit format (<code>nvfp4_ds_mla</code>), so an FP8 KV cache would not help. vLLM reports <strong>23.9 M tokens</strong> of KV on the 8 GPUs, enough for ~45 fully cached 512K sessions. Prefill throughput, not KV memory, is the practical limit: our estimate is 30–40 active long-context agent users.</p>
+<h2 id="optimization-2-int8-compressed-all-reduce">6. Optimization 2: INT8-compressed all-reduce</h2>
+<p>If the link is the bottleneck, send fewer bytes. We implemented a two-shot all-reduce on top of vLLM’s NCCL wrapper, in the style of ROCm’s QuickReduce:</p>
+<ol type="1">
+<li>Quantize to INT8 in blocks of 32 values with an FP32 scale.</li>
+<li><code>all_to_all</code>: each rank receives its slice from every peer.</li>
+<li>Sum in FP32, then requantize.</li>
+<li><code>all_gather</code> the reduced slices and dequantize.</li>
+</ol>
+<p>That is about 0.56× the bytes of a BF16 all-reduce, in three fused Triton kernels. It only applies to prefill-sized all-reduces (≥ 4 MiB, not inside CUDA graphs); decode stays on the exact path.</p>
+<p><strong>Microbenchmark</strong> (hidden 5120, BF16, 5–80 MiB per call):</p>
+<table>
+<thead>
+<tr class="header">
+<th></th>
+<th>Speedup vs NCCL</th>
+<th>Relative error</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>TP2</td>
+<td>1.44–1.61×</td>
+<td>1.03% (BF16 NCCL: 0.18%)</td>
+</tr>
+<tr class="even">
+<td>TP3</td>
+<td>1.55–1.70×</td>
+<td>1.03% (BF16 NCCL: 0.23%)</td>
+</tr>
+</tbody>
+</table>
+<p><strong>End to end</strong> (a dense 30B BF16 model, TP2, greedy):</p>
+<table>
+<thead>
+<tr class="header">
+<th></th>
+<th>BF16</th>
+<th>INT8 all-reduce</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>GSM8K (n=300)</td>
+<td>97.7%</td>
+<td>97.7%</td>
+</tr>
+<tr class="even">
+<td>MMLU-Pro (n=300)</td>
+<td>84.0%</td>
+<td>83.3% (within the 95% CI)</td>
+</tr>
+<tr class="odd">
+<td>Needle at 32K / 131K</td>
+<td>pass</td>
+<td>pass</td>
+</tr>
+<tr class="even">
+<td>Cold TTFT 32K</td>
+<td>17.2 s</td>
+<td>13.0 s (<strong>1.33×</strong>)</td>
+</tr>
+<tr class="odd">
+<td>Cold TTFT 131K</td>
+<td>71.8 s</td>
+<td>54.6 s (<strong>1.31×</strong>)</td>
+</tr>
+<tr class="even">
+<td>TPOT</td>
+<td>93 ms</td>
+<td>90 ms</td>
+</tr>
+</tbody>
+</table>
+<p>One lesson: forcing INT8 on <em>every</em> all-reduce made decode <strong>31% slower</strong>. Decode all-reduces are tiny, and the extra kernels cost more than the bytes saved. The size threshold matters.</p>
+<p>For DeepSeek-V4.1 on 8 GPUs we expect about <strong>1.2–1.3× faster cold prefill</strong> (512K: ~193 s → ~150–160 s). That is an estimate: TP4 with real weights has not been measured yet.</p>
+<p>Upstream PR: <a href="https://github.com/vllm-project/vllm/pull/79119">vllm-project/vllm#79119</a>. It is opt-in (<code>VLLM_NCCL_QUANT_ALLREDUCE=INT8</code>) and complements <a href="https://github.com/vllm-project/vllm/pull/39783">#39783</a>, which targets NVLink with symmetric memory.</p>
+<h2 id="checklist-for-pcie-a100-teams">7. Checklist for PCIe A100 teams</h2>
+<ol type="1">
+<li>Check <code>nvidia-smi topo -p2p r</code> first. If it isn’t <code>OK</code>, plan for NCCL all-reduce at a few GB/s and prefer fewer TP ranks.</li>
+<li>For DeepSeek-V4.1 on 8 cards, TP4 × PP2 cut at layer 20 is the only DSpark layout. Stock 0.35/0.36 needs the three fixes above.</li>
+<li>Don’t spend days on NCCL environment variables.</li>
+<li>Keep prompts cache-friendly: stable prefix, document before question, no timestamps in the system prompt.</li>
+<li>Don’t add an FP8 KV cache for this model; it already uses 4-bit KV.</li>
+<li>For long-prompt latency, try a compressed all-reduce (opt-in, validate accuracy on your model).</li>
+<li>Watch host RAM: Engram tables take ~190 GB of pinned memory on stage 0, and pinned allocations fail when free RAM is low.</li>
+</ol>
+<h2 id="related-upstream-work">Related upstream work</h2>
+<ul>
+<li><a href="https://github.com/vllm-project/vllm/pull/79119">#79119</a>: opt-in INT8-compressed NCCL all-reduce for GPUs without P2P</li>
+<li><a href="https://github.com/vllm-project/vllm/pull/77897">#77897</a>: repack FP8 MoE weights for Marlin in place (fixes a load-time OOM on A100)</li>
+<li><a href="https://github.com/vllm-project/vllm/pull/74542">#74542</a>: default Gemma4 to FlashInfer on SM8x (up to 1.9× faster long-prompt TTFT)</li>
+<li><a href="https://github.com/vllm-project/vllm/pull/63619">#63619</a>, <a href="https://github.com/vllm-project/vllm/pull/72986">#72986</a>: DSpark with pipeline parallelism (A100 verification posted)</li>
+</ul>
+<p><em>Caveats: single runs; one model checked for INT8 accuracy; the TP4 INT8 numbers are estimates until measured.</em></p>
+</main></body>
+</html>
